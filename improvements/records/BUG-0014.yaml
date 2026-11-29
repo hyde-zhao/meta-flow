@@ -1,0 +1,22 @@
+id: BUG-0014
+kind: bug
+title: mf 1.2.3 后 WIDP standards/CLI 仍缺 DTP/SP/IT 规范与 mf dtp 命令（MFP-quant-lab-0011
+  跟进）
+status: open
+source_mfp: MFP-quant-lab-0012
+source_project: quant-lab
+acceptance:
+- 'A1: standards/PHASE.md 同步固定 P1–P6 与 WIDP（WI→RP→DTP→DP/SPM→SP→IT），与 SPEC-R2-VERSION/ADR-011
+  一致'
+- 'A2: standards/TASK-CARD.md 增加 WIDP/SP/IT 字段规范：spec_package、spec_lite、release_version、work_package、verification
+  mode；与 TASK.yaml 模板一致'
+- 'A3: standards/ROADMAP.md、VERSION.md 同步 WIDP/P1–P6/版本发布引用，消除五阶段残留'
+- 'A4: 提供 `mf dtp create/show`（或正式决策“DTP 模板-only、不提供命令”并更新标准/模板，不再写“延期”）；DTP 校验含 RP/约束/要求输出/验收'
+- 'A5: doctor/task validate 校验 DTP 必备字段、SP accepted 后才派发 IT；含负向用例'
+- 'A6: `mf improve new` 在 `MFP-<project>-*` 存量下按项目前缀/最大序号生成；含迁移/幂等测试'
+- 'A7: 用户手册/迁移指南更新：存量项目 standards 如何同步、旧五阶段文本如何迁移'
+created_at: '2026-11-29T15:29:39.669432+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null
