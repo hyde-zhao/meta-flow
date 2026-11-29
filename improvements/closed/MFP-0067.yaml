@@ -72,13 +72,13 @@ privacy:
 source_record: BUG-0012
 resolution:
   version: 1.2.1
-  commit: null
+  commit: 24b582a
   tests: []
   verified_by: null
-  verified_at: '2026-11-29T12:33:22.073722+00:00'
+  verified_at: '2026-11-29T12:41:25.567796+00:00'
   note: 1.2.1 热修复：active-empty 可转非空（phase.enter<empty=false>+reason）、新路标 P1 默认非空、空阶段
-    PLAN/任务 fail-closed 告警、负向与多 roadmap/rebuild 回归通过；499 tests 通过；已 mf dev install
-    --yes 安装为 1.2.1（未 commit/push：用户未授权）
+    PLAN/任务 fail-closed 告警、负向/多 roadmap/rebuild 回归通过；489 tests passed；已 mf dev install
+    --yes 安装为 1.2.1
 submitted_at: '2026-11-29T12:22:59.716601+00:00'
 inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0067.yaml
 digest: sha256:ca336058e84b307921f9fb713fc3c2ecbb4ddcc1bda6ca69cdbfbfd58b508ed3
