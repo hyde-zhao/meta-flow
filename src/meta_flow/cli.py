@@ -1659,7 +1659,7 @@ def _cmd_roadmap_plan(args: argparse.Namespace) -> int:
     print(f"路标: {result['roadmap']} ({result['version_target']})")
     print(f"计划: {result['plan']}")
     if result["activated"]:
-        print("已激活为当前路标")
+        print("已激活为当前路标（P1 active，非空；可直接写 PLAN/创建任务）")
     return 0
 
 
@@ -1789,13 +1789,42 @@ def _cmd_phase_show(args: argparse.Namespace) -> int:
             f"  {item['phase']} {item['name']}: {item['mode']}{target} "
             f"[{status}]"
         )
+    for warning in data.get("warnings") or []:
+        print(f"  warning: {warning}")
+    events = data.get("events") or []
+    if events:
+        print("最近阶段事件:")
+        for event in events[-6:]:
+            detail = event.get("event")
+            if event.get("transition"):
+                detail += f"({event['transition']})"
+            phase = event.get("phase") or "-"
+            suffix = ""
+            if "empty" in event:
+                suffix = f" empty={str(bool(event.get('empty'))).lower()}"
+            if event.get("next"):
+                suffix += f" next={event['next']}"
+            if event.get("reason"):
+                suffix += f" reason={event['reason']}"
+            print(f"  {event.get('ts') or '-'} {detail} {phase}{suffix}")
     return 0
 
 
 def _cmd_phase_enter(args: argparse.Namespace) -> int:
-    result = roadmap.phase_enter(args.project_dir, args.phase, empty=args.empty)
-    suffix = "（空阶段）" if result.get("empty") else ""
-    print(f"{result['roadmap']}-{result['phase']} -> active{suffix}")
+    result = roadmap.phase_enter(
+        args.project_dir,
+        args.phase,
+        empty=args.empty,
+        reason=getattr(args, "reason", None),
+    )
+    if result.get("converted"):
+        print(
+            f"{result['roadmap']}-{result['phase']} 空阶段 -> 非空（active）"
+        )
+        print(f"原因: {result.get('reason')}")
+    else:
+        suffix = "（空阶段）" if result.get("empty") else ""
+        print(f"{result['roadmap']}-{result['phase']} -> active{suffix}")
     if result.get("plan"):
         print(f"计划: {result['plan']}")
     else:
@@ -1830,6 +1859,8 @@ def _cmd_phase_exit(args: argparse.Namespace) -> int:
     if result.get("spm_freeze"):
         print(f"SPM 冻结: {result['spm_freeze']}")
     for warning in result.get("spm_warnings") or []:
+        print(f"  warning: {warning}")
+    for warning in result.get("warnings") or []:
         print(f"  warning: {warning}")
     return 0
 
@@ -3465,8 +3496,17 @@ def build_parser() -> argparse.ArgumentParser:
     phase_enter = phase_sub.add_parser("enter")
     phase_enter.add_argument("phase", choices=list(roadmap.PHASES))
     phase_enter.add_argument("--project-dir", default=".")
-    phase_enter.add_argument(
+    enter_empty_group = phase_enter.add_mutually_exclusive_group()
+    enter_empty_group.add_argument(
         "--empty", action="store_true", help="声明空阶段（R2+；不建 PLAN/任务/报告）"
+    )
+    enter_empty_group.add_argument(
+        "--non-empty",
+        action="store_true",
+        help="显式声明非空（当前 active-empty 阶段转非空；默认行为）",
+    )
+    phase_enter.add_argument(
+        "--reason", help="空阶段转非空或其他进入原因（写入 ledger 与 phase_history）"
     )
     phase_enter.set_defaults(func=_cmd_phase_enter)
     phase_review = phase_sub.add_parser("review")

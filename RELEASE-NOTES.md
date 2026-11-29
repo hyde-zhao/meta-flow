@@ -1,5 +1,25 @@
 # 发布说明
 
+## 1.2.1（R2/P4 增量热修复）
+
+- 版本：1.2.1（V1/R2）
+- 日期：2026-11-29
+- 状态：**P4 增量热修复（解锁增量批次）**。版本单源同步
+  `pyproject.toml`、`src/meta_flow/__init__.py`、`delivery.yaml`、`uv.lock`。
+- 范围：MFP-0067（空阶段无法转非空 / 新路标 P1 落入空阶段死锁）。
+
+### Fixed
+
+- `mf phase enter <P>`（不带 `--empty`）在当前 `active-empty` 阶段执行转换：
+  追加 `phase.enter<empty=false>` 与 `phase_history`，`--reason` 入 ledger；
+  转换后 PLAN/任务合法，空阶段仍拒绝建任务。
+- `mf roadmap plan <R> --activate` 默认 P1 active 非空，不再继承上一路标的
+  `phase_empty`；`phase_history`/`last_phase_gate` 按新路标重置（审计在 ledger）。
+- `mf phase show`/`mf doctor` 对空阶段残留 PLAN/任务给出 fail-closed 告警；
+  `mf phase exit --empty` 对 PLAN 追加 warning；不自动删除、不判脏数据。
+- 负向保持：`exited/passed/skipped` 不可重入，`--force` 不绕过；非空阶段不能
+  改为空阶段；P6 不可为空。
+
 ## 1.2.0（V1/R2 首发，P3 发布候选）
 
 - 版本：1.2.0（V1/R2）

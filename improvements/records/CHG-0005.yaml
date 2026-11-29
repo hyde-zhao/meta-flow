@@ -1,0 +1,23 @@
+id: CHG-0005
+kind: change
+title: WIDP 交付流程缺少 DTP 等交付件模板/命令/安装同步（需 meta-flow 全量自检）
+status: open
+source_mfp: MFP-quant-lab-0011
+source_project: quant-lab
+acceptance:
+- 'A1: 输出 WIDP 交付件自检矩阵：交付件 × 模板/命令/校验/安装路径/文档，逐项标注有/无/计划；无缺口或显式延期并记录原因'
+- 'A2: 提供官方 DTP 模板或 `mf dtp create/show`（含 RP、约束、要求输出、验收、状态机），并与 design 任务/DP/SPM
+  衔接'
+- 'A3: 全局 standards 同步 source contract：P1–P6、WIDP/DTP、TASK-CARD 的 SP/IT/spec_package、ROADMAP/VERSION；`mf
+  upgrade` 增量同步且不覆盖项目自定义'
+- 'A4: `design-intake` 等 skills 安装到 `~/.meta-flow/templates/skills/`，`mf skill list/show`
+  可读；项目安装包含 skills'
+- 'A5: doctor/task validate 校验 DTP 必备字段、design 任务必须有 DTP/RP/要求输出、未 accepted DP/SP
+  不得派发 IT；含负向用例'
+- 'A6: 存量项目升级/迁移指南：旧五阶段 standards 如何升级、历史只读边界、避免覆盖项目自定义'
+- 'A7: `mf improve new` 在存量 `MFP-<project>-*` 项目按项目前缀与最大序号生成，不得生成冲突的 `MFP-0001`；含迁移/幂等测试'
+created_at: '2026-11-29T12:33:24.270684+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

@@ -1,0 +1,84 @@
+id: MFP-0067
+title: 空阶段无法转为非空：phase enter 幂等 no-op、exit --empty 后不可重入，晚到增量无合法开工路径
+status: verified
+priority: must
+category: cli
+classification: bug
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-29T12:22:07.119179+00:00'
+  mf_version: 1.2.0
+  platform: linux
+  agent: manager
+problem: 阶段先以 --empty 进入后无法改为非空：`mf phase enter <P>`（不带 --empty）在 当前阶段已是 active-empty
+  时幂等 no-op，不更新 phase_empty；`mf phase exit --empty` 结束空阶段后当前阶段为 exited，`mf phase enter
+  <P>` 明确拒绝“不能重复进入”；`--force` 退出仍按空阶段处理；无 --non-empty/update/reopen。结果是“先声明空阶段、后发现增量”的项目
+  没有任何合法开工路径：任务创建被“空阶段不得创建任务”拒绝，而退出又不可回退。 同时空阶段被写入 PLAN（manager 按 PG 确认后落盘）时工具未告警，与
+  SPEC-R2-VERSION S1.3“空阶段 MUST NOT 创建 PLAN/任务”不一致。另：`mf roadmap plan <R> --activate`
+  激活新路标后 P1 默认 active-empty，`mf phase enter P1` 仍为空，新路标同样无法建任务（R3 副本实测）。
+context:
+  scenario: R2 完成 1.2.0 发布后，用户要求停留 P4 active（empty）；随后用户确认 P4 增量批次 （WIDP 交付件模板补全，3
+    任务）并要求发布 1.2.1。manager 写 P4 PLAN/RP/CHG/审计证据后 `mf task create` 报“当前阶段 P4 为空阶段（--empty），不得创建任务；请先退出并用非空阶段
+    重新进入”；按提示退出后 P4=exited，重进被拒，形成死锁。
+  reproduction:
+  - 'cd <workspace>; mf phase enter P4   # 当前 P4 active-empty：输出 R2-P4 -> active（空阶段），不追加
+    ledger，phase_empty 仍 true'
+  - 'mf phase enter P4 --non-empty      # argparse: unrecognized arguments: --non-empty'
+  - 'mf phase exit --empty              # 输出 R2-P4 -> P5（空阶段）；P4 变为 exited'
+  - 'mf phase enter P4                  # 错误: 当前阶段 P4 状态为 exited，不能重复进入'
+  - 'mf phase exit --force              # 空阶段上仍按空阶段退出（未转为非空）'
+  - 'mf task create ... --phase P4      # 错误: 当前阶段 P4 为空阶段（--empty），不得创建任务；请先退出并用非空阶段重新进入'
+  - 'mf roadmap plan R3 --title ... --version-target 1.3.0 --goal ... --activate  #
+    新路标 P1 默认 active（空阶段）'
+  - 'mf phase enter P1                  # 仍为 active（空阶段）；新路标同样无法建任务'
+  expected: active-empty 阶段可安全转为 non-empty：例如 `mf phase enter <P>` 不带 --empty 且当前为
+    active-empty 时，追加 phase.enter<empty=false>（或新增 `mf phase update <P> --non-empty`
+    / `mf phase reopen <P>`）事件；保留历史与审计；转换后允许写 PLAN/创建任务。已 exited/passed 阶段仍不可重入（或只允许显式
+    reopen 且记录理由）。空阶段写 PLAN/任务必须拒绝或显式告警。
+  actual: 无转换路径；重进被拒；--force 不改变空语义；空阶段 PLAN 无校验。
+  evidence:
+  - mf phase enter P4 -> R2-P4 -> active（空阶段）；state/current.json phase_empty=true；ledger
+    无新事件
+  - 'mf phase enter P4 --non-empty -> error: unrecognized arguments'
+  - 'mf phase exit --empty -> R2-P4 -> P5（空阶段）；随后 mf phase enter P4 -> 错误: 当前阶段 P4
+    状态为 exited，不能重复进入'
+  - 'mf task create -> 错误: 当前阶段 P4 为空阶段（--empty），不得创建任务；请先退出并用非空阶段重新进入'
+  - SPEC-R2-VERSION S1.3：空阶段 MUST NOT 创建 PLAN；空阶段再次 enter/exit MUST 幂等或明确报错（未定义转换）
+  - R3 副本：roadmap plan --activate -> P1 active（空阶段）；phase enter P1 -> 仍为空；task create
+    同样被拒
+  affected:
+  - phase CLI/state（phase.enter/exit、phase_empty、phase_history）
+  - task create 校验
+  - doctor/phase show
+  - tests（phase/state 回归）
+  - docs（USER-MANUAL/PHASE 空阶段决策与恢复）
+acceptance:
+- 'A1: active-empty 可转 non-empty（enter 非 --empty 自动转换或显式 update/reopen），ledger 记录
+  empty=false 与理由；不手改 state/ledger'
+- 'A2: 转换后 PLAN/任务可创建；空阶段仍未退出时创建 PLAN/任务仍拒绝（S1.3 不回归）'
+- 'A3: exited/passed/skipped 阶段不可借转换重入；--force 不绕过；负向矩阵覆盖 active-empty/exited/其他 roadmap'
+- 'A4: 幂等/重复转换/多 roadmap 用例与清晰错误信息；state rebuild 后一致'
+- 'A5: doctor/phase show 显示转换事件与历史；空阶段存在 PLAN/任务时 fail-closed 告警'
+- 'A6: USER-MANUAL/PHASE 增补：何时声明空阶段、误声明的恢复路径与限制'
+- 'A7: 新路标激活后 P1 默认可建任务（默认非空或 enter P1 可转非空）；新建 roadmap 不落入空阶段死锁；负向覆盖显式 --empty'
+testing_plan: 用 contract 副本做夹具：P4 active-empty -> 转换 -> task create/PLAN -> rebuild；
+  负向：exited 重进、--force、空阶段直接建任务/写 PLAN、多 roadmap；回归 P1–P6 正常推进与 R0/R1 历史只读。
+rollback: 行为增量；保留 --empty 语义与历史字段；不迁移数据；转换可审计；若异常可禁用转换入口， 已写入事件按追加日志保留。
+privacy:
+  sanitized: true
+  removed: []
+source_record: BUG-0012
+resolution:
+  version: 1.2.1
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: '2026-11-29T12:33:22.073722+00:00'
+  note: 1.2.1 热修复：active-empty 可转非空（phase.enter<empty=false>+reason）、新路标 P1 默认非空、空阶段
+    PLAN/任务 fail-closed 告警、负向与多 roadmap/rebuild 回归通过；499 tests 通过；已 mf dev install
+    --yes 安装为 1.2.1（未 commit/push：用户未授权）
+submitted_at: '2026-11-29T12:22:59.716601+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0067.yaml
+digest: sha256:ca336058e84b307921f9fb713fc3c2ecbb4ddcc1bda6ca69cdbfbfd58b508ed3

@@ -27,7 +27,7 @@
 ## R2+ 阶段与交付管线
 
 - 阶段固定 P1–P6：P1 需求/计划 → P2 设计 → P3 实现+验证+首发 `x.y.0` → P4 小需求/MFP → P5 仅 bug → P6 关闭。
-- 空阶段用 `--empty` 显式声明，不建任务/PLAN/REPORT；P6 不可为空。
+- 空阶段用 `--empty` 显式声明，不建任务/PLAN/REPORT；P6 不可为空。先声明空阶段后发现已批准增量时，在当前 `active-empty` 阶段运行 `mf phase enter <P> --reason <原因>` 转非空（追加 `phase.enter<empty=false>`）；已 exited 阶段不可重入，非空不能改回空。
 - WIDP：WI → RP → DTP → DP/SPM → SP → IT；默认 1 SP = 1 IT，任务数 = SP 数 + release 任务（+ 独立设计任务）。
 - 门禁：PG（计划确认，用户）、DL-0–DL-4（分层设计，用户）、SP 验收（manager）、发布授权（用户）、P6 关闭门（用户）。
 - 发布≠关闭：P3/P4/P5 发布版本；P6 关闭/归档/main 交接。

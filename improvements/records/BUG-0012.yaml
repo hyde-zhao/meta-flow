@@ -1,0 +1,22 @@
+id: BUG-0012
+kind: bug
+title: 空阶段无法转为非空：phase enter 幂等 no-op、exit --empty 后不可重入，晚到增量无合法开工路径
+status: done
+source_mfp: MFP-0067
+source_project: meta-flow
+acceptance:
+- 'A1: active-empty 可转 non-empty（enter 非 --empty 自动转换或显式 update/reopen），ledger 记录
+  empty=false 与理由；不手改 state/ledger'
+- 'A2: 转换后 PLAN/任务可创建；空阶段仍未退出时创建 PLAN/任务仍拒绝（S1.3 不回归）'
+- 'A3: exited/passed/skipped 阶段不可借转换重入；--force 不绕过；负向矩阵覆盖 active-empty/exited/其他 roadmap'
+- 'A4: 幂等/重复转换/多 roadmap 用例与清晰错误信息；state rebuild 后一致'
+- 'A5: doctor/phase show 显示转换事件与历史；空阶段存在 PLAN/任务时 fail-closed 告警'
+- 'A6: USER-MANUAL/PHASE 增补：何时声明空阶段、误声明的恢复路径与限制'
+- 'A7: 新路标激活后 P1 默认可建任务（默认非空或 enter P1 可转非空）；新建 roadmap 不落入空阶段死锁；负向覆盖显式 --empty'
+created_at: '2026-11-29T12:33:18.876154+00:00'
+resolution:
+  version: 1.2.1
+  commit: null
+  note: 1.2.1 热修复：active-empty 可转非空（phase.enter<empty=false>+reason）、新路标 P1 默认非空、空阶段
+    PLAN/任务 fail-closed 告警、负向与多 roadmap/rebuild 回归通过；499 tests 通过；已 mf dev install
+    --yes 安装为 1.2.1（未 commit/push：用户未授权）

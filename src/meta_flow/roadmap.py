@@ -5,6 +5,7 @@ R2+ 使用固定 P1–P6（无 flow_profile）；R0/R1 历史 flow_profile 只�
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 from datetime import UTC, datetime
@@ -14,7 +15,13 @@ from typing import Any
 import yaml
 
 from . import templates, widp
-from .state import ledger_append, read_current, refresh_current, write_current
+from .state import (
+    ledger_append,
+    read_current,
+    refresh_current,
+    tail_lines,
+    write_current,
+)
 from .workspace import resolve_contract
 
 PHASES = ("P1", "P2", "P3", "P4", "P5", "P6")
@@ -346,12 +353,40 @@ def plan(
 
     if activate:
         state = read_current(contract)
-        state.update({"roadmap": roadmap_id, "phase": "P1", "phase_status": "active"})
+        state.update(
+            {
+                "roadmap": roadmap_id,
+                "phase": "P1",
+                "phase_status": "active",
+                # MFP-0067 A7：新路标 P1 默认非空，不能继承上一路标的 phase_empty。
+                "phase_empty": False,
+            }
+        )
+        state.pop("last_phase_gate", None)
+        if structured:
+            # phase_history 是当前路标的派生视图；跨路标审计保留在 ledger。
+            state["phase_history"] = [
+                {
+                    "roadmap": roadmap_id,
+                    "phase": "P1",
+                    "status": "active",
+                    "empty": False,
+                    "at": _now(),
+                }
+            ]
         write_current(contract, state)
         item["status"] = "active"
         _save_roadmap(contract, data)
         refresh_current(contract)
-    ledger_append(contract, {"event": "roadmap.plan", "roadmap": roadmap_id, "version": version_target})
+    ledger_append(
+        contract,
+        {
+            "event": "roadmap.plan",
+            "roadmap": roadmap_id,
+            "version": version_target,
+            "activated": activate,
+        },
+    )
     return {
         "roadmap": roadmap_id,
         "title": title,
@@ -644,14 +679,62 @@ def _version_target(contract: Path, roadmap_id: str) -> str | None:
     return str(target) if target else None
 
 
-def _phase_history_index(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def _phase_history_index(
+    state: dict[str, Any], roadmap_id: str | None = None
+) -> dict[str, dict[str, Any]]:
+    """按阶段取最近历史；带 roadmap 的新事件按路标隔离，旧事件视为兼容。
+
+    激活新路标会重置 phase_history（审计仍以 ledger 为准），因此这里只在
+    同路标内取最近事件，避免 R3 显示 R2 的阶段历史。
+    """
     index: dict[str, dict[str, Any]] = {}
     history = state.get("phase_history")
     if isinstance(history, list):
         for entry in history:
-            if isinstance(entry, dict) and entry.get("phase"):
-                index[str(entry["phase"])] = entry
+            if not isinstance(entry, dict) or not entry.get("phase"):
+                continue
+            entry_roadmap = entry.get("roadmap")
+            if roadmap_id and entry_roadmap and str(entry_roadmap) != str(roadmap_id):
+                continue
+            index[str(entry["phase"])] = entry
     return index
+
+
+PHASE_EVENT_NAMES = {"phase.enter", "phase.exit", "phase.review", "phase.spm_freeze"}
+
+
+def _phase_events(
+    contract: Path, roadmap_id: str, limit: int = 12
+) -> list[dict[str, Any]]:
+    """从 ledger 取当前路标最近阶段事件（只读派生视图，不改 state）。"""
+    events: list[dict[str, Any]] = []
+    for line in tail_lines(contract / "state" / "ledger.ndjson", 400):
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict) or event.get("event") not in PHASE_EVENT_NAMES:
+            continue
+        if str(event.get("roadmap") or "") != str(roadmap_id):
+            continue
+        events.append(
+            {
+                key: event[key]
+                for key in (
+                    "ts",
+                    "event",
+                    "phase",
+                    "from",
+                    "next",
+                    "empty",
+                    "previous_empty",
+                    "transition",
+                    "reason",
+                )
+                if key in event
+            }
+        )
+    return events[-limit:]
 
 
 def phase_view(project: str | Path) -> dict[str, Any]:
@@ -667,7 +750,7 @@ def phase_view(project: str | Path) -> dict[str, Any]:
     meta = phase_plan(contract, roadmap_id)
     version_target = _version_target(contract, roadmap_id)
     if meta.get("lifecycle") == "p1-p6":
-        history = _phase_history_index(state)
+        history = _phase_history_index(state, roadmap_id)
         rows = []
         current_index = PHASES.index(current) if current in PHASES else -1
         for index, phase in enumerate(PHASES):
@@ -695,6 +778,20 @@ def phase_view(project: str | Path) -> dict[str, Any]:
                     "required": True,
                 }
             )
+        warnings: list[str] = []
+        if bool(state.get("phase_empty")):
+            plan_path = _phase_plan_path(contract, roadmap_id, current)
+            if plan_path.is_file():
+                warnings.append(
+                    f"当前阶段 {current} 为空阶段但存在 PLAN.md：确认增量后运行 "
+                    f"mf phase enter {current} --reason <原因> 转非空；否则移除该计划"
+                )
+            tasks = _phase_tasks(contract, roadmap_id, current)
+            if tasks:
+                warnings.append(
+                    f"当前阶段 {current} 为空阶段但存在 {len(tasks)} 个任务；"
+                    "空阶段不得建任务：先转非空或清理任务卡"
+                )
         return {
             "roadmap": roadmap_id,
             "lifecycle": "p1-p6",
@@ -706,6 +803,8 @@ def phase_view(project: str | Path) -> dict[str, Any]:
             "flow_profile": None,
             "source": meta["source"],
             "phases": rows,
+            "warnings": warnings,
+            "events": _phase_events(contract, roadmap_id),
         }
     rows = []
     current_index = LEGACY_PHASES.index(current) if current in LEGACY_PHASES else -1
@@ -743,6 +842,8 @@ def phase_view(project: str | Path) -> dict[str, Any]:
         "flow_profile": meta["flow_profile"],
         "source": meta["source"],
         "phases": rows,
+        "warnings": [],
+        "events": [],
     }
 
 
@@ -1042,9 +1143,11 @@ def _merge_evidence_check(
     return result
 
 
-def _p6_prior_phase_errors(state: dict[str, Any]) -> list[str]:
+def _p6_prior_phase_errors(
+    state: dict[str, Any], roadmap_id: str
+) -> list[str]:
     errors: list[str] = []
-    history = _phase_history_index(state)
+    history = _phase_history_index(state, roadmap_id)
     for earlier in ("P1", "P2", "P3", "P4", "P5"):
         entry = history.get(earlier)
         if not entry or str(entry.get("status") or "") != "exited":
@@ -1071,7 +1174,7 @@ def _p6_stage_errors(state: dict[str, Any], roadmap_id: str) -> list[str]:
         errors.append("缺少 P6 阶段退出记录")
     elif _recorded_user_approver(gate.get("approved_by")) is None:
         errors.append("P6 退出缺少用户批准记录（--approved-by <user>）")
-    errors.extend(_p6_prior_phase_errors(state))
+    errors.extend(_p6_prior_phase_errors(state, roadmap_id))
     return errors
 
 
@@ -1585,12 +1688,19 @@ def _append_phase_history(state: dict[str, Any], entry: dict[str, Any]) -> None:
 
 
 def phase_enter(
-    project: str | Path, phase: str, *, empty: bool = False
+    project: str | Path,
+    phase: str,
+    *,
+    empty: bool = False,
+    reason: str | None = None,
 ) -> dict[str, Any]:
     """进入下一阶段（固定顺序）；R2+ 支持 `--empty` 声明空阶段。
 
     - R2+：P1 → P2 → P3 → P4 → P5 → P6，不得跳阶段；P6 不可为空；
     - 空阶段不创建 PLAN/REPORT/HANDOFF，也不要求 flow_profile 分类；
+    - 当前阶段 active-empty 时，不带 `--empty` 的 enter 表示**转非空**：
+      追加 phase.enter<empty=false> 事件与 reason，保留历史（MFP-0067 A1）；
+    - 已 exited 的阶段不可重入（--force 也不绕过）；
     - R0/R1：保留历史 flow_profile 推进逻辑（只读兼容）。
     """
     contract = resolve_contract(project)
@@ -1608,20 +1718,66 @@ def phase_enter(
         raise RoadmapError("空阶段仅支持 R2+（lifecycle=p1-p6）；R0/R1 历史流程只读兼容")
     if phase == current:
         if status != "active":
-            raise RoadmapError(f"当前阶段 {current} 状态为 {status}，不能重复进入")
+            raise RoadmapError(
+                f"当前阶段 {current} 状态为 {status}，不能重复进入；"
+                "已 exited 的阶段不可重入（--force 也不绕过），请按顺序进入下一阶段"
+            )
         already_empty = bool(state.get("phase_empty"))
         if empty and not already_empty:
             raise RoadmapError(
                 f"当前阶段 {current} 已按非空进入，不能改为空阶段；"
-                "请 exit 后用 mf phase enter --empty 重新进入"
+                "空阶段只能在进入阶段时用 --empty 声明"
             )
         plan_path = _phase_plan_path(contract, roadmap_id, phase)
+        if structured and not empty and already_empty:
+            note = str(reason or "").strip() or "active-empty 转非空阶段"
+            state["phase_empty"] = False
+            _append_phase_history(
+                state,
+                {
+                    "roadmap": roadmap_id,
+                    "phase": phase,
+                    "status": "active",
+                    "empty": False,
+                    "previous_empty": True,
+                    "transition": "empty->non_empty",
+                    "reason": note,
+                    "at": _now(),
+                },
+            )
+            write_current(contract, state)
+            refresh_current(contract)
+            ledger_append(
+                contract,
+                {
+                    "event": "phase.enter",
+                    "roadmap": roadmap_id,
+                    "phase": phase,
+                    "from": phase,
+                    "empty": False,
+                    "previous_empty": True,
+                    "transition": "empty->non_empty",
+                    "reason": note,
+                },
+            )
+            return {
+                "roadmap": roadmap_id,
+                "phase": phase,
+                "plan": str(plan_path) if plan_path.is_file() else None,
+                "status": "active",
+                "empty": False,
+                "previous_empty": True,
+                "converted": True,
+                "reason": note,
+            }
         return {
             "roadmap": roadmap_id,
             "phase": phase,
             "plan": str(plan_path) if plan_path.is_file() else None,
             "status": "active",
             "empty": already_empty,
+            "previous_empty": already_empty,
+            "converted": False,
         }
     if current not in PHASES:
         raise RoadmapError(f"当前阶段非法: {current}")
@@ -1666,7 +1822,13 @@ def phase_enter(
     )
     _append_phase_history(
         state,
-        {"phase": phase, "status": "active", "empty": bool(empty), "at": _now()},
+        {
+            "roadmap": roadmap_id,
+            "phase": phase,
+            "status": "active",
+            "empty": bool(empty),
+            "at": _now(),
+        },
     )
     write_current(contract, state)
     refresh_current(contract)
@@ -1686,6 +1848,8 @@ def phase_enter(
         "plan": str(plan_path) if plan_path.is_file() else None,
         "status": "active",
         "empty": bool(empty),
+        "previous_empty": False,
+        "converted": False,
     }
 
 
@@ -1837,12 +2001,18 @@ def phase_exit(
         )
     use_empty = phase_empty
     tasks = _phase_tasks(contract, roadmap_id, phase)
+    warnings: list[str] = []
     if use_empty:
         if structured and phase == "P6":
             raise RoadmapError("P6 关闭阶段不可为空")
         if tasks:
             raise RoadmapError(
                 f"{phase} 为空阶段但存在 {len(tasks)} 个任务；空阶段不得建任务"
+            )
+        if structured and _phase_plan_path(contract, roadmap_id, phase).is_file():
+            warnings.append(
+                f"{phase} 为空阶段但存在 PLAN.md；空阶段不生成 PLAN，"
+                "该计划不会被当作阶段证据（如已确认增量请先转非空）"
             )
     unfinished = [
         task for task in tasks if task.get("status") not in {"accepted", "cancelled"}
@@ -1927,7 +2097,7 @@ def phase_exit(
             force=force,
             approved_by=approver,
             note=note,
-            extra_errors=_p6_prior_phase_errors(state),
+            extra_errors=_p6_prior_phase_errors(state, roadmap_id),
         )
         if not p6_checklist["ok"]:
             raise RoadmapError(
@@ -2017,6 +2187,7 @@ def phase_exit(
     _append_phase_history(
         state,
         {
+            "roadmap": roadmap_id,
             "phase": phase,
             "status": "exited",
             "empty": use_empty,
@@ -2060,5 +2231,6 @@ def phase_exit(
         "empty": use_empty,
         "spm_freeze": str(spm_freeze_path) if spm_freeze_path else None,
         "spm_warnings": spm_warnings,
+        "warnings": warnings,
         "close_checklist": p6_checklist,
     }

@@ -1212,9 +1212,36 @@ def doctor_warnings(root: str | Path) -> list[str]:
         contract = _contract_path(root, _load_yaml(local_path))
     except WorkspaceError:
         return []
+    from . import roadmap as roadmap_mod
+    from .state import read_current
     from .task import ACTIVE_STATUSES, task_security_errors, task_security_warnings
 
     warnings: list[str] = []
+    # MFP-0067 A5：空阶段存在 PLAN/任务时给出 fail-closed 告警（非阻断、不判脏数据）。
+    try:
+        current_state = read_current(contract)
+        current_roadmap = str(current_state.get("roadmap") or "")
+        current_phase = str(current_state.get("phase") or "")
+        structured = bool(current_roadmap) and roadmap_mod.is_p1_p6(
+            contract, current_roadmap
+        )
+    except Exception:  # noqa: BLE001 - doctor 提示不得因单点失败中断
+        current_state = {}
+        current_roadmap = current_phase = ""
+        structured = False
+    if structured and current_phase and bool(current_state.get("phase_empty")):
+        phase_dir = contract / "roadmap" / current_roadmap / "phases" / current_phase
+        if (phase_dir / "PLAN.md").is_file():
+            warnings.append(
+                f"当前阶段 {current_phase} 为空阶段但存在 PLAN.md：确认增量后运行 "
+                f"mf phase enter {current_phase} --reason <原因> 转非空；否则移除该计划"
+            )
+        task_files = list((phase_dir / "tasks").glob("T*/TASK.yaml"))
+        if task_files:
+            warnings.append(
+                f"当前阶段 {current_phase} 为空阶段但存在 {len(task_files)} 个任务："
+                "空阶段不得建任务；先转非空或清理任务卡"
+            )
     for path in sorted((contract / "roadmap").glob("*/phases/*/tasks/T*/TASK.yaml")):
         try:
             data = _load_yaml(path)

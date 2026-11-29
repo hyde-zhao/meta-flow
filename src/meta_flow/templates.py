@@ -1332,7 +1332,7 @@ color: blue
 - 用可验证单元（VU）/effort/风险给出 `mf roadmap sizing <R>` 建议；不用功能点/故事点自动分类。
 - 版本流程由用户显式决定：`mf roadmap classify <R> --flow large|small|bugfix|patch|program
   --decided-by user --reason ...`（用户终端；写 VERSION/SIZING/ledger）。
-- `mf phase show` 显示 required/merged_into/skipped；空阶段不建任务/报告；P4=验证/验收（trial 可选）。
+- `mf phase show` 显示 required/merged_into/skipped；空阶段不建任务/报告；P4=验证/验收（trial 可选）。先声明空阶段后发现已批准增量：`mf phase enter <P> --reason <原因>` 将 active-empty 转非空（追加事件）；已 exited 阶段不可重入，`--force` 不绕过。
 - 实现任务用 `estimate/verify/slice` 字段（spec-R1-VERSION V1/V2/V8）；缺项 legacy warning。
 - 提交后自撤回：下游未处理时作者可 `mf task withdraw`；已处理改用 rework/CHG/BUG/新任务。
 

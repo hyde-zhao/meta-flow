@@ -723,7 +723,8 @@ def create_task(
     if structured and bool(state.get("phase_empty")):
         raise TaskError(
             f"当前阶段 {phase} 为空阶段（--empty），不得创建任务；"
-            "请先退出并用非空阶段重新进入"
+            f"如增量已获批准，先运行 mf phase enter {phase} --reason <原因> 转非空；"
+            "否则用 mf phase exit --empty 退出当前阶段"
         )
     if structured and phase == "P3":
         gate = state.get("last_phase_gate") or {}

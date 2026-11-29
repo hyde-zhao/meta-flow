@@ -4,7 +4,7 @@
 
 ## 状态
 
-**v1.2.0 / R2 1.2.x（P3 发布候选）**。当前已实现安装、工作区、MFP、P1–P6 发布列车、WIDP、branch-aware 与质量/控制闭环：
+**v1.2.1 / R2 1.2.x（P4 增量热修复）**。当前已实现安装、工作区、MFP、P1–P6 发布列车、WIDP、branch-aware 与质量/控制闭环：
 
 ```text
 mf bootstrap
@@ -45,7 +45,7 @@ mf hook pretool / mf hook session-start
 
 ```bash
 UV_NO_CACHE=1 uv tool install --force git+ssh://git@github.com/hyde-zhao/meta-flow@main
-mf --version        # 应为 1.2.0
+mf --version        # 应为 1.2.1
 mf bootstrap
 ```
 

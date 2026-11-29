@@ -1,6 +1,6 @@
 # Meta Flow 用户手册
 
-> 适用版本：meta-flow **1.2.0**（V1/R2 1.2.x）。R1 1.1.x 与 R0 1.0.x 为历史版本，仅作迁移参考。
+> 适用版本：meta-flow **1.2.1**（V1/R2 1.2.x）。R1 1.1.x 与 R0 1.0.x 为历史版本，仅作迁移参考。
 > 本手册描述 R2 的 P1–P6 发布列车、WIDP 与角色/信息流/任务流程；具体参数以 `mf <命令> --help` 为准。
 
 ## 目录
@@ -17,7 +17,7 @@
 
 ### 0.1 版本规则
 
-- 版本公式：`x.y.z = V.R.patch`。当前 **V1/R2 = 1.2.x（工具版本 1.2.0）**；
+- 版本公式：`x.y.z = V.R.patch`。当前 **V1/R2 = 1.2.x（工具版本 1.2.1）**；
   V1/R1 = 1.1.x（已关闭，历史）；V1/R0 = 1.0.x（已关闭，历史）。
 - 版本单一来源：`pyproject.toml`、源码 `__version__`、`delivery.yaml`、
   `RELEASE-NOTES.md` 与发布清单 `release/RELEASE-<version>.yaml` 必须一致；
@@ -216,6 +216,7 @@ D0/D1 不得由执行者在实施中自行决定；缺失时写 BLOCKED/交接�
 ```bash
 mf phase show                 # P1–P6 状态、version_target、最新发布、branch
 mf phase enter P4 --empty     # P1–P5 可空阶段；P6 不可空
+mf phase enter P4 --reason "用户批准增量"   # active-empty 转非空（恢复路径）
 mf phase exit --empty         # 空阶段退出不建 REPORT/HANDOFF
 mf phase exit --approved-by user   # 非空阶段按门禁退出（P1/P3/P4/P5/P6 用户门）
 
@@ -229,6 +230,15 @@ mf release show --version 1.2.0
 - 阶段固定 P1–P6、单向推进，不能跳阶/并行/回退；P1–P5 可空（显式 `--empty`，
   不建任务/PLAN/REPORT），P6 不可空。P3 退出只记录 `x.y.0` 发布授权；
   **正式 freeze 在 P3 退出后、P4 进入前**。
+- **空阶段决策与恢复**：仅在本阶段确认没有 PLAN/任务/报告需求时用
+  `--empty` 进入；空阶段建任务会被拒绝，`mf phase show`/`mf doctor` 对空阶段
+  残留 PLAN/任务给出告警（不判脏数据、不自动删除）。若先声明空阶段后发现
+  已批准的增量：在当前 `active-empty` 阶段运行 `mf phase enter <P>
+  --reason <原因>` 即追加 `phase.enter<empty=false>` 事件并转非空，原因写入
+  ledger 与 `phase_history`；转换后已有 PLAN/任务即合法。**只能空转非空**：
+  非空阶段不能改为空阶段；已 `exited/passed/skipped` 的阶段不可重入
+  （`--force` 也不绕过）。新路标 `mf roadmap plan <R> --activate` 默认 P1
+  active 非空，可直接写 PLAN/创建任务。
 - R2+ 不再使用 `flow_profile`/`phase_plan` 阶段门禁；`mf roadmap classify`
   对 R2+ 活动路标非 0 退出。`roadmap_kind` 仅用于报告。
 - 发布分层：`x.y.0` 首发/安装面/工具链由 maintainer 发布；P4/P5 常规 `x.y.z`
@@ -246,7 +256,7 @@ mf release show --version 1.2.0
 git clone git@github.com:hyde-zhao/meta-flow.git
 cd meta-flow
 UV_NO_CACHE=1 uv tool install --force .
-mf --version        # 应为 1.2.0
+mf --version        # 应为 1.2.1
 mf bootstrap
 mf doctor --global
 ```
@@ -973,6 +983,9 @@ mf maintainer authorize-external --action '<动作>' --reason '<原因>'
 | 写 `.meta-flow/handoffs|dev-records/<task>.md` 被拒 | 1.0.2 起仅当前 in_progress 任务的本地副本可写；提交后需 manager 重开 |
 | 安装镜像被 git 跟踪 | 确认 `.gitignore` 含 `# >>> meta-flow install mirror >>>` 块；运行 `mf install/upgrade` 修复 |
 | `mf roadmap classify` 对 R2+ 非 0 退出 | 预期：`flow_profile` 已退场，使用固定 P1–P6；R0/R1 历史 profile 只读 |
+| `mf task create` 报当前阶段为空阶段 | 若增量已获批准：`mf phase enter <P> --reason <原因>` 将 active-empty 转非空（追加 `phase.enter<empty=false>`）；否则 `mf phase exit --empty` 退出。已 `exited` 阶段不可重入，`--force` 不绕过 |
+| `mf phase show` 报空阶段存在 PLAN/任务 | fail-closed 告警：先确认增量并转非空，或移除 PLAN/清理任务卡；工具不自动删除、不判脏数据 |
+| 新路标激活后能否直接建任务 | `mf roadmap plan <R> --activate` 默认 P1 active 非空；若历史状态残留 `phase_empty=true`，用 `mf phase enter P1 --reason <原因>` 转非空 |
 | `mf release freeze` 报“仅允许 alpha/预发布” | P3 active 不能正式 freeze；先 `mf phase exit P3 --approved-by user` 再冻结 `x.y.0` |
 | `mf release freeze` 报 `--task` 缺失 | R2+ 正式发布必须链接 release task（`--task R2-P3-T008`）且 `release_version` 匹配 |
 | `mf release check` 报 `release_notes` | 根 `RELEASE-NOTES.md` 缺少 `## <version>` 小节；先同步发布说明再 check |
