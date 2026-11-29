@@ -1,0 +1,79 @@
+id: MFP-0068
+title: P4/P5 轻量 IT 的 spec_lite 无法创建：mf task create 强制 spec_package accepted SP，P4
+  设计无法派发
+status: submitted
+priority: must
+category: cli
+classification: bug
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-29T14:22:04.743483+00:00'
+  mf_version: 1.2.2
+  platform: linux
+  agent: manager
+problem: 'P4/P5 轻量 IT 的文档路径不可用：standards/TASK-CARD.md 与 SPEC-R2-VERSION §S9.6 规定 P4/P5
+  轻量 IT 可 `spec_package: null` + 任务内 spec-lite；但 `mf task create`： (1) 不带 --spec-package
+  → 错误“IT 必须引用 accepted SP（TASK.yaml spec_package: SP-xx）”； (2) `--spec-package SP-07`
+  → 错误“spec_package SP-07 未找到 accepted SP（DP spec_packages/SPM）”，因为仅扫描 P2 design DP（P2
+  已退出/冻结），P4 DP-lite（specs/ 或 roadmap/<R>/phases/P4/design/）不被识别； (3) `--from` YAML
+  含 `spec_package: null` + `spec_lite` 仍被同一校验拒绝。 结果：P4 设计可选路径无法派发 IT，只能改回 P2 冻结基线重基线或手工改
+  TASK.yaml。'
+context:
+  scenario: R2/P4 增量批次：T001 design + T002 review 已 accepted（PASS_WITH_RISK），DP-lite
+    `specs/DP-R2-P4-WIDP-TEMPLATES.md` 记录 SP-07（single_subproject=meta-flow，status
+    accepted，spec_acceptance mode=manual accepted_by=manager）。manager 创建 T003 实施任务时
+    三条路径均被拒，批次受阻。
+  reproduction:
+  - 'mf task create --project-dir <meta-flow> --delivery meta-flow --kind implement
+    ...（无 --spec-package）→ 错误: SP→IT 派发校验失败: IT 必须引用 accepted SP（TASK.yaml spec_package:
+    SP-xx）'
+  - 'mf task create ... --spec-package SP-07 → 错误: spec_package SP-07 未找到 accepted
+    SP（DP spec_packages/SPM）'
+  - 'mf task create --from /tmp/task.yaml（spec_package: null + spec_lite）→ 同一错误'
+  - 将 DP-lite 复制到 roadmap/R2/phases/P4/design/DP-R2-P4-WIDP-TEMPLATES.md 后重试 → 仍不识别
+  - P2 design（DP-R2-01）含 SP-01..06 accepted；P2 已 exited，SPEC 规定 P2 后变更 SP 走 CHG 重基线
+  expected: 'P4/P5 单子项目轻量 IT 允许 `spec_package: null` + `spec_lite`（scope/interfaces/
+    acceptance/dependencies）创建并 start；start 记录缺省 warning 且不硬失败；或提供显式 `--spec-lite`
+    通道；或扫描当前 phase DP-lite/SPM。P2/P3 IT 继续强制 accepted SP； 未 accepted/未知/跨子项目仍拒绝。不得要求修改已冻结
+    P2 基线才能创建 P4 IT。'
+  actual: create 阶段硬拒绝 spec_package null；P4 DP-lite 不注册；--from 同样拒绝；仅能 P2 重基线或直接编辑
+    TASK.yaml。
+  evidence:
+  - '错误: SP→IT 派发校验失败: IT 必须引用 accepted SP（TASK.yaml spec_package: SP-xx）'
+  - '错误: SP→IT 派发校验失败: spec_package SP-07 未找到 accepted SP（DP spec_packages/SPM）'
+  - 证据文件：meta-flow-contract/specs/DP-R2-P4-WIDP-TEMPLATES.md（SP-07 accepted）；specs/SPEC-R2-P4-WIDP-TEMPLATES.md
+    §4.5/G8
+  - 规范：standards/TASK-CARD.md §WIDP（P4/P5 轻量 IT spec_lite）；SPEC-R2-VERSION §S9.6
+  affected:
+  - task create/start 校验
+  - widp.collect_spec_packages（P2-only）
+  - P4/P5 派发与设计可选路径
+  - docs/tests（TASK-CARD 与实现一致性）
+acceptance:
+- 'A1: P4/P5 单子项目轻量 IT 可 `spec_package: null` + `spec_lite` 创建；`mf task start` 成功并记录
+  warning（不硬失败）'
+- 'A2: P2/P3 IT 仍强制 accepted SP；未 accepted/未知/跨子项目 SP 拒绝；1 SP=1 IT 默认不变'
+- 'A3: 或提供等价显式通道（如 `mf task create --spec-lite <yaml/file>` 或 `mf task create --from`
+  支持 spec_lite），行为与 TASK-CARD/SPEC 一致'
+- 'A4: P4/P5 DP-lite/SPM（specs/ 或 phase design）可被识别，或明确文档化不支持并提供替代；不得静默/要求改冻结 P2'
+- 'A5: 测试覆盖 create/start/validate/state rebuild；用 R2 P4 T003 场景复跑；负向矩阵与 P2/P3 回归'
+testing_plan: contract 副本夹具：P4 DP-lite 含 SP-07 accepted → create IT（spec_package null
+  + spec_lite）→ start（warning）→ validate/rebuild；负向：P2/P3 未 accepted/未知/跨子项目； 回归 P3
+  spec_package 任务与 R0/R1 历史。
+rollback: 行为增量；保留 P2/P3 强制；spec_lite 仅 P4/P5 单子项目；文档同步；不迁移数据。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-29T14:22:23.229087+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0068.yaml
+digest: sha256:176055808a84b339d4cbeb74a87a78e626625e57bbbd4900f9542a10936ce6a7

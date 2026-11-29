@@ -1,0 +1,20 @@
+id: BUG-0013
+kind: bug
+title: P4/P5 轻量 IT 的 spec_lite 无法创建：mf task create 强制 spec_package accepted SP，P4
+  设计无法派发
+status: open
+source_mfp: MFP-0068
+source_project: meta-flow
+acceptance:
+- 'A1: P4/P5 单子项目轻量 IT 可 `spec_package: null` + `spec_lite` 创建；`mf task start` 成功并记录
+  warning（不硬失败）'
+- 'A2: P2/P3 IT 仍强制 accepted SP；未 accepted/未知/跨子项目 SP 拒绝；1 SP=1 IT 默认不变'
+- 'A3: 或提供等价显式通道（如 `mf task create --spec-lite <yaml/file>` 或 `mf task create --from`
+  支持 spec_lite），行为与 TASK-CARD/SPEC 一致'
+- 'A4: P4/P5 DP-lite/SPM（specs/ 或 phase design）可被识别，或明确文档化不支持并提供替代；不得静默/要求改冻结 P2'
+- 'A5: 测试覆盖 create/start/validate/state rebuild；用 R2 P4 T003 场景复跑；负向矩阵与 P2/P3 回归'
+created_at: '2026-11-29T15:05:50.665809+00:00'
+resolution:
+  version: null
+  commit: null
+  note: open; P4/P5 spec_lite tool gap; deferred to next version

@@ -1,0 +1,84 @@
+id: MFP-0069
+title: blocked 任务扩卡后 worker 无 reopen 通道：start/rework/submit 均拒绝且无 lease 无法写 handoff
+status: submitted
+priority: should
+category: feature
+classification: undecided
+source:
+  project: meta-flow
+  role: worker
+  created_by: worker
+  created_at: '2026-11-29T14:52:00.958096+00:00'
+  mf_version: 1.2.2
+  platform: linux
+  agent: worker
+problem: 任务以 BLOCKED 提交后（status=blocked、next_owner=manager），manager 扩卡 allowed_paths（R2-P4-T004
+  增加 USER-MANUAL.md、uv.lock、CHANGELOG.md）但未把卡 重新打开；worker 用 mf task start / mf task
+  rework / mf task submit --blocked 三个原生通道全部被状态机拒绝。同时因无 lease，worker 不能写任务 bundle
+  的 handoff/dev-record/evidence，也不能写本地 .meta-flow/handoffs|dev-records 副本， 甚至不能读取自己的上一轮
+  handoff（Read hook 与 mf context expand 均拒绝）。 结果是“记录错误并 BLOCKED 提交”的指令无法执行，任务无法从 blocked
+  回到可执行态， 只能由人工/manager 在 CLI 之外处理。
+context:
+  scenario: R2-P4-T004（RELEASE-1.2.3）上一轮以 BLOCKED 提交；manager 扩卡 allowed_paths 后 要求
+    worker-t004b 用 mf task start 重新开始执行 B1–B3。任务卡 status 仍为 blocked、 next_owner=manager、lease=null。
+  reproduction:
+  - mf task show R2-P4-T004 --packet --project-dir <meta-flow>：status=blocked, next_owner=manager,
+    lease=null；allowed_paths 已含 USER-MANUAL.md/uv.lock/CHANGELOG.md
+  - 'mf task start R2-P4-T004 --owner worker-t004b --project-dir <meta-flow> => exit
+    1：错误: 任务 R2-P4-T004 当前状态 blocked 不能 start'
+  - 'mf task rework R2-P4-T004 --owner worker-t004b --note ''manager 已扩卡 allowed_paths，重新开始执行
+    B1-B3'' => exit 1：错误: 任务 R2-P4-T004 当前状态 blocked 不能 rework'
+  - 'mf task submit R2-P4-T004 --owner worker-t004b --blocked => exit 1：错误: 任务 R2-P4-T004
+    当前状态 blocked 不能 submit'
+  - Write .meta-flow/handoffs/R2-P4-T004.md => PreToolUse hook 拒绝：worker 写入不在当前任务
+    allowed_paths 内（task=无 lease）
+  - Read <contract>/roadmap/R2/phases/P4/tasks/T004/handoff.md => PreToolUse hook
+    拒绝（task=无 lease）
+  - mf context expand <contract>/.../T004/handoff.md --reason packet_missing => exit
+    1：worker 只能展开自己的任务 bundle…不能直接 expand 契约基线
+  - 'mf context show --project-dir <meta-flow> => “任务 bundle 文件:（空） 热区总量: 0B”，无活动
+    bundle'
+  - uv lock --offline --check => exit 1：Resolved 9 packages in 10ms；The lockfile at
+    uv.lock needs to be updated（离线解析可用，reopen 后 B2 可执行；未手改 lock）
+  expected: 1) manager 扩卡后存在明确的原生 reopen 语义（例如 mf task start --reopen 仅 manager， 或
+    mf task accept --verdict NEEDS_REWORK 后 worker 可 mf task rework），且 mf task prompt
+    明确写出下一步命令；2) blocked 卡允许 worker 幂等追加 BLOCKED handoff（或至少允许写 当前任务的 process bundle/本地副本），以便留下阻塞证据；3)
+    无 lease 时仍允许读取当前 任务自己已提交的 handoff（只读、记 READ-LOG），避免重复阻塞。
+  actual: blocked 是终态式状态：start/rework/submit 均拒绝；无 lease 时 process bundle 写入被 hook
+    拒绝、上一轮 handoff 不可读；worker 无法执行 manager 的“记录错误并 BLOCKED 提交” 指令，也无法自行恢复任务。唯一可写通道只剩
+    .meta-flow/improvements/MFP-*.yaml。
+  evidence:
+  - '任务包: mf task show R2-P4-T004 --packet（packet_digest 1c051767541737458808ef21e1c054785214bc0ac730543a54e6042a06545236）'
+  - 终端原始输出见本 MFP reproduction；命令均在 /home/hyde/workspace/meta-flow/meta-flow 执行
+  - '上一轮任务 bundle handoff: /home/hyde/workspace/meta-flow/meta-flow-contract/roadmap/R2/phases/P4/tasks/T004/handoff.md（无
+    lease 不可读）'
+  affected:
+  - worker 的 BLOCKED→返工闭环
+  - manager 扩卡后重新派发流程
+  - R2-P4-T004（RELEASE-1.2.3）发布准备进度
+acceptance:
+- 集成测试：创建任务→BLOCKED 提交→manager 扩 allowed_paths→worker mf task start：在 manager 显式 reopen
+  前仍拒绝且错误信息给出 reopen 命令；reopen 后 start 成功
+- 集成测试：blocked 任务 worker 可写当前任务 process bundle handoff/dev-record/evidence 并幂等 submit
+  --blocked（审计记录），或明确文档说明必须由 manager 代写
+- 集成测试：无 lease 时 worker 可只读当前任务已提交 handoff（写 READ-LOG），不可读其他任务
+- mf task prompt 在 blocked 卡上输出可执行 reopen 命令与 next_owner，不留空下一责任
+testing_plan: 在 tests/ 增加任务状态机集成测试，覆盖 blocked→(manager reopen)→ready/rework 的正常 路径与四类拒绝路径；hook
+  测试覆盖无 lease 时当前任务 process bundle 的读写白名单； 更新 CLI help/文档说明 reopen 语义。先在临时 META_FLOW_HOME
+  中复现，不触碰生产 workspace。
+rollback: 回滚 CLI/状态机与 hook 白名单改动即可；无数据迁移。若仅改提示文案，可直接 revert。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+imported_from: /home/hyde/workspace/meta-flow/meta-flow/.meta-flow/improvements/MFP-meta-flow-0004.yaml
+submitted_at: '2026-11-29T14:54:43.642212+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0069.yaml
+digest: sha256:053b588af39fd783c9342ef9e61d42f5f1dca6c9299843c1aecad7db47f51461

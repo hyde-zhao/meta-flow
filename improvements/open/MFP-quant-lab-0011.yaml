@@ -84,7 +84,8 @@ resolution:
   tests: []
   verified_by: null
   verified_at: null
-  note: null
+  note: '1.2.3: WIDP templates/install distribution delivered; mf dtp/doctor full
+    DTP validation/improve-ID deferred (A2/A5/A7); see RELEASE-NOTES#1.2.3'
 submitted_at: '2026-11-29T12:10:03.415164+00:00'
 inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-lab/MFP-quant-lab-0011.yaml
 digest: sha256:89b753ca1e0d1664437acb6c80920d08530e5f2b1e264222d962b507a532ea31

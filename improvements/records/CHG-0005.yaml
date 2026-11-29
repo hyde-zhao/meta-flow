@@ -1,7 +1,7 @@
 id: CHG-0005
 kind: change
 title: WIDP 交付流程缺少 DTP 等交付件模板/命令/安装同步（需 meta-flow 全量自检）
-status: open
+status: accepted
 source_mfp: MFP-quant-lab-0011
 source_project: quant-lab
 acceptance:
@@ -20,4 +20,5 @@ created_at: '2026-11-29T12:33:24.270684+00:00'
 resolution:
   version: null
   commit: null
-  note: null
+  note: '1.2.3: WIDP templates/install distribution delivered; mf dtp/doctor full
+    DTP validation/improve-ID deferred (A2/A5/A7); see RELEASE-NOTES#1.2.3'
