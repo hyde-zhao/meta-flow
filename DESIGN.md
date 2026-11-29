@@ -769,7 +769,7 @@ draft --(manager ready)--> ready --(worker start)--> in_progress
 in_progress --(worker submit)--> submitted
 submitted --(manager accept)--> accepted
 submitted --(manager reject)--> rejected --(worker start)--> in_progress
-ready --(manager cancel)--> cancelled
+ready --(manager reject/withdraw 自持 review/verify/document/decision)--> cancelled|rejected
 ```
 
 角色权限：
@@ -779,7 +779,7 @@ ready --(manager cancel)--> cancelled
 | create / plan / ready | ✓ | - |
 | prompt / graph / accept / reject / release | ✓ | - |
 | list / show | 全部 | 仅本交付库 |
-| start / submit | - | ✓ |
+| start / submit | ✓（仅自持 review/verify/document/decision；实现/设计仍 worker-only） | ✓ |
 | 修改验收标准 | 禁止（只能返工/CHG） | 禁止 |
 
 ### 7.4 DAG、wave 与冲突检测
@@ -1244,7 +1244,7 @@ review:
 | roadmap/phase/req | - | ✓ | - |
 | task create/plan/graph/prompt/accept/reject/release | - | ✓ | - |
 | task list/show | - | ✓（全部） | ✓（本库） |
-| task start/submit | - | - | ✓ |
+| task start/submit | - | ✓（仅自持 review/verify/document/decision） | ✓ |
 | bug add/list/show/update/close | - | ✓ | 只读（本任务相关） |
 | knowledge add/list/show/render | - | ✓ | 只读（任务包注入） |
 | verify record | - | ✓ | ✓（本人任务） |

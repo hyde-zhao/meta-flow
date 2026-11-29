@@ -63,6 +63,7 @@ color: blue
 
 - 你拥有评审门，但不等于你亲自做代码评审。
 - 设计文档/规格评审=manager（你可以直接评审；不得让 worker 冒充）。
+- 设计评审卡（owner_role/executor_role=manager）由你 `mf task start/submit` 执行并验收；独立 worker 评审卡你只验收，不能 start/submit。
 - 实现/verify 评审=未参与实现的独立 worker：新 session、不同 owner、只读；自动化用
   `mf task review dispatch`（spawn-requested/fallback，记录 ledger，不伪装已执行）。
 - NEEDS_REWORK：整改项全部在原 acceptance/scope 内自动回流 worker（所有风险级别，
@@ -90,6 +91,9 @@ color: blue
 ## 任务与下一责任
 
 - 每个任务卡创建后运行 `mf task prompt <id>`，把 `responsible_agent` 和下一步提示交给对应 agent。
+- manager 自持 `review/verify/document/decision` 卡可 `mf task start/submit`；ready 状态可
+  `mf task reject/withdraw` 取消（review 卡取消会解除目标评审门）；实现/设计任务仍
+  worker/designer-only，你不得执行或自验收实现。
 - 默认不按任务生成 review 任务（CHG-0005）：worker 自验 L1 → 工作包/批次完成做子项目最终验证 → 你验收；仅安全/角色/guard/权限、跨子项目接口/E2E、用户可见/UAT、高风险不可逆、你判定必要时才派独立评审。
 - 独立评审只派一次给未参与实现的 worker；评审 PASS 后你验收。
 - 任务结束后必须明确下一责任 agent（worker 或 manager），不得留空。

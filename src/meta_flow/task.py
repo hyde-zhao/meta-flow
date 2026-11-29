@@ -24,7 +24,9 @@ from .workspace import (
 
 TASK_ID_RE = re.compile(r"^(R\d+)-(P\d+)-T(\d{3})$")
 RISKS = ("low", "medium", "high", "critical")
-KINDS = ("implement", "design", "verify", "document", "review", "fix")
+KINDS = ("implement", "design", "verify", "document", "review", "fix", "decision")
+# BUG-0009 A1：manager 可执行的非实现类任务；executor_role 必须为 manager。
+MANAGER_EXECUTABLE_KINDS = frozenset({"review", "verify", "document", "decision"})
 ACTIVE_STATUSES = {
     "draft",
     "ready",
@@ -65,6 +67,15 @@ PACKET_BUDGET_TIERS: dict[str, dict[str, int]] = {
     "L": {"files": 50, "bytes": 524288},
     "XL": {"files": 60, "bytes": 1048576},
 }
+
+
+def _default_owner_for(kind: str) -> str:
+    """任务默认责任主体：design=designer，decision=manager，其余=worker。"""
+    if kind == "design":
+        return "designer"
+    if kind == "decision":
+        return "manager"
+    return "worker"
 
 
 class TaskError(Exception):
@@ -367,7 +378,7 @@ def task_scope_errors(contract: str | Path, data: dict[str, Any]) -> list[str]:
         if not delivery:
             # 兼容未注册子项目的单项目/历史工作区、design/review 合同层任务；
             # 注册了子项目的实现类任务必须绑定。
-            if registered and data.get("kind") not in {"design", "review"}:
+            if registered and data.get("kind") not in {"design", "review", "decision"}:
                 errors.append("single_subproject 任务必须绑定 delivery")
         elif known and delivery not in known:
             errors.append(
@@ -557,8 +568,9 @@ def _bind_task_delivery(
                 f"未知子项目 delivery={delivery}；已注册: {', '.join(sorted(known))}"
             )
         return delivery, delivery_project_dir(contract, delivery)
-    if kind in {"design", "review"}:
-        # design 在设计区/合同层执行，review 继承目标；不强制子项目工作目录。
+    if kind in {"design", "review", "decision"}:
+        # design 在设计区/合同层执行，review 继承目标，decision 记录 manager 决策；
+        # 不强制子项目工作目录。
         return None, None
     if mode != "single_subproject":
         return None, None
@@ -606,10 +618,8 @@ def _task_data(
         "title": title,
         "kind": kind,
         "status": status,
-        "owner_role": owner_role or ("designer" if kind == "design" else "worker"),
-        "executor_role": executor_role
-        or owner_role
-        or ("designer" if kind == "design" else "worker"),
+        "owner_role": owner_role or _default_owner_for(kind),
+        "executor_role": executor_role or owner_role or _default_owner_for(kind),
         "next_owner": next_owner,
         "roadmap": roadmap,
         "phase": phase,
@@ -748,7 +758,8 @@ def create_task(
     if risk not in RISKS:
         raise TaskError(f"risk 只能是 {'|'.join(RISKS)}")
 
-    mode = review_mode or (data.get("review") or {}).get("mode") or DEFAULT_REVIEW[risk]
+    default_mode = "manager" if kind == "decision" else DEFAULT_REVIEW[risk]
+    mode = review_mode or (data.get("review") or {}).get("mode") or default_mode
     if mode not in {"manager", "independent", "user"}:
         raise TaskError("review.mode 只能是 manager|independent|user")
     if kind != "review" and risk in {"high", "critical"}:
@@ -868,7 +879,7 @@ def create_task(
     # WP-F1/T033：责任主体与执行者分离（MFP-0035/ADR-007）。
     # design 默认 designer；implement/fix/document/verify 默认 worker；
     # review 由独立评审者（worker 身份）执行。非默认主责需 manager 显式确认。
-    default_owner = "designer" if kind == "design" else "worker"
+    default_owner = _default_owner_for(kind)
     requested_owner = str(data.get("owner_role") or owner_role or default_owner)
     requested_executor = str(
         data.get("executor_role") or executor_role or requested_owner
@@ -899,6 +910,16 @@ def create_task(
         }
     if requested_executor == "designer" and requested_owner != "designer":
         raise TaskError("designer 执行者只能对应 designer 责任主体")
+    if kind == "review" and reviews:
+        review_target = _load(_task_path(contract, str(reviews)))
+        expected_reviewer = reviewer_role(review_target)
+        if requested_owner != expected_reviewer or requested_executor != expected_reviewer:
+            raise TaskError(
+                f"评审任务执行者/责任主体必须是 {expected_reviewer}"
+                f"（被评审任务 {reviews} kind={review_target.get('kind')}）；"
+                f"当前 owner_role={requested_owner}, executor_role={requested_executor}；"
+                "设计文档/规格评审=manager，实现/verify 评审=未参与实现的独立 worker"
+            )
 
     tasks_dir = contract / "roadmap" / roadmap / "phases" / phase / "tasks"
     tasks_dir.mkdir(parents=True, exist_ok=True)
@@ -976,7 +997,7 @@ def create_task(
         review_id = f"{roadmap}-{phase}-T{review_num:03d}"
         review_bundle = _bundle(contract, review_id)
         (review_bundle / "evidence").mkdir(parents=True, exist_ok=True)
-        review_executor = "manager" if kind == "design" else "worker"
+        review_executor = reviewer_role(task)
         review_task = _task_data(
             review_id,
             f"Review {task_id}: {title}",
@@ -986,7 +1007,7 @@ def create_task(
             delivery=delivery,
             risk=risk,
             effort="S",
-            review_mode="manager",
+            review_mode="manager" if review_executor == "manager" else "independent",
             reviews=task_id,
             review_scope=scope,
             allowed_paths=[],
@@ -1096,6 +1117,18 @@ def validate_task(project: str | Path, task_id: str) -> dict[str, Any]:
         and not data.get("owner_confirmation")
     ):
         mapping.append("design 责任主体非 designer 但缺少 manager 确认审计")
+    if data.get("kind") == "review" and data.get("reviews"):
+        target = _find_task_data(contract, str(data["reviews"]))
+        if target is None:
+            mapping.append(f"review 目标不存在: {data.get('reviews')}")
+        else:
+            expected = reviewer_role(target)
+            if str(executor or "") != expected:
+                mapping.append(
+                    f"review 执行者应为 {expected}"
+                    f"（目标 kind={target.get('kind')}），当前 owner_role={owner}, "
+                    f"executor_role={executor}；不得生成无人可执行的评审卡"
+                )
     for message in scope_messages + security_messages + mapping:
         (errors if active else warnings).append(message)
     warnings.extend(security_warnings)
@@ -1280,18 +1313,51 @@ def _actor_role() -> str:
 
 
 def _ensure_task_actor(task_id: str, data: dict[str, Any]) -> None:
-    """design 任务只能由 designer 执行；designer 只能执行 design 任务。"""
+    """任务执行者角色校验（BUG-0009 A1/A4）。
+
+    - manager 只能执行 owner_role/executor_role=manager 的
+      review/verify/document/decision 任务；实现/设计任务保持 worker/designer；
+    - 任何角色不得冒充其他角色的执行者（worker 不能冒充 manager 评审）；
+    - 独立评审（worker/designer executor）manager 只验收，不执行。
+    """
     role = _actor_role()
+    kind = str(data.get("kind") or "")
     executor = str(data.get("executor_role") or data.get("owner_role") or "worker")
+    owner = str(data.get("owner_role") or executor)
+    if role == "maintainer":
+        # maintainer 是 meta-flow 内 root（DP-ROLE-01），保留审计不做角色拒绝。
+        return
+    if role == "manager":
+        if executor != "manager" or owner != "manager":
+            raise TaskError(
+                f"任务 {task_id} 的执行者是 {executor}；manager 只能执行 "
+                "owner_role/executor_role=manager 的评审/验证/文档/决策任务，"
+                "实现/设计任务由对应执行者完成，manager 只评审/验收",
+                3,
+            )
+        if kind not in MANAGER_EXECUTABLE_KINDS:
+            raise TaskError(
+                f"任务 {task_id} 是 {kind} 任务；manager 不得执行实现/设计任务"
+                "（实现类任务 worker-only，manager 不得执行或自验收实现）",
+                3,
+            )
+        return
+    if executor == "manager":
+        raise TaskError(
+            f"任务 {task_id} 的执行者是 manager；{role} 不得冒充 manager 评审/验收",
+            3,
+        )
     if executor == "designer":
         if role != "designer":
             raise TaskError(
                 f"design 任务 {task_id} 的执行者是 designer；{role} 不得冒充 designer"
-                "（请在用户终端 mf role --as designer --reason <原因>）"
+                "（请在用户终端 mf role --as designer --reason <原因>）",
+                3,
             )
     elif role == "designer":
         raise TaskError(
-            f"任务 {task_id} 的执行者是 {executor}；designer 只能执行 design 任务"
+            f"任务 {task_id} 的执行者是 {executor}；designer 只能执行 design 任务",
+            3,
         )
 
 
@@ -1603,14 +1669,19 @@ def withdraw_task(
     """
     path, data = load_task(project, task_id)
     _ensure_task_actor(task_id, data)
-    if data.get("status") != "submitted":
-        raise TaskError(
-            f"任务 {task_id} 当前状态 {data.get('status')} 不能 withdraw；"
-            "只有 submitted 且下游未处理时可以撤回"
-        )
     if not str(reason or "").strip():
         raise TaskError("withdraw 必须提供 --reason")
     role = _actor_role()
+    if data.get("status") == "ready":
+        return _cancel_ready_owned_task(
+            project, task_id, path, data, reason=reason, action="withdraw", role=role
+        )
+    if data.get("status") != "submitted":
+        raise TaskError(
+            f"任务 {task_id} 当前状态 {data.get('status')} 不能 withdraw；"
+            "只有 submitted 且下游未处理时可以撤回；ready 只允许 manager "
+            "取消自己拥有的 review/verify/document/decision 任务"
+        )
     executor = str(data.get("executor_role") or data.get("owner_role") or "worker")
     if role != executor and role != "maintainer":
         raise TaskError(
@@ -3107,10 +3178,21 @@ def accept_task(
     review_id = data.get("reviewed_by_task")
     if review_id:
         _, review_task = load_task(project, str(review_id))
-        if review_task.get("status") != "accepted":
-            raise TaskError(f"必须先接受 review 任务 {review_id}")
+        review_status = str(review_task.get("status") or "unknown")
+        if review_status != "accepted":
+            hint = (
+                "；review 已取消/拒绝，请重新评审或由 manager 记录裁决"
+                if review_status in {"cancelled", "rejected"}
+                else "；先 mf task start/submit/accept 完成评审"
+            )
+            raise TaskError(
+                f"必须先接受 review 任务 {review_id}（当前 {review_status}）{hint}"
+            )
         if review_task.get("review_verdict") not in {"PASS", "PASS_WITH_RISK"}:
-            raise TaskError(f"review 任务 {review_id} 结论不是 PASS")
+            raise TaskError(
+                f"review 任务 {review_id} 结论不是 PASS"
+                f"（当前 {review_task.get('review_verdict')}）"
+            )
 
     data["status"] = "accepted"
     data["next_owner"] = "manager"
@@ -3129,13 +3211,114 @@ def accept_task(
     return data
 
 
+def _cancel_ready_owned_task(
+    project: str | Path,
+    task_id: str,
+    path: Path,
+    data: dict[str, Any],
+    *,
+    reason: str,
+    action: str,
+    role: str,
+) -> dict[str, Any]:
+    """manager 取消自己拥有的 ready 任务（BUG-0009 A2）。
+
+    review 卡取消为 cancelled，并解除目标任务的评审门（reviewed_by_task 置空），
+    避免 ready 卡无人可执行造成死锁；verify/document/decision 置 rejected。
+    仅 manager 且 executor_role=manager 的非实现类任务可取消。
+    """
+    kind = str(data.get("kind") or "")
+    executor = str(data.get("executor_role") or data.get("owner_role") or "worker")
+    if role != "manager":
+        raise TaskError(
+            f"{action} ready 任务只允许 manager 取消其拥有的任务（当前 {role}）", 3
+        )
+    owner = str(data.get("owner_role") or executor)
+    if executor != "manager" or owner != "manager" or kind not in MANAGER_EXECUTABLE_KINDS:
+        raise TaskError(
+            f"任务 {task_id} 的 executor_role={executor} kind={kind}；"
+            f"manager 只能 {action} 自己拥有的 review/verify/document/decision "
+            "ready 任务；worker/designer 任务请由其执行者开始或另开 CHG",
+            3,
+        )
+    if not str(reason or "").strip():
+        raise TaskError(f"{action} 必须提供 --reason")
+    contract = resolve_contract(project)
+    linked_target: str | None = None
+    if kind == "review" and data.get("reviews"):
+        target_id = str(data["reviews"])
+        target_path, target = load_task(project, target_id)
+        if str(target.get("reviewed_by_task") or "") == task_id:
+            target["reviewed_by_task"] = None
+            target["review_verdict"] = None
+            target["next_owner"] = "manager"
+            _clear_stale_rework(
+                target, f"review {task_id} 在执行前被 manager {action} 取消"
+            )
+            _save(target_path, target)
+            linked_target = target_id
+            ledger_append(
+                contract,
+                {
+                    "event": "review.unlink",
+                    "review_task": task_id,
+                    "task": target_id,
+                    "reason": str(reason).strip(),
+                },
+            )
+    data["status"] = "cancelled" if kind == "review" else "rejected"
+    data["next_owner"] = "manager"
+    data["rejection_reason"] = str(reason).strip()
+    data["cancelled_at"] = _now()
+    data["cancelled_by"] = "manager"
+    data["lease"] = None
+    _save(path, data)
+    ledger_append(
+        contract,
+        {
+            "event": "task.reject" if action == "reject" else "task.withdraw",
+            "task": task_id,
+            "kind": kind,
+            "reason": str(reason).strip(),
+            "review_task": linked_target,
+            "cancelled": True,
+            "from": "ready",
+            "to": data["status"],
+        },
+    )
+    if linked_target:
+        ledger_append(
+            contract,
+            {
+                "event": "review.cancelled",
+                "review_task": task_id,
+                "task": linked_target,
+                "reason": str(reason).strip(),
+                "from": "ready",
+                "to": "cancelled",
+            },
+        )
+    refresh_current(contract)
+    return data
+
+
 def reject_task(project: str | Path, task_id: str, reason: str) -> dict[str, Any]:
     if not reason.strip():
         raise TaskError("reject 必须给出原因")
     path, data = load_task(project, task_id)
-    if data.get("status") not in {"submitted", "in_progress", "rework", "blocked"}:
-        raise TaskError(f"任务 {task_id} 当前状态 {data.get('status')} 不能 reject")
-    previous = str(data.get("status"))
+    role = _actor_role()
+    status = str(data.get("status") or "")
+    if status == "ready":
+        return _cancel_ready_owned_task(
+            project, task_id, path, data, reason=reason, action="reject", role=role
+        )
+    if status not in {"submitted", "in_progress", "rework", "blocked"}:
+        raise TaskError(
+            f"任务 {task_id} 当前状态 {status} 不能 reject；"
+            "ready 状态只允许 manager 取消自己拥有的 "
+            "review/verify/document/decision 任务"
+        )
+    previous = status
     review_id = data.get("reviewed_by_task")
     review_path: Path | None = None
     review_task: dict[str, Any] | None = None
@@ -3851,6 +4034,19 @@ def prompt_text(project: str | Path, task_id: str) -> str:
         f"allowed_paths_base: {_task_display_dirs(resolve_contract(project), data)[1] or '-'}",
         "",
     ]
+    if status == "cancelled":
+        lines.extend(
+            [
+                "任务已取消（manager 裁决/取消，未执行）；证据保留。",
+                "如需继续：manager 新建任务卡，或按范围外流程开 CHG/BUG/MFP；"
+                "review 卡取消时目标任务已解除评审门，可重新评审或直接验收。",
+            ]
+        )
+        lines.append("")
+        lines.append(
+            f"责任链：每任务后运行 mf task prompt {task_id}，明确 next_owner；实现者不得自验收。"
+        )
+        return "\n".join(lines).rstrip() + "\n"
     if owner == "worker":
         if kind == "review":
             lines.extend(
@@ -3939,6 +4135,22 @@ def prompt_text(project: str | Path, task_id: str) -> str:
                 "完成后 mf task submit；由 manager 验收评审记录并推进设计整改。",
             ]
         )
+    elif owner == "manager" and kind in {"verify", "document", "decision"} and status in {
+        "ready",
+        "in_progress",
+        "rejected",
+        "rework",
+    }:
+        lines.extend(
+            [
+                f"你是 manager 执行者（{kind}）：先运行 mf task start {task_id} 取得 lease。",
+                "只写 allowed_paths 与任务 bundle；完成后写 dev-record.md 和 handoff.md，"
+                "再 mf task submit。",
+                "manager 可执行自己拥有的 verify/document/decision 任务，"
+                "但不得执行实现/设计任务，也不得自验收实现。",
+                "提交后按任务状态验收/裁决；不要跳过验收门。",
+            ]
+        )
     elif owner == "designer":
         lines.extend(
             [
@@ -3954,7 +4166,13 @@ def prompt_text(project: str | Path, task_id: str) -> str:
         if status == "draft":
             lines.append("任务卡缺验收标准；先补全 acceptance，再置为 ready。")
         elif status == "submitted":
-            if kind == "review":
+            if kind in {"verify", "document", "decision"}:
+                lines.append(
+                    f"先审阅 dev-record/handoff/evidence，再 mf task accept {task_id} "
+                    "--verdict PASS|PASS_WITH_RISK。"
+                )
+                lines.append("manager 执行自己的非实现类任务后仍需显式验收记录。")
+            elif kind == "review":
                 rework_scope = _read_rework_scope(bundle)
                 recorded_verdict = _read_review_verdict(bundle) or data.get("review_verdict")
                 lines.append(f"先读取 review.md / review-handoff.md，再 mf task accept {task_id}。")
@@ -4002,7 +4220,10 @@ def prompt_text(project: str | Path, task_id: str) -> str:
                         f"等待 review 任务 {review_id} 完成；通过后再 mf task accept {task_id}。"
                     )
             else:
-                lines.append(f"先完成 review，再 mf task accept {task_id} 或 mf task reject {task_id}。")
+                lines.append(
+                    f"无关联 review（manager 设计评审/评审已取消）："
+                    f"mf task accept {task_id}，或按流程补评审后再验收。"
+                )
             if risk == "critical":
                 lines.append("critical 任务验收必须带 --user-approved-by <用户/记录>。")
         elif status == "blocked":

@@ -68,6 +68,8 @@ guard 会审计；其他越界写仍拒绝。任务 BLOCKED 时用 `mf task subm
 - 评审者必须是未参与实现的独立 worker：不同 owner、不同 session_id（`/clear` 不算独立）；
   同 session/owner 会被 `mf task start` 拒绝。
 - 设计文档/规格评审由 manager 承担，worker 不得冒充 manager 评审设计。
+- manager-owned `review/verify/document/decision` 卡只能由 manager 执行；worker 不得
+  `mf task start/submit` 冒充 manager。
 - 不得评审自己参与的任务；按 REVIEW 模板输出发现、结论、证据；review 多轮在同一记录 `rounds[]` 累积。
 - 结论仅 PASS / PASS_WITH_RISK / NEEDS_REWORK / BLOCKED；PASS_WITH_RISK 写风险与接受人。
 - 评审结论只作为 manager 决策输入，不代替 manager 验收。

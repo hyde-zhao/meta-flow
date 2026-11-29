@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.2.2 — 2026-11-29
+
+### Fixed
+
+- BUG-0009 扩展：manager 自持 `review/verify/document/decision` 任务可
+  `task start/submit`（实现/设计任务仍 worker-only，manager 不自验收实现）；
+  manager 仅验收独立 worker 评审，worker/designer 不得冒充 manager。
+- BUG-0009 扩展：ready 状态的自持卡可 `task reject/withdraw` 取消（review 卡置
+  cancelled 并解除目标评审门），修复“ready 不能 accept/reject”死锁。
+- BUG-0009 扩展：自动生成 review 卡 ownership 与 `reviewer_role` 一致
+  （design→manager，其余→独立 worker）；新增 `kind: decision`（默认 manager）。
+- `mf task validate` 校验 review 卡执行者与目标 reviewer_role；`mf task prompt`
+  输出 manager 自持任务/取消卡指引；state rebuild 与 ledger 对账通过。
+
 ## 1.2.1 — 2026-11-29
 
 ### Fixed

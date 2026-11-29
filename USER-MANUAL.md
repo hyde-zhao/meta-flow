@@ -1,6 +1,6 @@
 # Meta Flow 用户手册
 
-> 适用版本：meta-flow **1.2.1**（V1/R2 1.2.x）。R1 1.1.x 与 R0 1.0.x 为历史版本，仅作迁移参考。
+> 适用版本：meta-flow **1.2.2**（V1/R2 1.2.x）。R1 1.1.x 与 R0 1.0.x 为历史版本，仅作迁移参考。
 > 本手册描述 R2 的 P1–P6 发布列车、WIDP 与角色/信息流/任务流程；具体参数以 `mf <命令> --help` 为准。
 
 ## 目录
@@ -17,7 +17,7 @@
 
 ### 0.1 版本规则
 
-- 版本公式：`x.y.z = V.R.patch`。当前 **V1/R2 = 1.2.x（工具版本 1.2.1）**；
+- 版本公式：`x.y.z = V.R.patch`。当前 **V1/R2 = 1.2.x（工具版本 1.2.2）**；
   V1/R1 = 1.1.x（已关闭，历史）；V1/R0 = 1.0.x（已关闭，历史）。
 - 版本单一来源：`pyproject.toml`、源码 `__version__`、`delivery.yaml`、
   `RELEASE-NOTES.md` 与发布清单 `release/RELEASE-<version>.yaml` 必须一致；
@@ -256,7 +256,7 @@ mf release show --version 1.2.0
 git clone git@github.com:hyde-zhao/meta-flow.git
 cd meta-flow
 UV_NO_CACHE=1 uv tool install --force .
-mf --version        # 应为 1.2.1
+mf --version        # 应为 1.2.2
 mf bootstrap
 mf doctor --global
 ```
@@ -715,9 +715,23 @@ mf task submit R1-P1-T002        # 只需 review.md + review-handoff.md
 # manager 验收
 mf task accept R1-P1-T002 --verdict PASS
 mf task accept R1-P1-T001 --verdict PASS
+# 设计评审卡（manager 自持）：manager 自己 start/submit/accept
+# mf task start R1-P1-T003 && mf task submit R1-P1-T003
+# mf task accept R1-P1-T003 --verdict PASS
 # critical 任务必须记录用户验收：
 # mf task accept <task> --verdict PASS --user-approved-by <用户/记录>
 ```
+
+**manager 自持任务（review/verify/document/decision）**：
+
+- 设计文档/规格评审卡由 manager 执行（owner_role/executor_role=manager）；
+  manager 可 `mf task start/submit` 并验收该卡，实现/设计任务仍由 worker/designer
+  执行，manager 不得执行或自验收实现。
+- 独立评审卡（executor_role=worker）manager 只验收，不能 start/submit；
+  评审者不得是实现者。
+- ready 状态的自持卡可取消：`mf task reject <id> --reason ...`（review 卡置
+  cancelled 并解除目标评审门）或 `mf task withdraw <id> --reason ...`；
+  worker/designer 的 ready 任务不能由 manager 代取消。
 
 **任务包与上下文**：
 

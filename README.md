@@ -4,7 +4,7 @@
 
 ## 状态
 
-**v1.2.1 / R2 1.2.x（P4 增量热修复）**。当前已实现安装、工作区、MFP、P1–P6 发布列车、WIDP、branch-aware 与质量/控制闭环：
+**v1.2.2 / R2 1.2.x（P4 增量热修复）**。当前已实现安装、工作区、MFP、P1–P6 发布列车、WIDP、branch-aware 与质量/控制闭环：
 
 ```text
 mf bootstrap
@@ -45,7 +45,7 @@ mf hook pretool / mf hook session-start
 
 ```bash
 UV_NO_CACHE=1 uv tool install --force git+ssh://git@github.com/hyde-zhao/meta-flow@main
-mf --version        # 应为 1.2.1
+mf --version        # 应为 1.2.2
 mf bootstrap
 ```
 
@@ -348,6 +348,11 @@ mf task submit R1-P1-T002
 # manager 验收（在项目根启动）
 mf task accept R1-P1-T002 --verdict PASS
 mf task accept R1-P1-T001 --verdict PASS
+# 设计评审卡（owner_role/executor_role=manager）由 manager 自己执行并验收：
+# mf task start R1-P1-T003 && mf task submit R1-P1-T003
+# mf task accept R1-P1-T003 --verdict PASS
+# ready 自持卡可取消（review 取消后目标解除评审门）：
+# mf task reject R1-P1-T003 --reason "评审改期/合并"
 # critical 任务必须追加：
 # mf task accept <task> --verdict PASS --user-approved-by <用户/记录>
 ```
@@ -359,7 +364,9 @@ mf task accept R1-P1-T001 --verdict PASS
   实现 worker 直接 `mf task rework <id>` 返工（CHG-0004，不经 manager 范围裁决），返工后复审。
 - critical 任务必须记录用户验收 `--user-approved-by`。
 - 每个任务状态都有 `next_owner`；`mf task prompt` 明确下一责任 agent。
-- 角色守卫：manager 不能 `task start/submit`；worker 不能 `req/roadmap/phase/bug/verify/release/task accept`；
+- 角色守卫：manager 只能 `task start/submit` 自己拥有的 `review/verify/document/decision`
+  任务（实现/设计任务仍 worker/designer-only，manager 不自验收实现）；
+  worker 不能 `req/roadmap/phase/bug/verify/release/task accept`；
   designer 只能执行 `kind: design`（owner_role=designer）任务，不能执行 implement/fix/review。
 - 设计任务：manager `mf task create --kind design ...`；worker 不得冒充 designer；
   designer 在 contract 写 DP/SPEC，manager 验收设计；非 designer 主责需

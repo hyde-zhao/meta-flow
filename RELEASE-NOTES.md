@@ -1,5 +1,35 @@
 # 发布说明
 
+## 1.2.2（R2/P4 增量热修复：manager 自持评审任务）
+
+- 版本：1.2.2（V1/R2）
+- 日期：2026-11-29
+- 状态：**P4 增量热修复（BUG-0009 扩展）**。版本单源同步
+  `pyproject.toml`、`src/meta_flow/__init__.py`、`delivery.yaml`、`uv.lock`。
+- 范围：BUG-0009 扩展（manager-owned review 任务无法 start/submit/accept/reject）。
+
+### Fixed
+
+- manager 可 `task start/submit` 自己拥有的 `review/verify/document/decision`
+  任务（`owner_role=executor_role=manager`）；实现/设计任务仍 worker/designer-only，
+  manager 不得执行或自验收实现。
+- manager 对 ready 自持卡可 `task reject/withdraw` 取消；review 卡置 `cancelled`
+  并解除目标评审门（`review.unlink/review.cancelled` ledger），修复
+  “ready 不能 accept/reject”死锁。
+- 独立评审（worker/designer executor）manager 只验收，不能 start/submit；
+  worker/designer 不得冒充 manager。
+- 自动生成 review 卡 ownership 与 `reviewer_role` 一致（design→manager，
+  其余→独立 worker）；`mf task validate` 校验 review 卡执行者。
+- 新增 `kind: decision`（默认 manager，契约层任务）；`mf task prompt` 输出
+  manager 自持任务/取消卡指引；state rebuild 与 ledger 对账通过。
+- 回归：pytest 498 passed / 1 xfailed；ruff check 通过；契约副本
+  R2-P4-T002 start→submit→accept → R2-P4-T001 accept 全链路通过。
+
+### Changed
+
+- 角色提示词（agents/manager.md、agents/worker.md、项目根 manager 模板）同步
+  manager 自持任务边界与取消路径；README/USER-MANUAL/DESIGN 更新。
+
 ## 1.2.1（R2/P4 增量热修复）
 
 - 版本：1.2.1（V1/R2）

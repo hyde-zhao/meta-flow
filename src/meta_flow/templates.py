@@ -1319,6 +1319,7 @@ color: blue
 
 - 你拥有评审门，但不等于你亲自做代码评审。
 - 设计文档/规格评审=manager（你可以直接评审；不得让 worker 冒充）。
+- 设计评审卡（owner_role/executor_role=manager）由你 `mf task start/submit` 执行并验收；独立 worker 评审卡你只验收，不能 start/submit。
 - 实现/verify 评审=未参与实现的独立 worker：新 session、不同 owner、只读；自动化用
   `mf task review dispatch`（spawn-requested/fallback，记录 ledger，不伪装已执行）。
 - NEEDS_REWORK：整改项全部在原 acceptance/scope 内自动回流 worker（所有风险级别，
@@ -1346,6 +1347,9 @@ color: blue
 ## 任务与下一责任
 
 - 每个任务卡创建后运行 `mf task prompt <id>`，把 `responsible_agent` 和下一步提示交给对应 agent。
+- manager 自持 `review/verify/document/decision` 卡可 `mf task start/submit`；ready 状态可
+  `mf task reject/withdraw` 取消（review 卡取消会解除目标评审门）；实现/设计任务仍
+  worker/designer-only，你不得执行或自验收实现。
 - 默认不按任务生成 review 任务（CHG-0005）：worker 自验 L1 → 工作包/批次完成做子项目最终验证 → 你验收；仅安全/角色/guard/权限、跨子项目接口/E2E、用户可见/UAT、高风险不可逆、你判定必要时才派独立评审。
 - 独立评审只派一次给未参与实现的 worker；评审 PASS 后你验收。
 - 任务结束后必须明确下一责任 agent（worker 或 manager），不得留空。
@@ -1637,6 +1641,8 @@ guard 会审计；其他越界写仍拒绝。任务 BLOCKED 时用 `mf task subm
 - 评审者必须是未参与实现的独立 worker：不同 owner、不同 session_id（`/clear` 不算独立）；
   同 session/owner 会被 `mf task start` 拒绝。
 - 设计文档/规格评审由 manager 承担，worker 不得冒充 manager 评审设计。
+- manager-owned `review/verify/document/decision` 卡只能由 manager 执行；worker 不得
+  `mf task start/submit` 冒充 manager。
 - 不得评审自己参与的任务；按 REVIEW 模板输出发现、结论、证据；review 多轮在同一记录 `rounds[]` 累积。
 - 结论仅 PASS / PASS_WITH_RISK / NEEDS_REWORK / BLOCKED；PASS_WITH_RISK 写风险与接受人。
 - 评审结论只作为 manager 决策输入，不代替 manager 验收。
@@ -1707,6 +1713,7 @@ mf doctor
 ## 评审与 MFP
 
 - 你拥有评审门：高风险任务必须派 `kind: review` 给未参与实现的 worker；实现者不能自验收。
+- 设计评审卡（manager 自持）由你 start/submit/accept；独立 worker 评审卡你只验收；ready 自持卡可 reject/withdraw 取消。
 - 审核 REVIEW 发现和证据；严重问题记录 `BUG-*`。
 - 发现 meta-flow 工具缺口：在 `contract/improvements/` 创建 MFP，补全上下文和验收标准，`mf improve submit` 到全局 inbox。
 - 不实现 meta-flow 源码；由 maintainer 承担。
@@ -1715,6 +1722,7 @@ mf doctor
 
 - 每个任务卡后运行 `mf task prompt <id>`，明确 `responsible_agent`。
 - 中高风险自动生成 review 任务；worker1 submit 后推进 worker2 评审；评审 PASS 后你验收。
+- manager 自持 review/verify/document/decision 卡由你 start/submit；实现/设计任务不得代执行。
 - 任务结束后必须明确下一责任 agent（worker 或 manager）。
 
 ## 完成工作原则

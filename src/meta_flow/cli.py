@@ -231,9 +231,17 @@ def _enforce_role(args: argparse.Namespace) -> None:
     if command == "task":
         worker_actions = {"list", "show", "prompt", "validate"}
         manager_actions = {"create", "accept", "reject", "release", "graph", "plan", "next", "summary"}
-        if action in {"start", "submit", "rework"}:
+        if action in {"start", "submit"}:
+            # BUG-0009 A1：manager 可 start/submit 自己拥有的
+            # review/verify/document/decision 任务；实现/设计任务在 task.py 拒绝。
+            if role not in {"worker", "designer", "manager"}:
+                raise WorkspaceError(
+                    f"task {action} 只允许 worker/designer/manager", 3
+                )
+            return
+        if action == "rework":
             if role not in {"worker", "designer"}:
-                raise WorkspaceError(f"task {action} 只允许 worker/designer", 3)
+                raise WorkspaceError("task rework 只允许 worker/designer", 3)
             return
         if action == "withdraw":
             if role in {"worker", "designer", "manager"}:
@@ -1301,8 +1309,12 @@ def _cmd_task_withdraw(args: argparse.Namespace) -> int:
         f"{data['id']} -> {data['status']} "
         f"(withdraw_count={data.get('withdraw_count')}, next={data['next_owner']})"
     )
-    print("ledger task.withdraw 已记录；review（draft/ready）已取消/挂起；证据保留")
-    print(f"补充后重新运行: mf task submit {data['id']}")
+    if data.get("status") == "cancelled":
+        print("manager 自持 ready 任务已取消；关联目标已解除评审门；证据保留")
+        print("ledger task.withdraw/review.cancelled 已记录")
+    else:
+        print("ledger task.withdraw 已记录；review（draft/ready）已取消/挂起；证据保留")
+        print(f"补充后重新运行: mf task submit {data['id']}")
     return 0
 
 
@@ -1329,6 +1341,9 @@ def _cmd_task_review_dispatch(args: argparse.Namespace) -> int:
 def _cmd_task_reject(args: argparse.Namespace) -> int:
     data = reject_task(args.project_dir, args.task_id, args.reason)
     print(f"{data['id']} -> {data['status']} (next={data['next_owner']})")
+    if data.get("status") == "cancelled":
+        print("review 卡已取消；关联目标已解除评审门（manager 可重新评审或直接验收）")
+        print("ledger task.reject/review.cancelled 已记录")
     return 0
 
 
@@ -3154,12 +3169,14 @@ def build_parser() -> argparse.ArgumentParser:
     task_create.add_argument("--title")
     task_create.add_argument("--from", dest="from_file")
     task_create.add_argument(
-        "--kind", choices=["implement", "design", "verify", "document", "review", "fix"], default="implement"
+        "--kind",
+        choices=["implement", "design", "verify", "document", "review", "fix", "decision"],
+        default="implement",
     )
     task_create.add_argument(
         "--owner-role",
         choices=["manager", "designer", "worker", "maintainer"],
-        help="责任主体；design 默认 designer，其他默认 worker",
+        help="责任主体；design 默认 designer，decision 默认 manager，其他默认 worker",
     )
     task_create.add_argument(
         "--executor-role",

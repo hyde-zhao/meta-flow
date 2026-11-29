@@ -8,7 +8,7 @@ import subprocess
 import pytest
 import yaml
 
-from meta_flow import bug, req, roadmap, state
+from meta_flow import req, roadmap, state
 from meta_flow.cli import main
 from meta_flow.global_store import bootstrap
 from meta_flow.install import install_root
