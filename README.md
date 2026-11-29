@@ -423,8 +423,8 @@ mf archive authorize --role manager --roadmap R0 --scope "phases/P4/tasks/T048/*
 mf archive show R0 --reason human_audit --grant ARC-xxxx
 mf archive export --grant ARC-xxxx --to roadmap/R1/inputs/archive-r0
 
-# maintainer 外部动作仍需用户 TTY 短时授权
-mf maintainer authorize-external --action "git push" --reason "发布前推送"
+# maintainer 外部动作仍需用户 TTY 短时授权（--ttl-minutes 1..120，默认 10）
+mf maintainer authorize-external --action "git push" --reason "发布前推送" --ttl-minutes 120
 
 # 文档/过程检查与证据索引
 mf doctor docs / mf doctor process

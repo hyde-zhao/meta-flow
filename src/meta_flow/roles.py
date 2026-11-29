@@ -318,7 +318,9 @@ def authorize_external(
     if not str(reason or "").strip():
         raise RoleError("外部动作授权必须提供 --reason，并写入 ledger")
     if ttl_minutes <= 0 or ttl_minutes > 120:
-        raise RoleError("--ttl-minutes 必须在 1..120 之间")
+        raise RoleError(
+            f"--ttl-minutes 必须在 1..120 之间（收到 {ttl_minutes}；默认 10）"
+        )
     if tty is None:
         tty = is_tty(stream, out)
     if not tty:

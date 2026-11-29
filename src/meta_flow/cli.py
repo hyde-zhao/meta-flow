@@ -4125,7 +4125,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="动作，如 'git push' / network / install / deploy",
     )
     maintainer_auth.add_argument("--reason", required=True)
-    maintainer_auth.add_argument("--ttl-minutes", type=int, default=10)
+    maintainer_auth.add_argument(
+        "--ttl-minutes",
+        type=int,
+        default=10,
+        help="短时授权有效期（分钟），必须在 1..120 之间；默认 10",
+    )
     maintainer_auth.add_argument("--path", default=".")
     maintainer_auth.add_argument("--json", action="store_true")
     maintainer_auth.set_defaults(func=_cmd_maintainer_authorize_external)

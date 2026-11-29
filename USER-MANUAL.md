@@ -351,7 +351,8 @@ mf role --as mgr --reason "回到 manager"
 - **archive 默认 deny**：只有用户 TTY grant 或 maintainer root 可读/导出；
   archive 读取必须带 reason。
 - **外部动作**（git push/merge/tag、发布/部署、网络、真实安装）需用户
-  `mf maintainer authorize-external` 短时授权；`git commit`/push 不属于默认授权。
+  `mf maintainer authorize-external` 短时授权（`--ttl-minutes` 必须在
+  1..120 之间，默认 10）；`git commit`/push 不属于默认授权。
 - **不直接问用户**：执行者的问题写进交接，由 manager 汇总升级。
 
 ## 3. 快速开始
@@ -772,7 +773,7 @@ mf archive authorize --role manager --roadmap R0 --scope 'phases/P4/tasks/T048/*
   --purpose human_audit --ttl-minutes 30
 mf archive revoke <id>
 mf archive export --grant <id> --to roadmap/R1/inputs/archive-r0
-mf maintainer authorize-external --action 'git push' --reason '发布前推送'
+mf maintainer authorize-external --action 'git push' --reason '发布前推送' --ttl-minutes 120
 ```
 
 - `mf context expand` 分段读取并写 READ-LOG；`2>&1`/`2>/dev/null` 不再误判写入；

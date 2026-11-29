@@ -189,6 +189,11 @@ def test_maintainer_root_and_external_gate(r1_env, monkeypatch):
     # 非 TTY 不能授权
     with pytest.raises(roles.RoleError):
         roles.authorize_external("network", "x", cwd=root, tty=False)
+    # TTL 超出范围时错误信息必须含范围与收到的值（避免 180 之类误用）
+    with pytest.raises(roles.RoleError) as ttl_error:
+        roles.authorize_external("git push", "x", cwd=root, tty=True, ttl_minutes=180)
+    assert "1..120" in str(ttl_error.value)
+    assert "180" in str(ttl_error.value)
 
 
 def test_worker_role_not_polluted_by_maintainer(r1_env, monkeypatch):
