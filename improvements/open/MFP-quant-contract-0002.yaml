@@ -1,0 +1,64 @@
+id: MFP-quant-contract-0002
+title: 可执行契约资产与契约层任务缺少规范位置/路径基座
+status: accepted
+priority: should
+category: template
+classification: requirement
+source:
+  project: quant-contract
+  role: manager
+  created_by: manager
+  created_at: '2026-11-28T11:47:13.541366+00:00'
+  mf_version: 1.1.0
+  platform: linux
+  agent: manager
+problem: meta-flow contract 的文档模型/模板以文档为中心，没有为一等公民的“可执行契约资产”（schema/golden/tests）和“契约层任务”定义规范位置、归属与路径基座；contract
+  任务使用 workspace scope 时 allowed_paths_base 为空，docs 模型把 contract 根级代码/样例归为 unknown。
+context:
+  scenario: quant-contract 保留根级 schema.py + golden/ + tests/（ADR-0003，下游 uv path 依赖），同时使用
+    meta-flow 契约结构；需要在不复制契约的前提下继续由 contract 仓承载可执行契约。
+  reproduction:
+  - mf docs check 对 schema.py/golden/tests 不做分类（unknown），doctor 仅跳过；
+  - mf task create 在 contract 内创建任务时，single_subproject 无 delivery 可绑定；workspace scope
+    的 allowed_paths_base 为 None，guard 路径基座不明确；
+  - contract 级任务（维护 schema/golden/SPEC）缺少 delivery 类型/模板/评审路径约定。
+  expected: 契约仓模板提供可执行契约资产目录/声明（如 contract-assets.yaml 或 contract/ 区），docs 模型分类 inherit/process；支持
+    contract delivery 或 workspace 任务基座=contract root；doctor 校验契约资产清单/哈希；模板/用户手册说明下游
+    path 依赖。
+  actual: 根级资产可用但无模型/模板/任务基座支持；需项目自定义约定并在 README 解释。
+  evidence:
+  - quant-contract/README.md §2/§3（schema.py/golden/tests 根级）
+  - quant-contract/architecture/adr/ADR-0003-src-layout-and-contract-dist.md
+  - quant-contract/CLAUDE.md（可执行契约保护级别）
+  - quant-contract/policies/CONTEXT-POLICY.yaml（worker deny specs/architecture，未覆盖
+    schema/golden）
+  affected:
+  - docmodel
+  - templates
+  - mf task create
+  - guard/policies
+  - mf doctor
+  - docs
+acceptance:
+- 'A1: 模板/文档定义可执行契约资产位置/归属/保护级别，且不破坏下游 import/path 依赖'
+- 'A2: docs 模型能分类 contract 根级契约资产，不误报 unknown；doctor 可校验资产清单/哈希'
+- 'A3: contract 层任务有明确 scope/delivery 或 allowed_paths_base=contract root；guard 不误拒'
+- 'A4: 负向用例覆盖 worker 尝试写 schema/golden/SPEC、越界 allowed_paths、缺少资产清单'
+- 'A5: 用户手册给出“文档型 contract”与“可执行 contract”两种快速开始'
+testing_plan: 用文档型与可执行型两个 fixture contract 跑 doctor/docs/task create/guard；验证 schema/golden
+  不可被 worker 写、契约任务 allowed_paths 正确、下游 import 不变。
+rollback: 模板/模型新增为可选声明；不改现有文档型 contract 行为；guard 规则按 contract 配置启用。
+privacy:
+  sanitized: true
+  removed: []
+source_record: REQ-0002
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-28T12:59:40.642070+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-contract/MFP-quant-contract-0002.yaml
+digest: sha256:f92c32c0f6894e9f764bef1458880fd1a90ec4749ab785119bd7ccad05154ddc

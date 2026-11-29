@@ -1,0 +1,17 @@
+id: CHG-0003
+kind: change
+title: 存量 contract 迁移/接入缺少结构迁移与批量导入能力
+status: open
+source_mfp: MFP-quant-contract-0001
+source_project: quant-contract
+acceptance:
+- 'A1: `mf workspace attach --migrate --dry-run` 输出骨架/文件清单/冲突，不写目标 contract'
+- 'A2: 提供需求/Bug/证据批量导入（YAML/CSV/JSON 映射），重复 ID/非法状态/未知引用被拒绝或显式映射'
+- 'A3: 提供旧任务卡导入或明确的 not-supported 报告；不可映射字段标 legacy_unmapped，不伪造'
+- 'A4: 迁移报告含 old_path/sha256/disposition/new_path 与未迁移项；支持回滚/幂等重跑'
+- 'A5: 负向用例覆盖重复 ID、覆盖已有文件、部分失败、路径越界；文档/用户手册更新'
+created_at: '2026-11-28T13:17:12.166603+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

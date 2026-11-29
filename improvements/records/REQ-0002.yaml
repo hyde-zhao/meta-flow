@@ -1,0 +1,17 @@
+id: REQ-0002
+kind: requirement
+title: 可执行契约资产与契约层任务缺少规范位置/路径基座
+status: open
+source_mfp: MFP-quant-contract-0002
+source_project: quant-contract
+acceptance:
+- 'A1: 模板/文档定义可执行契约资产位置/归属/保护级别，且不破坏下游 import/path 依赖'
+- 'A2: docs 模型能分类 contract 根级契约资产，不误报 unknown；doctor 可校验资产清单/哈希'
+- 'A3: contract 层任务有明确 scope/delivery 或 allowed_paths_base=contract root；guard 不误拒'
+- 'A4: 负向用例覆盖 worker 尝试写 schema/golden/SPEC、越界 allowed_paths、缺少资产清单'
+- 'A5: 用户手册给出“文档型 contract”与“可执行 contract”两种快速开始'
+created_at: '2026-11-28T13:17:12.230321+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

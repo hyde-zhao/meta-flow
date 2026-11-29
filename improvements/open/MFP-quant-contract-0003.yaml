@@ -1,0 +1,65 @@
+id: MFP-quant-contract-0003
+title: 双版本线（main R1 + r2 R2）缺少原生 line/多 current 状态支持
+status: accepted
+priority: should
+category: feature
+classification: requirement
+source:
+  project: quant-contract
+  role: manager
+  created_by: manager
+  created_at: '2026-11-28T11:47:13.596237+00:00'
+  mf_version: 1.1.0
+  platform: linux
+  agent: manager
+problem: meta-flow 状态模型只有单一 current roadmap；多版本线（main=R1 继续、r2=R2 重构）缺少显式 line/branch
+  元数据与按线过滤。roadmap 允许多个 active，但 workspace status、active requirements、next_action、trace
+  默认只看 current，R1 的 in-progress 工作会被误报或隐藏。
+context:
+  scenario: quant-lab 在 2026-11-28 采用方案 A：main 保持 R1（S3/R-116 在研），r2 分支重建为 R2（V0/0.2.x）；r2
+    契约同时记录 R1（line=main）与 R2（line=r2），state current=R2。
+  reproduction:
+  - roadmap/ROADMAP.yaml 同时 R1 active(line main) 与 R2 active(line r2)
+  - mf workspace status 只显示当前 R2 的活跃需求；R1 的 in-progress 需求不显示
+  - 但 active BUG 扫描全局，显示 BUG-0002（R1/main）并给 next_action=fix_bug，误导 r2 责任
+  - mf req trace --all 把 R1 需求标为无 TASK（因过程文档冷归档）；默认 trace 只看 R2
+  - mf phase show/state 只有单 current；无 --line/--roadmap 过滤的统一语义
+  expected: roadmap 支持 line/branch 元数据；状态/需求/Bug/任务/验证可按 line 或 roadmap 过滤；workspace
+    status/next_action/trace 明确当前线；跨线事项显式标注或排除；doctor 能校验 line 与 branch/工作区一致性。
+  actual: 多个 active 可写入但语义不完整；状态/next_action 部分全局、部分 current，容易误判。
+  evidence:
+  - quant-contract/roadmap/ROADMAP.yaml（R1 line main / R2 line r2）
+  - mf workspace status 输出（R2 active；BUG-0002 进入 next_action）
+  - quant-contract/requirements/R1-BASELINE.md（R1 trace 缺口说明）
+  - quant-contract/project/PROJECT-PLAN.md §3 分支模型
+  affected:
+  - roadmap
+  - state/current.json
+  - mf workspace status
+  - mf req trace/list
+  - mf bug
+  - mf task next
+  - doctor
+acceptance:
+- 'A1: roadmap 支持 line/branch 字段并有 schema/doctor 校验'
+- 'A2: workspace status/req list/trace/bug/task next 支持 --line/--roadmap 过滤；默认明确当前线'
+- 'A3: 跨线未闭环项在状态中显式标注所属线，不误入当前线 next_action'
+- 'A4: 多 active roadmap 的 phase/state 语义明确（或明确禁止并给迁移建议）'
+- 'A5: 负向用例覆盖 line 冲突、state 指向非 active、R1/R2 同名任务/需求、cold archive 引用'
+testing_plan: 构造两 active roadmap（line main/r2）+ state 指向其一，验证 status/next_action/trace/bug/task
+  next；覆盖跨线 Bug、同 ID 需求、冷归档任务；验证默认与显式过滤。
+rollback: line 字段可选；无 line 时保持单线行为；CLI 过滤默认可关闭/兼容旧输出。
+privacy:
+  sanitized: true
+  removed: []
+source_record: REQ-0003
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-28T12:59:40.700887+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-contract/MFP-quant-contract-0003.yaml
+digest: sha256:9ff810f215ea8e582644b7fff8071c8c27d4be98bbf93cf3ab52381404b68173

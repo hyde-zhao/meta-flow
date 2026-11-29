@@ -1,0 +1,61 @@
+id: MFP-quant-contract-0005
+title: READ-LOG.ndjson 被 hook 每次读取写入，导致工作树持续 dirty
+status: submitted
+priority: should
+category: cli
+classification: bug
+source:
+  project: quant-contract
+  role: manager
+  created_by: manager
+  created_at: '2026-11-28T12:35:58.445490+00:00'
+  mf_version: 1.1.0
+  platform: linux
+  agent: manager
+problem: '`state/READ-LOG.ndjson` 被 contract 安装模板作为 tracked 文件创建，`mf hook pretool`
+  在普通读取/命令时持续追加，导致工作树每次命令后都 dirty；git switch/merge 会被本地改动阻塞，提交里混入审计日志噪声。迁移中我们不得不在切换分支前
+  `git checkout --` 该文件。'
+context:
+  scenario: quant-lab R2 迁移：contract 在 r2/main 之间切换、频繁 doctor/task/req 检查；每次命令后 git
+    status 都显示 READ-LOG 修改，git switch 曾因该文件失败。
+  reproduction:
+  - 在 meta-flow contract 中执行任意 mf 命令或 Read 操作
+  - '`git status` 显示 `M state/READ-LOG.ndjson`'
+  - '`git switch main` 报本地改动会被覆盖；需先 checkout/stash 该文件'
+  - 提交历史中 READ-LOG 变更与业务/文档变更混在一起
+  expected: READ-LOG 默认作为本地审计文件（忽略或放 `.meta-flow/`），或仅在 `mf context expand`/archive
+    访问/拒绝事件时写入；普通读取不 dirty 工作树；提供清理/归档命令；`mf doctor` 不要求该文件被 Git 跟踪。
+  actual: 文件被 scaffold 创建并 tracked；hook 普通读取即追加；无 ignore/清理策略。
+  evidence:
+  - state/READ-LOG.ndjson（每次命令后 M）
+  - quant-contract/.gitignore（scaffold 只忽略 state/current.json 与 .meta-flow/*.lock）
+  - 迁移期间 `git switch main` 被 READ-LOG 本地改动阻塞
+  affected:
+  - install/workspace init/upgrade
+  - hook pretool
+  - state
+  - git workflows
+  - doctor
+acceptance:
+- 'A1: 默认 READ-LOG 不入库（加入 .gitignore 或改到 .meta-flow/ 本地路径）'
+- 'A2: 普通读取不写 READ-LOG，或写入不影响 git status；保留 expand/archive/deny 审计'
+- 'A3: 提供存量项目升级/迁移步骤（从 tracked READ-LOG 切到本地）'
+- 'A4: 负向用例覆盖 git switch/merge 不被 READ-LOG 阻塞、审计日志仍可查询'
+- 'A5: 用户手册说明 READ-LOG 的保留/清理/查询方式'
+testing_plan: 临时 project 安装后执行普通 Read/mf 命令，检查 git status；切换分支/合并；触发 context expand/archive
+  deny，确认审计仍记录；验证 upgrade 迁移。
+rollback: 保留配置开关；升级迁移不删除历史 READ-LOG，只改为本地/忽略。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-28T12:59:40.821936+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-contract/MFP-quant-contract-0005.yaml
+digest: sha256:e5d6c1cbae0ce08004cb03328cd4232cab91aa4ad65d0bb5265143c604deba7a

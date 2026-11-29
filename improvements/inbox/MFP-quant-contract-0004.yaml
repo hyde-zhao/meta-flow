@@ -1,0 +1,67 @@
+id: MFP-quant-contract-0004
+title: standards/templates 仍使用 contracts/ 前缀与默认 R{n}=n.x 版本映射
+status: submitted
+priority: should
+category: template
+classification: change
+source:
+  project: quant-contract
+  role: manager
+  created_by: manager
+  created_at: '2026-11-28T12:35:58.387047+00:00'
+  mf_version: 1.1.0
+  platform: linux
+  agent: manager
+problem: meta-flow 1.1.0 的 standards/templates 文档仍引用 `contracts/bugs/`、`contracts/templates/`、`contracts/specs/`
+  等旧前缀，与当前 contract 根布局（`bugs/`、`templates/`、`specs/`）不一致；`VERSION.md` 默认 `R1→1.x`、`R2→2.x`，项目
+  V0 只能靠 ROADMAP `version_meta` 覆盖为 R1=0.1.x/R2=0.2.x。模板/规范文本会误导新项目，且现有 doctor/docs
+  check 只检查 CONTEXT-POLICY 的 `contracts/`。
+context:
+  scenario: quant-lab R2（V0/0.2.x）从旧自定义 contract 迁移到 meta-flow 1.1.0；contract 采用根布局，standards
+    由全局模板复制；VERSION 映射在 ROADMAP 中声明。
+  reproduction:
+  - 在 standards/BUGS.md、TASK-CARD.md、DESIGN.md、DELIVERY.md 中 grep `contracts/`，仍能找到旧前缀
+  - contract 实际路径为 bugs/、templates/、specs/、requirements/ 等根目录
+  - VERSION.md 默认 R1→1.x、R2→2.x；V0 项目需在 ROADMAP 写 version_major/version_range 覆盖
+  - mf doctor 只对 CONTEXT-POLICY 检查 `contracts/`，不检查 standards；mf docs check 不报
+  expected: standards/templates 使用布局中性路径（如 `<contract>/bugs/`）或与当前根布局一致；VERSION.md
+    明确 version_major/version_range 项目覆盖与 V0 示例；doctor/docs check 能检测 standards/templates
+    中的旧 `contracts/` 前缀。
+  actual: 模板仍用旧前缀；VERSION 默认映射与 V0 项目不一致；无自动检查。
+  evidence:
+  - quant-contract/standards/BUGS.md（contracts/bugs/）
+  - quant-contract/standards/TASK-CARD.md（contracts/templates/TASK.yaml）
+  - quant-contract/standards/DESIGN.md（contracts/templates/SPEC.md）
+  - quant-contract/standards/DELIVERY.md（contracts/specs/）
+  - quant-contract/standards/VERSION.md（R1→1.x / R2→2.x）
+  - quant-contract/roadmap/ROADMAP.yaml（V0/R1=0.1.x、R2=0.2.x 覆盖）
+  affected:
+  - standards
+  - templates
+  - docmodel
+  - mf doctor
+  - mf docs check
+  - install/upgrade
+acceptance:
+- 'A1: standards/templates 不再出现失效的 `contracts/` 前缀，或明确说明前缀由布局配置决定'
+- 'A2: VERSION.md 记录 `version_major/version_range` 项目覆盖方式与 V0 示例'
+- 'A3: mf doctor/mf docs check 能检测 standards/templates 中的旧前缀并给出修复提示'
+- 'A4: 用文档型/根布局两个 fixture 验证，不误报合法路径'
+- 'A5: 用户手册/迁移指南说明存量项目如何覆盖版本映射与修正旧前缀'
+testing_plan: 构造根布局 contract + standards 旧前缀 fixture；运行 doctor/docs check；再构造显式 version_major/version_range
+  的 V0 项目验证 release freeze/doctor。
+rollback: 文档/检查项为增量；可用配置关闭新检查；不改变现有 contract 内容。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-28T12:59:40.762687+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-contract/MFP-quant-contract-0004.yaml
+digest: sha256:2d9d7854794c48650d71595b7c10c56c059c27615c47bd0e6d5e6bc35a062a9b

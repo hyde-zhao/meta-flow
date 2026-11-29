@@ -1,0 +1,17 @@
+id: BUG-0007
+kind: bug
+title: state next_action 未遵守 flow_profile（small 下提示 enter P2）
+status: open
+source_mfp: MFP-quant-contract-0007
+source_project: quant-contract
+acceptance:
+- 'A1: next_action 使用 phase_plan/_next_required_phase；small 下 P1 exit 后指向 P3'
+- 'A2: merged/skipped 阶段不出现在 next_action；state rebuild 幂等一致'
+- 'A3: doctor 校验 next_action 与 phase_plan 一致'
+- 'A4: 覆盖 large/small/bugfix/patch/program 五种 profile 的测试'
+- 'A5: 文档说明 next_action 语义'
+created_at: '2026-11-28T13:17:12.475153+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

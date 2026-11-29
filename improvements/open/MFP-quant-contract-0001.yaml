@@ -1,0 +1,62 @@
+id: MFP-quant-contract-0001
+title: 存量 contract 迁移/接入缺少结构迁移与批量导入能力
+status: accepted
+priority: should
+category: cli
+classification: change
+source:
+  project: quant-contract
+  role: manager
+  created_by: manager
+  created_at: '2026-11-28T11:47:13.483244+00:00'
+  mf_version: 1.1.0
+  platform: linux
+  agent: manager
+problem: 存量 contract 接入 meta-flow 时，mf workspace attach 只登记工作区/状态元数据，不提供结构重建、需求/Bug/证据批量导入或旧任务卡导入；迁移只能靠项目自定义脚本，需求
+  ID 冲突（如 R-116 在 C00/C01 重复）与不可映射字段无工具级检测。
+context:
+  scenario: 2026-11-28 quant-lab 从旧自定义 contract 结构迁移到 meta-flow 1.1.0：旧 plan/versions、41
+    张任务卡、55 行需求、4 个 Bug、17 份证据；R1 继续在 main，r2 分支重建。
+  reproduction:
+  - 按文档执行 mf workspace attach --name <p> --contract-dir <contract>
+  - attach 只生成 workspace.yaml/链接/缺失 state，不生成 meta-flow 骨架，不导入旧需求/Bug/证据
+  - 旧 contract 已有目录/文件与 meta-flow 布局冲突，需手工 scaffold + 白名单合并
+  - 需求表存在重复 ID（R-116）与 §4.2 增强行，mf req add 只能逐条新增，无批量导入/冲突检测
+  - 旧任务卡三包格式无法通过 mf task create 导入；只能冷归档或手写 TASK.yaml
+  expected: 提供存量迁移入口：attach --migrate / mf contract migrate 生成骨架与文件清单；mf req import
+    / bug import / task import 支持映射文件、dry-run、冲突检测与迁移报告；不覆盖已有内容，失败可回滚。
+  actual: attach 只做注册；迁移脚本/映射/冲突检测全部由项目自行实现；无 task import。
+  evidence:
+  - quant-contract/MIGRATION-REPORT.md
+  - quant-contract/requirements/R1-BASELINE.md
+  - archive/R1/MANIFEST.yaml（R1 冷归档清单）
+  - 本次迁移的人工映射：R-116 拆号、§4.2 并入 acceptance
+  affected:
+  - mf workspace attach
+  - mf req add/trace
+  - mf task create/validate
+  - mf improve
+  - archive
+acceptance:
+- 'A1: `mf workspace attach --migrate --dry-run` 输出骨架/文件清单/冲突，不写目标 contract'
+- 'A2: 提供需求/Bug/证据批量导入（YAML/CSV/JSON 映射），重复 ID/非法状态/未知引用被拒绝或显式映射'
+- 'A3: 提供旧任务卡导入或明确的 not-supported 报告；不可映射字段标 legacy_unmapped，不伪造'
+- 'A4: 迁移报告含 old_path/sha256/disposition/new_path 与未迁移项；支持回滚/幂等重跑'
+- 'A5: 负向用例覆盖重复 ID、覆盖已有文件、部分失败、路径越界；文档/用户手册更新'
+testing_plan: 在临时 contract fixture 上跑 dry-run/apply；构造重复 ID、冲突目录、未知字段、部分失败；验证幂等、回滚、doctor/req
+  validate/trace；真实项目只读复现。
+rollback: 默认 dry-run；apply 前备份/生成 manifest；失败不写部分文件；提供 --rollback 或依赖 git 恢复。
+privacy:
+  sanitized: true
+  removed: []
+source_record: CHG-0003
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-28T12:59:40.580006+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-contract/MFP-quant-contract-0001.yaml
+digest: sha256:93743e1961a60a624432695296e9e77dca81e19a50d08b06faff0c821dd30a01
