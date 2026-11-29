@@ -355,7 +355,11 @@ def release_stage_policy(phase: str, phase_status: str, version: str) -> str | N
             f"{version} 不是预发布版本（如 x.y.z-alpha.1）；"
             "正式版本需等 P3 阶段结束（mf phase exit）后再冻结"
         )
-    if current in {"P4", "P5", "done", "closed"}:
+    if current == "P6":
+        return f"阶段 P6/{status or 'unknown'} 禁止冻结发布：P6 为关闭阶段，发布需在 P3–P5 完成"
+    if status == "closed":
+        return "路标已关闭（phase_status=closed），禁止冻结发布"
+    if current in {"P4", "P5", "done"}:
         return None
     return f"阶段 {current}/{status or 'unknown'} 不允许冻结发布"
 
@@ -532,6 +536,119 @@ def release_manifest_check(contract: Path, version: str) -> dict[str, Any]:
     return _version_check("release_manifest", path, version, actual, detail=detail)
 
 
+VERSION_PARTS_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?$")
+
+
+def _version_parts(version: str) -> tuple[int, int, int]:
+    match = VERSION_PARTS_RE.fullmatch(str(version))
+    if match is None:
+        raise VerifyError(f"版本必须形如 x.y.z[-pre]: {version}")
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def _release_kind(version: str) -> str:
+    """发布类型：prerelease（P3 预发布）/ first（x.y.0）/ maintenance（x.y.z）。"""
+    if _is_prerelease(version):
+        return "prerelease"
+    _x, _y, patch = _version_parts(version)
+    return "first" if patch == 0 else "maintenance"
+
+
+def _manifest_version(data: dict[str, Any], path: Path) -> str:
+    raw = data.get("project_version")
+    if raw is not None:
+        return str(raw)
+    return path.stem.removeprefix("RELEASE-")
+
+
+def _manifest_entry(path: Path, data: dict[str, Any]) -> dict[str, Any]:
+    """统一新旧发布清单读取（R0/R1 schema 1 只读兼容，不重写历史文件）。"""
+    version = _manifest_version(data, path)
+    kind = str(data.get("kind") or _release_kind(version))
+    stage = data.get("stage") if isinstance(data.get("stage"), dict) else {}
+    return {
+        "schema": data.get("schema") or 1,
+        "version": version,
+        "project_version": version,
+        "roadmap": data.get("roadmap"),
+        "roadmap_version_target": data.get("roadmap_version_target"),
+        "phase": stage.get("phase") or data.get("phase"),
+        "phase_status": stage.get("phase_status") or data.get("phase_status"),
+        "kind": kind,
+        "branch": data.get("branch"),
+        "commit": data.get("commit"),
+        "maintenance_branch": data.get("maintenance_branch"),
+        "release_task": data.get("release_task"),
+        "status": data.get("status"),
+        "published": bool(data.get("published", False)),
+        "frozen_at": data.get("frozen_at"),
+        "note": data.get("note"),
+        "manifest": str(path),
+        "data": data,
+    }
+
+
+def release_manifests(
+    contract: Path, roadmap_id: str | None = None
+) -> list[dict[str, Any]]:
+    """扫描 `release/RELEASE-*.yaml`，按版本排序返回发布记录。
+
+    历史 R0/R1 清单无 branch/kind/release_task 字段时只读兼容，不补写。
+    """
+    items: list[dict[str, Any]] = []
+    for path in sorted((contract / "release").glob("RELEASE-*.yaml")):
+        data = _load_yaml(path)
+        if not data:
+            continue
+        entry = _manifest_entry(path, data)
+        if roadmap_id and str(entry.get("roadmap") or "") != roadmap_id:
+            continue
+        items.append(entry)
+    items.sort(key=lambda item: _version_parts(item["version"]))
+    return items
+
+
+def release_list(project: str | Path, *, roadmap: str | None = None, all_roadmaps: bool = False) -> dict[str, Any]:
+    """`mf release list`：列出本 R（或全部）发布记录。
+
+    state.release 只保存最新发布（兼容旧读取）；多版本真相是 release 清单集合。
+    """
+    contract = resolve_contract(project)
+    state = read_current(contract)
+    current = str(state.get("roadmap") or "R1")
+    roadmap_id = None if all_roadmaps else str(roadmap or current)
+    entries = release_manifests(contract, roadmap_id)
+    latest = state.get("release") if isinstance(state.get("release"), dict) else {}
+    releases = [
+        {
+            key: entry.get(key)
+            for key in (
+                "version",
+                "roadmap",
+                "phase",
+                "phase_status",
+                "kind",
+                "branch",
+                "commit",
+                "maintenance_branch",
+                "release_task",
+                "status",
+                "published",
+                "frozen_at",
+                "manifest",
+            )
+        }
+        for entry in entries
+    ]
+    return {
+        "roadmap": roadmap_id or "ALL",
+        "current_roadmap": current,
+        "latest": latest.get("version"),
+        "releases": releases,
+        "total": len(releases),
+    }
+
+
 def _resolve_source_dir(source_dir: str | Path | None, contract: Path) -> Path | None:
     """定位交付源码目录：显式参数 > 当前目录 > 契约同级交付库。"""
     if source_dir is not None:
@@ -548,6 +665,61 @@ def _resolve_source_dir(source_dir: str | Path | None, contract: Path) -> Path |
         if (resolved / PYPROJECT_REL).is_file() and (resolved / DELIVERY_YAML_REL).is_file():
             return resolved
     return None
+
+
+def _manifest_meta_checks(
+    contract: Path, version: str, state: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """清单与 release task/branch 一致性（R2+；legacy 缺字段时 SKIP）。"""
+    path = contract / "release" / f"RELEASE-{version}.yaml"
+    if not path.is_file():
+        return []
+    data = _load_yaml(path)
+    checks: list[dict[str, Any]] = []
+    release_task = str(data.get("release_task") or "")
+    if not release_task:
+        checks.append(
+            _skipped_check(
+                "release_task",
+                "-",
+                "清单未链接 release task（legacy/historical 或冻结时无链接）",
+            )
+        )
+    else:
+        roadmap_id = str(data.get("roadmap") or state.get("roadmap") or "R1")
+        error = _release_task_error(contract, roadmap_id, release_task, version)
+        checks.append(
+            {
+                "name": "release_task",
+                "path": None,
+                "expected": f"{release_task} release_version={version}",
+                "actual": release_task if error is None else error,
+                "ok": error is None,
+                "skipped": False,
+                "detail": error or "",
+            }
+        )
+    branch = data.get("branch")
+    maintenance_branch = str(state.get("maintenance_branch") or "") or None
+    if not branch:
+        checks.append(
+            _skipped_check("release_branch", "-", "清单无 branch 字段（legacy/historical）")
+        )
+    else:
+        expected_branch = maintenance_branch or "main"
+        ok = str(branch) == expected_branch
+        checks.append(
+            {
+                "name": "release_branch",
+                "path": None,
+                "expected": expected_branch,
+                "actual": branch,
+                "ok": ok,
+                "skipped": False,
+                "detail": "" if ok else f"清单 branch={branch} 与当前维护分支/主干不一致",
+            }
+        )
+    return checks
 
 
 def release_check(
@@ -577,6 +749,7 @@ def release_check(
         )
     checks = [
         release_manifest_check(contract, version),
+        *_manifest_meta_checks(contract, version, state),
         *delivery_version_checks(source, version, require_tag=require_tag),
     ]
     errors: list[str] = []
@@ -598,6 +771,84 @@ def release_check(
     }
 
 
+def _roadmap_minor(roadmap: dict[str, Any], roadmap_id: str) -> tuple[int | None, str]:
+    """返回路标声明的项目版本 MINOR（y = R）。
+
+    优先 ROADMAP.yaml 的 version_minor；缺失时由 R{n} 推导（SPEC-R2-VERSION §7.2）。
+    """
+    declared = roadmap.get("version_minor")
+    if declared is not None:
+        try:
+            return int(declared), "version_minor"
+        except (TypeError, ValueError):
+            pass
+    match = re.fullmatch(r"R(\d+)", str(roadmap_id))
+    if match:
+        return int(match.group(1)), "roadmap_id"
+    return None, "default"
+
+
+def _release_task_error(contract: Path, roadmap_id: str, task_id: str, version: str) -> str | None:
+    """校验 release task 链接：存在、status=accepted|submitted、release_version 匹配。"""
+    task = next(
+        (item for item in _tasks(contract, roadmap_id) if str(item.get("id")) == task_id),
+        None,
+    )
+    if task is None:
+        return f"release task 不存在: {task_id}"
+    status = str(task.get("status") or "")
+    if status not in {"accepted", "submitted"}:
+        return (
+            f"release task {task_id} status={status or 'missing'}；"
+            "发布前必须是 accepted 或 submitted"
+        )
+    recorded = str(task.get("release_version") or "")
+    if recorded != version:
+        return (
+            f"release task {task_id} release_version={recorded or '缺失'} "
+            f"与冻结版本 {version} 不一致"
+        )
+    return None
+
+
+def _git_observation(path: Path | None) -> dict[str, Any]:
+    """观察交付库 worktree 的 branch/commit/dirty（不切换、不写仓库）。"""
+    if path is None or not _is_git_repo(path):
+        return {
+            "is_repo": False,
+            "branch": None,
+            "commit": None,
+            "dirty": None,
+            "detached": False,
+        }
+    branch_result = _git(path, "rev-parse", "--abbrev-ref", "HEAD")
+    branch = (
+        branch_result.stdout.strip()
+        if branch_result is not None and branch_result.returncode == 0
+        else None
+    )
+    detached = branch == "HEAD"
+    commit_result = _git(path, "rev-parse", "HEAD")
+    commit = (
+        commit_result.stdout.strip()
+        if commit_result is not None and commit_result.returncode == 0
+        else None
+    )
+    status_result = _git(path, "status", "--porcelain")
+    dirty = (
+        bool(status_result.stdout.strip())
+        if status_result is not None and status_result.returncode == 0
+        else None
+    )
+    return {
+        "is_repo": True,
+        "branch": None if detached else branch,
+        "commit": commit,
+        "dirty": dirty,
+        "detached": detached,
+    }
+
+
 def release_freeze(
     project: str | Path,
     *,
@@ -607,6 +858,7 @@ def release_freeze(
     reason: str | None = None,
     approved_by: str | None = None,
     source_dir: str | Path | None = None,
+    task: str | None = None,
 ) -> dict[str, Any]:
     contract = resolve_contract(project)
     state = read_current(contract)
@@ -617,21 +869,54 @@ def release_freeze(
         {},
     )
     version = version or str(roadmap.get("version_target") or "0.0.0")
+    _x, _y, _z = _version_parts(str(version))
     version_match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?", str(version))
     if version_match is None:
         raise VerifyError(f"版本必须形如 x.y.z[-pre]: {version}")
     version_major = int(version_match.group(1))
-    expected_major, declared_by = _declared_major(roadmap, roadmap_id)
+    version_minor = int(version_match.group(2))
+    version_patch = int(version_match.group(3))
+    expected_major, major_source = _declared_major(roadmap, roadmap_id)
+    expected_minor, minor_source = _roadmap_minor(roadmap, roadmap_id)
+    warnings: list[str] = []
+    if major_source not in {"version_major", "version_range"}:
+        warnings.append(
+            f"路标 {roadmap_id} 未声明 version_major/version_range；"
+            f"按旧规则 R{{n}}=MAJOR 推导 x={expected_major}"
+        )
+
+    try:
+        from .roadmap import is_p1_p6
+
+        structured = is_p1_p6(contract, roadmap_id)
+    except Exception:
+        structured = False
+
     override: dict[str, Any] | None = None
+    version_errors = []
     if version_major != expected_major:
+        version_errors.append(
+            f"路标 {roadmap_id} 声明版本 MAJOR={expected_major}（{major_source}），"
+            f"与版本 {version} 不一致"
+        )
+    if expected_minor is not None and version_minor != expected_minor:
+        version_errors.append(
+            f"路标 {roadmap_id} 声明版本 MINOR={expected_minor}（{minor_source}），"
+            f"与版本 {version} 不一致"
+        )
+    if version_errors:
+        detail = "；".join(version_errors)
+        if structured:
+            raise VerifyError(
+                f"版本不符合 x.y.z=V.R.patch：{detail}；R2+ 版本映射不允许 --force 绕过"
+            )
         if not force:
             raise VerifyError(
-                f"路标 {roadmap_id} 声明版本 MAJOR={expected_major}（{declared_by}），"
-                f"与版本 {version} 不一致；用 --force --reason ... --approved-by ... 才能冻结"
+                f"{detail}；用 --force --reason ... --approved-by ... 才能冻结"
             )
         if not reason or not approved_by:
             raise VerifyError(
-                "MAJOR 不一致的 --force 冻结必须记录 --reason 与 --approved-by（可审计例外）"
+                "版本不一致的 --force 冻结必须记录 --reason 与 --approved-by（可审计例外）"
             )
         override = {
             "reason": reason,
@@ -639,7 +924,8 @@ def release_freeze(
             "version": version,
             "roadmap": roadmap_id,
             "expected_major": expected_major,
-            "declared_by": declared_by,
+            "expected_minor": expected_minor,
+            "declared_by": major_source,
             "at": _now(),
         }
     phase = str(state.get("phase") or "P1")
@@ -648,6 +934,44 @@ def release_freeze(
     if stage_error:
         # 阶段门属用户门禁：--force 只能绕过技术校验，不能绕过阶段策略
         raise VerifyError(stage_error)
+
+    kind = _release_kind(version)
+    existing = release_manifests(contract, roadmap_id)
+    if structured:
+        # SPEC-R2-VERSION §7.2：x.y.0 首发、z 严格递增、同版本重复拒绝。
+        if any(entry["version"] == version for entry in existing):
+            raise VerifyError(f"版本 {version} 已冻结（同版本重复冻结拒绝）")
+        formal = [entry for entry in existing if not _is_prerelease(entry["version"])]
+        same_line = [
+            entry
+            for entry in formal
+            if _version_parts(entry["version"])[:2] == (version_major, version_minor)
+        ]
+        if kind == "prerelease":
+            if version_patch != 0:
+                raise VerifyError(
+                    f"P3 预发布版本必须为 x.y.0-alpha/beta/rc.N：{version}"
+                )
+        elif kind == "first":
+            if same_line:
+                raise VerifyError(
+                    f"路标 {roadmap_id} 已有 {version_major}.{version_minor}.x 正式发布；"
+                    f"x.y.0 只能作为首发，后续维护版本必须 z≥1"
+                )
+        else:
+            if not any(_version_parts(entry["version"])[2] == 0 for entry in same_line):
+                raise VerifyError(
+                    f"路标 {roadmap_id} 首个正式发布必须为 "
+                    f"{version_major}.{version_minor}.0（当前 {version}）"
+                )
+            patches = [_version_parts(entry["version"])[2] for entry in same_line]
+            if version_patch in patches:
+                raise VerifyError(f"版本 {version} 已冻结（同版本重复冻结拒绝）")
+            if version_patch < max(patches):
+                raise VerifyError(
+                    f"维护版本必须严格递增：已有 {version_major}.{version_minor}.{max(patches)}，"
+                    f"不能冻结 {version}"
+                )
 
     # MFP-0028：冻结前校验交付库版本单源；不一致时失败，不得静默沿用旧版本号。
     # 版本一致性属技术校验，--force 不可绕过。
@@ -665,6 +989,76 @@ def release_freeze(
                 "同步 pyproject/源码版本/RELEASE-NOTES/delivery.yaml 后再冻结"
             )
 
+    # 分支观察与校验（branch-aware 最小模型，SPEC-R2-VERSION §7.2/§10）。
+    observed = _git_observation(source or contract)
+    maintenance_branch = str(state.get("maintenance_branch") or "") or None
+    branch = observed["branch"]
+    branch_override: dict[str, Any] | None = None
+    if observed["is_repo"]:
+        branch_error: str | None = None
+        if observed["detached"]:
+            branch_error = "detached HEAD 不允许冻结发布；请切换到 main 或维护分支"
+        elif branch is None:
+            warnings.append("git 仓库无法解析当前分支（如空仓库/未提交）；branch 记录为 null")
+        elif maintenance_branch and branch != maintenance_branch:
+            branch_error = (
+                f"当前分支 {branch or 'detached'} 与已记录维护分支 "
+                f"{maintenance_branch} 不一致"
+            )
+        elif not maintenance_branch and branch != "main":
+            branch_error = (
+                f"当前分支 {branch or 'detached'} 不是 main；"
+                "P5 使用维护分支时必须先 mf roadmap branch --use ... --approved-by <user>"
+            )
+        if branch_error:
+            ledger_append(
+                contract,
+                {
+                    "event": "release.branch.deny",
+                    "roadmap": roadmap_id,
+                    "version": version,
+                    "branch": branch,
+                    "expected": maintenance_branch or "main",
+                    "reason": branch_error,
+                },
+            )
+            if not force:
+                raise VerifyError(branch_error)
+            if not reason or not approved_by:
+                raise VerifyError(
+                    branch_error + "；--force 冻结分支例外必须记录 --reason 与 --approved-by"
+                )
+            branch_override = {
+                "reason": reason,
+                "approved_by": approved_by,
+                "branch": branch,
+                "expected": maintenance_branch or "main",
+                "at": _now(),
+            }
+    else:
+        warnings.append("无法观察 git 分支（交付库/契约库不是 git 仓库）；branch 记录为 null")
+
+    # release task 链接：R2+ 正式发布必须 --task，任务须 accepted/submitted 且 release_version 匹配。
+    release_task_override: dict[str, Any] | None = None
+    if task is not None:
+        task_error = _release_task_error(contract, roadmap_id, str(task), version)
+        if task_error:
+            raise VerifyError(task_error)
+    elif structured and kind != "prerelease":
+        message = (
+            f"R2+ 正式发布必须用 --task <release-task> 链接发布任务；"
+            f"任务需 release_version={version}"
+        )
+        if not force:
+            raise VerifyError(message)
+        if not reason or not approved_by:
+            raise VerifyError(message + "；--force 例外必须记录 --reason 与 --approved-by")
+        release_task_override = {
+            "reason": reason,
+            "approved_by": approved_by,
+            "at": _now(),
+        }
+
     requirements = _requirements(contract)
     scoped_reqs = [req for req in requirements if req.get("roadmap") == roadmap_id]
     bad_reqs = [req for req in scoped_reqs if req.get("status") not in RELEASE_STATUSES]
@@ -677,7 +1071,16 @@ def release_freeze(
         and bug.get("roadmap") in {None, roadmap_id}
     ]
     tasks = _tasks(contract, roadmap_id)
-    unfinished = [task for task in tasks if task.get("status") not in {"accepted", "cancelled"}]
+    unfinished = [
+        item
+        for item in tasks
+        if item.get("status") not in {"accepted", "cancelled"}
+        and not (
+            task is not None
+            and str(item.get("id")) == str(task)
+            and item.get("status") == "submitted"
+        )
+    ]
     errors = []
     if bad_reqs:
         errors.append(f"{len(bad_reqs)} 个需求未达到 verified/released/deferred/rejected")
@@ -699,11 +1102,18 @@ def release_freeze(
         if bug_item.get("roadmap") in {None, roadmap_id}
     ]
     manifest = {
-        "schema": 1,
+        "schema": 2,
         "project_version": version,
         "roadmap": roadmap_id,
         "roadmap_version_target": roadmap.get("version_target"),
         "stage": {"phase": phase, "phase_status": phase_status},
+        "kind": kind,
+        "branch": branch,
+        "commit": observed["commit"],
+        "worktree_dirty": observed["dirty"],
+        "maintenance_branch": maintenance_branch,
+        "release_task": str(task) if task is not None else None,
+        "approved_by": approved_by,
         "frozen_at": _now(),
         "status": "frozen",
         "published": False,
@@ -719,8 +1129,8 @@ def release_freeze(
         ],
         "tasks": {
             "total": len(tasks),
-            "accepted": len([task for task in tasks if task.get("status") == "accepted"]),
-            "unfinished": [task.get("id") for task in unfinished],
+            "accepted": len([item for item in tasks if item.get("status") == "accepted"]),
+            "unfinished": [item.get("id") for item in unfinished],
         },
         "verification": {
             "total": len(vr),
@@ -742,10 +1152,21 @@ def release_freeze(
     }
     if override is not None:
         manifest["override"] = override
+    if branch_override is not None:
+        manifest["branch_override"] = branch_override
+    if release_task_override is not None:
+        manifest["release_task_override"] = release_task_override
+    if warnings:
+        manifest["warnings"] = warnings
     path = contract / "release" / f"RELEASE-{version}.yaml"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True), encoding="utf-8")
-    state["release"] = {"version": version, "manifest": str(path.relative_to(contract)), "frozen_at": manifest["frozen_at"]}
+    state["release"] = {
+        "version": version,
+        "manifest": str(path.relative_to(contract)),
+        "branch": branch,
+        "frozen_at": manifest["frozen_at"],
+    }
     state["release_status"] = "frozen"
     write_current(contract, state)
     refresh_current(contract)
@@ -755,32 +1176,44 @@ def release_freeze(
             "event": "release.freeze",
             "version": version,
             "roadmap": roadmap_id,
-            "force": bool(override),
-            "override_reason": reason if override else None,
-            "approved_by": approved_by if override else None,
+            "kind": kind,
+            "branch": branch,
+            "release_task": str(task) if task is not None else None,
+            "force": bool(override or branch_override or release_task_override),
+            "override_reason": reason if (override or branch_override or release_task_override) else None,
+            "approved_by": approved_by if (override or branch_override or release_task_override) else None,
         },
     )
     return {
         "version": version,
         "roadmap": roadmap_id,
         "stage": {"phase": phase, "phase_status": phase_status},
+        "kind": kind,
+        "branch": branch,
+        "commit": observed["commit"],
+        "maintenance_branch": maintenance_branch,
+        "release_task": str(task) if task is not None else None,
         "manifest": str(path),
         "manifest_relative": str(path.relative_to(contract)),
         "published": False,
         "known_issues": len(manifest["known_issues"]),
+        "warnings": warnings,
     }
 
 
 def show_release(project: str | Path, version: str | None = None) -> dict[str, Any]:
     contract = resolve_contract(project)
     state = read_current(contract)
+    release = state.get("release") or {}
     if version is None:
-        release = state.get("release") or {}
         version = release.get("version")
     if not version:
         raise VerifyError("没有已冻结的发布版本；先运行 mf release freeze")
-    release = state.get("release") or {}
-    manifest_relative = release.get("manifest")
+    manifest_relative = (
+        release.get("manifest")
+        if str(release.get("version")) == str(version)
+        else None
+    )
     path = contract / str(manifest_relative) if manifest_relative else contract / "release" / f"RELEASE-{version}.yaml"
     if not path.is_file():
         path = contract / "release" / f"RELEASE-{version}.yaml"

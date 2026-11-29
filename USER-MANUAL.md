@@ -1,7 +1,7 @@
 # Meta Flow 用户手册
 
-> 适用版本：meta-flow **1.1.0**（V1/R1 1.1.x）。R0 1.0.x 为历史版本，仅作迁移参考。
-> 本手册描述 R1 的角色、信息流、工作包/任务流程与命令；具体参数以 `mf <命令> --help` 为准。
+> 适用版本：meta-flow **1.2.0**（V1/R2 1.2.x）。R1 1.1.x 与 R0 1.0.x 为历史版本，仅作迁移参考。
+> 本手册描述 R2 的 P1–P6 发布列车、WIDP 与角色/信息流/任务流程；具体参数以 `mf <命令> --help` 为准。
 
 ## 目录
 
@@ -17,15 +17,29 @@
 
 ### 0.1 版本规则
 
-- 版本公式：`x.y.z = V.R.patch`。当前 **V1/R1 = 1.1.x（工具版本 1.1.0）**；
-  V1/R0 = 1.0.x（已关闭，历史）。
+- 版本公式：`x.y.z = V.R.patch`。当前 **V1/R2 = 1.2.x（工具版本 1.2.0）**；
+  V1/R1 = 1.1.x（已关闭，历史）；V1/R0 = 1.0.x（已关闭，历史）。
 - 版本单一来源：`pyproject.toml`、源码 `__version__`、`delivery.yaml`、
   `RELEASE-NOTES.md` 与发布清单 `release/RELEASE-<version>.yaml` 必须一致；
   发布前用 `mf release check` 校验，`--force` 不可绕过版本一致性。
 - 路标版本范围在 contract 的 `roadmap/ROADMAP.yaml` 声明
   （`version_major`/`version_range`）；未声明的 MAJOR 不一致默认拒绝。
+- 每个 R 的生命周期固定为 P1–P6；P3 首发 `x.y.0`，P4/P5 维护 `x.y.z`，
+  P6 关闭。R2+ 不再使用 `flow_profile`。
 
-### 0.2 1.1.0 变化摘要
+### 0.2 1.2.0 变化摘要
+
+1.2.0（V1/R2）是 R2 首发，主题是**R 版本发布列车 P1–P6 + 工作项交付管线（WIDP）**：
+
+- 阶段固定为 P1–P6；R2+ 不再使用 `flow_profile`/`phase_plan` 阶段门禁。
+- 发布与关闭分离：P3 首发 `x.y.0`；P4 小需求/MFP、P5 仅 bug，发布 `x.y.z`；
+  P6 关闭/可选合并/main 交接。
+- 版本公式 `x.y.z = V.R.patch`；R2/1.2.0 不再要求 `mf release freeze --force`。
+- 工具/任务/发布显示当前 roadmap/version/branch；只允许推当前分支（可证明范围）。
+- WIDP：WI→RP→DTP→DP/SPM→SP→IT；DP/TASK 模板新增 `spec_packages`/
+  `spec_package`/`spec_acceptance` 字段。
+
+### 0.3 1.1.0 变化摘要（历史）
 
 1.1.0 不是 1.0.x 的补丁，而是 R1 流程与工具的整体换代：
 
@@ -43,7 +57,7 @@
   submit→inbox→import 有负例回归。
 - **范围调整**：DSH/试点验证移出 R1，不随 1.1.0 交付。
 
-### 0.3 阅读路径
+### 0.4 阅读路径
 
 | 角色 | 建议顺序 |
 |---|---|
@@ -200,22 +214,29 @@ D0/D1 不得由执行者在实施中自行决定；缺失时写 BLOCKED/交接�
 ### 1.7 版本与发布
 
 ```bash
-mf roadmap sizing R1                 # VU/effort/confidence 建议（不自动分类）
-mf roadmap classify R1 --flow program --decided-by user --reason "..."  # 用户终端
-mf phase show                        # required/merged_into/skipped
-mf release freeze                    # 按阶段策略冻结
-mf release check                     # 版本单源/清单/tag 一致性
-mf release show
-mf roadmap close R1                  # P5 退出 + 用户批准 + 已冻结
+mf phase show                 # P1–P6 状态、version_target、最新发布、branch
+mf phase enter P4 --empty     # P1–P5 可空阶段；P6 不可空
+mf phase exit --empty         # 空阶段退出不建 REPORT/HANDOFF
+mf phase exit --approved-by user   # 非空阶段按门禁退出（P1/P3/P4/P5/P6 用户门）
+
+mf release freeze --version 1.2.0 --task R2-P3-T008   # P3 退出后正式首发
+mf release check --version 1.2.0
+mf release check --version 1.2.0 --require-tag
+mf release list --roadmap R2
+mf release show --version 1.2.0
 ```
 
-- `flow_profile` 由用户终端 `mf roadmap classify` 显式决定，写 `VERSION.yaml`/
-  `SIZING.yaml`/ledger；工具只给 sizing 建议，不替用户分类。
-- `mf release freeze` 阶段策略：P1/P2 禁止冻结/发布；P3 active 仅 alpha/预发布；
-  P3 结束（exited/done）后可正式发布；P4/P5 修复可随时冻结。阶段门是用户门禁，
-  `--force` 不能绕过。
-- `mf roadmap close` 生成关闭报告、下一版本交接、`LESSONS-R{n}.md`，并把任务、
-  阶段计划/报告、VR、BUG、release 清单迁入 `archive/R{n}/`。
+- 阶段固定 P1–P6、单向推进，不能跳阶/并行/回退；P1–P5 可空（显式 `--empty`，
+  不建任务/PLAN/REPORT），P6 不可空。P3 退出只记录 `x.y.0` 发布授权；
+  **正式 freeze 在 P3 退出后、P4 进入前**。
+- R2+ 不再使用 `flow_profile`/`phase_plan` 阶段门禁；`mf roadmap classify`
+  对 R2+ 活动路标非 0 退出。`roadmap_kind` 仅用于报告。
+- 发布分层：`x.y.0` 首发/安装面/工具链由 maintainer 发布；P4/P5 常规 `x.y.z`
+  可由 manager 直发（用户授权、`mf release check` 通过、不改功能源码）。
+- 版本公式 `x.y.z = V.R.patch`；正式 freeze 必须 `--task` 且任务
+  `release_version` 匹配、状态 accepted/submitted。发布≠关闭，归档/REPORT/close
+  归 P6；`mf roadmap close` 生成关闭报告、下一版本交接、`LESSONS-R{n}.md`，
+  并把任务、阶段报告、VR、BUG、release 清单迁入 `archive/R{n}/`。
 
 ## 2. 安装、升级与角色
 
@@ -225,14 +246,14 @@ mf roadmap close R1                  # P5 退出 + 用户批准 + 已冻结
 git clone git@github.com:hyde-zhao/meta-flow.git
 cd meta-flow
 UV_NO_CACHE=1 uv tool install --force .
-mf --version        # 应为 1.1.0
+mf --version        # 应为 1.2.0
 mf bootstrap
 mf doctor --global
 ```
 
 - 同版本号源码迭代时，uv 可能复用缓存构建（MFP-0029），必须带 `UV_NO_CACHE=1`
   或 `uv tool install --force --reinstall .`；安装后确认 `mf --version` 输出源码版本。
-- 1.1.0 为 R1 发布候选；发布后可用 `@v1.1.0` 源码 tag 安装。
+- 1.2.0 为 R2 首发；发布后可用 `@v1.2.0` 源码 tag 安装。
 - `mf bootstrap` 生成 `~/.meta-flow/`：manifest、agents（manager/designer/worker/
   maintainer）与 templates（规范、制品模板、技能）。
 
@@ -344,7 +365,7 @@ mf role --as mgr --reason "回到 manager"
 ```bash
 cd <项目根>
 mf workspace init --name "示例项目" --contract-dir 示例项目-contract \
-  --roadmap R1 --phase P1 --version 1.1.0
+  --roadmap R2 --phase P1 --version 1.2.0
 mf workspace add-project --name backend --path backend
 mf workspace link
 mf doctor --path .
@@ -365,8 +386,9 @@ mf phase show
 mf phase enter P1
 ```
 
-`mf roadmap classify` 只能由用户在终端执行，用于固化 `flow_profile`；
-manager 不以工具建议替代用户决策。
+R2+ 使用固定 P1–P6，不再需要 `flow_profile`：`mf roadmap classify` 对 R2+ 活动
+路标非 0 退出；R0/R1 历史 profile 只读兼容。phase 计划不由工具自动创建，须经
+manager 计划确认门后落盘。
 
 #### 3. 设计周期（designer）
 
@@ -481,7 +503,7 @@ mf install claude --project-dir .
 ```bash
 # 新 contract
 mf workspace init --name "迁移项目" --contract-dir 迁移项目-contract \
-  --roadmap R1 --phase P1 --version 1.1.0
+  --roadmap R2 --phase P1 --version 1.2.0
 
 # 已有 contract：clone 后接入，保留原内容
 git clone <contract-remote> 迁移项目-contract
@@ -556,6 +578,25 @@ mf work accept WP-01 --verdict PASS
 7. **回滚**：恢复全局 `mf` 到 1.0.x 源码/工具快照，项目侧恢复 `.meta-flow/install.yaml`，
    contract 按 git 历史回退；R1 新增字段/文件对旧工具为增量。
 
+### 3.4 R1 → R2 迁移（1.1.x → 1.2.x）
+
+1. **升级工具**：`UV_NO_CACHE=1 uv tool install --force .`（或 `mf dev install --yes`），
+   确认 `mf --version` 输出 1.2.0；再对项目根、contract、子项目执行
+   `mf upgrade --project-dir <p> --force`，最后 `mf doctor --path <根>` 与
+   `mf workspace sync --check`。
+2. **路标与阶段**：R2 使用固定 P1–P6，`mf phase show` 确认当前阶段与
+   `version_target=1.2.0`；不再需要 `flow_profile` 分类。历史 R0/R1
+   `flow_profile`/VERSION/ROADMAP/release 记录只读兼容，不迁移。
+3. **发布变化**：P3 退出记录 `x.y.0` 发布授权；正式 freeze 用
+   `mf release freeze --version 1.2.0 --task <release-task>`；P4/P5 维护版本
+   每次单独 release task + 用户授权；发布≠关闭，关闭归 P6。
+4. **WIDP**：R2+ 的 IT 任务使用 `spec_package` 引用 accepted SP；P4/P5 轻量
+   IT 可 `spec_package: null` + 任务内 spec-lite。R2 使用人工 SP accepted 过渡，
+   R3+ 工具强制。
+5. **回滚**：恢复全局 `mf` 到 1.1.x 源码/工具快照，项目侧恢复
+   `.meta-flow/install.yaml`，contract 按 git 历史回退；R2 新增字段/文件对旧工具
+   为增量。
+
 ## 4. 操作手册
 
 ### 4.1 工作区
@@ -591,9 +632,11 @@ mf req trace --archive        # 审计历史
 - `mf req trace` 默认只追踪当前路标，排除 archive；BUG 按 id 去重；SPEC 只匹配
   `SPEC-*.md`；`--check` 输出 REQ→SPEC→TASK→证据→VR→BUG/MFP/CHG→RELEASE 链路。
 - `mf roadmap sizing <R>` 汇总 VU/effort/confidence/风险并给 large/small/split 建议
-  （仅建议）；`mf roadmap classify` 由用户终端显式决定 flow_profile。
-- `mf phase show` 显示 P1–P5 的 required/merged_into/skipped；`mf phase enter/review/exit`
-  推进阶段；阶段退出生成 HANDOFF。
+  （仅建议）。R2+ 不再使用 `flow_profile`：`mf roadmap classify` 对 R2+ 活动路标
+  非 0 退出；R0/R1 历史 profile 只读兼容。
+- `mf phase show` 显示 P1–P6 状态、`version_target`、最新发布与 branch；
+  `mf phase enter/review/exit` 推进阶段；P1–P5 可 `--empty` 空阶段（不建
+  REPORT/HANDOFF），P6 不可空；阶段退出生成 HANDOFF。
 - `mf state show/rebuild`：TASK.yaml + ledger 是任务真相，`state/current.json` 是
   派生快照；`mf doctor` 做状态对账，漂移用 `mf state rebuild` 重建（禁止手工编辑）。
 - `mf release freeze/check/show`：阶段策略与版本单源校验见 §4.8。
@@ -629,6 +672,12 @@ mf work show WP-01
 - **隔离**：工作包/设计包按子项目 + 当前 R 隔离；跨子项目/其他 R 读写拒绝（rc=3）。
 - **设计包引用**：工作包引用 `design_package` 时必须存在、已验收且同 R。
 - **默认评审**：不按任务机械生成 review；仅 CHG-0005 必要场景追加独立评审。
+- **WIDP（R2+ 工作项交付管线）**：WI→RP→DTP→DP/SPM→SP→IT。manager 拆需求
+  （WI→RP），designer 拆规格（RP→DP/SPM/SP，按子项目×模块），manager 验收 SP
+  并派发 IT（默认 1 SP=1 IT），worker 只实施 IT。一个 SP 只属于一个子项目；
+  SPM 无孤儿；未 accepted SP 不得派发 IT；P2 空→P3 空。R2 使用人工 SP accepted
+  过渡，R3+ 工具强制。DP 用 `spec_packages`（SPM），IT 任务用 `spec_package`
+  引用 accepted SP；P4/P5 轻量 IT 可 `spec_package: null` + 任务内 spec-lite。
 
 ### 4.4 任务、评审与返工
 
@@ -680,6 +729,9 @@ mf task accept R1-P1-T001 --verdict PASS
   manager 改卡/扩 allowed_paths 后 worker 用 `mf task start/rework` 重新开始。
 - 提交后不可直接编辑；review `NEEDS_REWORK` 后实现 worker 直接
   `mf task rework <id>` 返工；范围外事项用 `needs: acceptance|bug|mfp|chg` 标注。
+- **发布任务**：每个版本一个 release task（`release_version` 字段）；步骤表写
+  `step/executor/next_owner/evidence/gate`，每一步交接前 `next_owner` 必填，
+  `mf task prompt` 显示下一责任；发布≠关闭，归档/REPORT/close 归 P6。
 - `mf task submit` 只校验本任务变更：并行任务按活动窗口隔离；单任务越界仍拒绝；
   diff.patch 包含未跟踪新增文件；task start 前的未跟踪文件与 gitignored 构建产物
   不阻塞提交（MFP-0030）。
@@ -817,23 +869,38 @@ mf bug show BUG-0001 --packet
   攻击者能力/可证明 fail_closed/不可防残余/风险接受人；活跃任务 fail-closed，
   历史任务 warning，design 豁免。
 
-### 4.8 发布与归档
+### 4.8 发布、branch-aware 与归档
 
 ```bash
-mf release freeze
-mf release check --source-dir ../meta-flow [--require-tag] [--json]
-mf release show
+mf release freeze --version 1.2.0 --task R2-P3-T008   # P3 退出后正式首发
+mf release check --version 1.2.0 [--require-tag] [--json]
+mf release list --roadmap R2
+mf release show --version 1.2.0
 mf phase exit --approved-by user
-mf roadmap close R1
+mf roadmap branch --use --approved-by <user>   # P5 维护分支（默认 r2-maint）
+mf roadmap branch --clear
+mf roadmap close R2
 ```
 
-- `mf release freeze`：P1/P2 禁止；P3 active 仅 alpha/预发布；P3 结束可正式；
-  P4/P5 修复可随时冻结；阶段门属用户门禁，`--force` 不能绕过。
+- 发布阶段：P1/P2 禁止；P3 active 仅预发布（alpha/beta/rc.N）；P3 退出后可正式
+  `x.y.0`；P4/P5 可发布 `x.y.z`（首发后 z≥1）；P6/closed 禁止。阶段门属用户门禁，
+  `--force` 不能绕过。
+- 发布分层：`x.y.0` 首发/安装面/工具链由 maintainer 发布；P4/P5 常规 `x.y.z`
+  可由 manager 直发（用户授权、`mf release check` 通过、不改功能源码）。
 - 版本一致性（MFP-0028）：发布清单、`pyproject.toml`、源码 `__version__`、
   `delivery.yaml`、`RELEASE-NOTES.md` 与 git tag 必须与目标版本一致；
   `--require-tag` 要求 `v<version>` tag 存在且指向的版本文件一致；技术校验不可绕过。
+- `mf release freeze` 记录 branch/commit/worktree_dirty；R2+ 正式 freeze 必须
+  `--task <release-task>` 且任务 `release_version` 匹配、状态 accepted/submitted。
+- branch-aware：默认 main；`mf roadmap branch --use [name] --approved-by <user>`
+  记录 `maintenance_branch`（默认 `r{n}-maint`），`--clear` 清除。guard 对可证明
+  解析的 `git push` 只允许当前分支；非当前分支/删除/`--all`/`--mirror`/动态 ref
+  拒绝。工具不自动创建/切换/合并分支。
+- 不可防范围：GUI/IDE、guard 外 shell、用户终端、PATH 劫持、改名 git/source、
+  global/system/include 配置等（BUG-0019/BUG-0020）；风险接受人 manager/user。
 - `mf roadmap close` 需要 P5 退出 + 用户批准 + 已冻结；生成关闭报告、下一版本交接、
-  `LESSONS-R{n}.md`，并把任务/阶段计划/报告/VR/BUG/release 清单迁入 `archive/R{n}/`。
+  `LESSONS-R{n}.md`，并把任务/阶段报告/VR/BUG/release 清单迁入 `archive/R{n}/`；
+  如使用维护分支，需合并证据（`merge_commit`/`reviewed_by`）与 main 交接。
 
 ### 4.9 维护者
 
@@ -874,7 +941,7 @@ mf maintainer authorize-external --action '<动作>' --reason '<原因>'
 | worker 任务命令 rc=3 | 无交付根绑定：加 `--project-dir <交付库>` 或进入交付库目录 |
 | 根 CLAUDE.md 被判 modified | 运行 `mf workspace link` 刷新 install digest；再 `mf doctor` |
 | `mf dev status` 报源码不存在 | 运行 `mf dev clone` 或 `--source <有效源码目录>` |
-| `mf roadmap classify` 被拒/要求用户终端 | flow_profile 是用户决策：必须由用户在终端带 `--decided-by user --reason ...` 执行；AI 会话不能代选（防自升级） |
+| `mf roadmap classify` 被拒/要求用户终端 | R2+ 已取消 flow_profile（非 0 退出属预期）；仅 R0/R1 历史 profile 只读，AI 会话不能代选（防自升级） |
 | `mf task withdraw` 被拒 | 仅 submitted 且下游未处理（review 仍 draft/ready、依赖未开始、父任务未验收）可撤回；已处理改用 rework/CHG/BUG/新任务 |
 | review dispatch 显示 spawn-requested 但未执行 | dispatch 只记录调度请求，不伪装执行；宿主不可用时用 `--fallback` 记录 `orchestration.fallback`，由 manager 人工派单 |
 | review 任务提交提示缺少 handoff | review 只需 `review.md` + `review-handoff.md`；implement/fix 才要求 handoff/dev-record |
@@ -904,6 +971,12 @@ mf maintainer authorize-external --action '<动作>' --reason '<原因>'
 | worker `mf bug show` 被拒 | 1.0.2 起只允许读取活动任务 `fixes`/`inputs.bugs` 关联的 BUG；非关联 BUG 由 manager 读取 |
 | 写 `.meta-flow/handoffs|dev-records/<task>.md` 被拒 | 1.0.2 起仅当前 in_progress 任务的本地副本可写；提交后需 manager 重开 |
 | 安装镜像被 git 跟踪 | 确认 `.gitignore` 含 `# >>> meta-flow install mirror >>>` 块；运行 `mf install/upgrade` 修复 |
+| `mf roadmap classify` 对 R2+ 非 0 退出 | 预期：`flow_profile` 已退场，使用固定 P1–P6；R0/R1 历史 profile 只读 |
+| `mf release freeze` 报“仅允许 alpha/预发布” | P3 active 不能正式 freeze；先 `mf phase exit P3 --approved-by user` 再冻结 `x.y.0` |
+| `mf release freeze` 报 `--task` 缺失 | R2+ 正式发布必须链接 release task（`--task R2-P3-T008`）且 `release_version` 匹配 |
+| `mf release check` 报 `release_notes` | 根 `RELEASE-NOTES.md` 缺少 `## <version>` 小节；先同步发布说明再 check |
+| 非 main 分支 freeze 被拒 | P5 用 `mf roadmap branch --use [name] --approved-by <user>` 记录维护分支 |
+| worker 执行 `mf release *` rc=3 | release 命令只允许 manager/maintainer；worker 只准备证据 |
 
 ## 6. 附录：命令速查
 
@@ -911,11 +984,11 @@ mf maintainer authorize-external --action '<动作>' --reason '<原因>'
 |---|---|
 | 安装/工作区 | `mf bootstrap`、`mf install`、`mf uninstall`、`mf upgrade`、`mf workspace init/attach/add-project/link/sync/status` |
 | 角色/上下文 | `mf role`、`mf context show/expand/log/policy`、`mf hook pretool/session-start` |
-| 规划 | `mf req add/list/show/update/trace/validate`、`mf roadmap show/plan/close/sizing/classify`、`mf phase show/enter/review/exit` |
+| 规划 | `mf req add/list/show/update/trace/validate`、`mf roadmap show/plan/close/sizing/classify/branch`、`mf phase show/enter/review/exit` |
 | 设计/工作包 | `mf design create/accept`、`mf work create/task/start/decision/verify/accept/list/show` |
 | 任务/评审 | `mf task create/list/show/validate/start/submit/accept/reject/prompt/rework/withdraw`、`mf task graph/plan/next/release/summary`、`mf task review dispatch` |
 | 文档/技能 | `mf docs check/summary`、`mf skill list/show/validate`、`mf doctor [docs|process]` |
-| 验证/发布 | `mf verify record/list/show/index`、`mf release freeze/check/show` |
+| 验证/发布 | `mf verify record/list/show/index`、`mf release freeze/check/list/show` |
 | MFP/BUG | `mf improve new/triage/validate/submit/sync`、`mf dev improve import/list/update/archive`、`mf bug add/list/show --packet/update/fix/verify/close/escalate/audit` |
 | 归档/维护 | `mf archive list/show/authorize/revoke/export`、`mf maintainer authorize-external`、`mf dev clone/update/install/status` |
 | 状态/审计 | `mf status`、`mf log`、`mf doctor`、`mf state show/rebuild` |

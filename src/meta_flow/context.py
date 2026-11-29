@@ -408,7 +408,7 @@ def hot_files(project: str | Path) -> dict[str, Any]:
     roadmap_id = str(state.get("roadmap") or "R1")
     phase = str(state.get("phase") or "P1")
     previous = None
-    if phase in {"P2", "P3", "P4", "P5"}:
+    if phase in {"P2", "P3", "P4", "P5", "P6"}:
         previous = f"P{int(phase[1:]) - 1}"
     candidates = [
         "state/current.json",

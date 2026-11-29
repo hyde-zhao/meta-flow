@@ -13,7 +13,7 @@ from typing import Any
 import yaml
 
 MAX_STATE_BYTES = 8192
-VALID_PHASES = ("P1", "P2", "P3", "P4", "P5")
+VALID_PHASES = ("P1", "P2", "P3", "P4", "P5", "P6")
 
 
 class StateError(Exception):
@@ -331,13 +331,32 @@ def refresh_current(contract: Path) -> dict[str, Any]:
     if phase_status == "done":
         data["next_action"] = {"type": "release", "text": "冻结发布并关闭路标"}
     elif phase_status == "exited":
-        if phase == "P5":
+        structured = False
+        try:
+            from .roadmap import is_p1_p6
+
+            structured = is_p1_p6(contract, str(data.get("roadmap") or ""))
+        except Exception:
+            structured = False
+        if phase == "P6":
+            data["next_action"] = {
+                "type": "close_roadmap",
+                "roadmap": data.get("roadmap"),
+                "text": "P6 已退出；执行 mf roadmap close 完成关闭门",
+            }
+        elif phase == "P5" and not structured:
             if data.get("release_status") == "frozen":
                 data["next_action"] = {"type": "close_roadmap", "roadmap": data.get("roadmap")}
             else:
                 data["next_action"] = {"type": "release", "text": "冻结发布并关闭路标"}
         else:
-            next_phase = {"P1": "P2", "P2": "P3", "P3": "P4", "P4": "P5"}.get(phase)
+            next_phase = {
+                "P1": "P2",
+                "P2": "P3",
+                "P3": "P4",
+                "P4": "P5",
+                "P5": "P6",
+            }.get(phase)
             data["next_action"] = {"type": "enter_phase", "phase": next_phase}
     elif phase_status == "closed":
         data["next_action"] = {"type": "plan", "text": "规划下一路标"}

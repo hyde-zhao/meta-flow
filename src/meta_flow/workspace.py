@@ -560,27 +560,29 @@ def workspace_init(
         "R1 与 R1-PLAN", f"{roadmap} 与 {roadmap}-PLAN"
     )
     _write(contract / "project" / "INIT-CHECKLIST.md", init_checklist)
+    structured = int(str(roadmap)[1:]) >= 2
+    roadmap_entry: dict[str, Any] = {
+        "id": roadmap,
+        "title": roadmap_title,
+        "status": "active",
+        # 显式声明项目版本映射：release freeze 优先使用 version_major，
+        # 不在代码里把路标编号硬编码为 MAJOR（BUG-0011/MFP-0006）
+        "version_major": int(major),
+        "version_minor": int(minor),
+        "version_range": version_range,
+        "version_target": version_target,
+        "goal": "完成第一个可交付版本" if roadmap == "R1" else f"{roadmap} 基线接入",
+        "entry_criteria": ["需求基线确认"],
+        "exit_criteria": ["P6 关闭通过" if structured else "P5 发布通过"],
+        "non_goals": ["多交付库并行"],
+    }
+    if structured:
+        roadmap_entry["lifecycle"] = "p1-p6"
     _dump_yaml(
         contract / "roadmap" / "ROADMAP.yaml",
         {
-            "schema": 1,
-            "roadmaps": [
-                {
-                    "id": roadmap,
-                    "title": roadmap_title,
-                    "status": "active",
-                    # 显式声明项目版本映射：release freeze 优先使用 version_major，
-                    # 不在代码里把路标编号硬编码为 MAJOR（BUG-0011/MFP-0006）
-                    "version_major": int(major),
-                    "version_minor": int(minor),
-                    "version_range": version_range,
-                    "version_target": version_target,
-                    "goal": "完成第一个可交付版本" if roadmap == "R1" else f"{roadmap} 基线接入",
-                    "entry_criteria": ["需求基线确认"],
-                    "exit_criteria": ["P5 发布通过"],
-                    "non_goals": ["多交付库并行"],
-                }
-            ],
+            "schema": 2 if structured else 1,
+            "roadmaps": [roadmap_entry],
         },
     )
     _write(

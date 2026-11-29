@@ -133,6 +133,16 @@ def test_design_package_template_single_source(env):
         "设计验收（manager）",
     ):
         assert field in template
+    # SP-06b：WIDP 字段（SPEC-R2-VERSION §S8.8/§S9.6）
+    for field in ("pipeline: WIDP", "spec_packages", "spec_acceptance"):
+        assert field in template
+
+
+def test_task_template_has_spec_package_and_spec_lite():
+    """SP-06b：TASK.yaml 模板支持 IT 引用 accepted SP 与 P4/P5 轻量 spec-lite。"""
+    template = templates.ARTIFACT_TEMPLATES["TASK.yaml"]
+    assert "spec_package: SP-001" in template
+    assert "spec_lite:" in template
 
 
 def test_design_task_defaults_owner_designer_and_prompt_packet(env):

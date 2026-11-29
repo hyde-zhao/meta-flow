@@ -4,7 +4,7 @@
 
 ## 状态
 
-**v1.1.0 / R1 1.1.x（P5 发布候选）**。当前已实现安装、工作区、MFP、规划闭环、质量闭环与控制闭环：
+**v1.2.0 / R2 1.2.x（P3 发布候选）**。当前已实现安装、工作区、MFP、P1–P6 发布列车、WIDP、branch-aware 与质量/控制闭环：
 
 ```text
 mf bootstrap
@@ -22,7 +22,7 @@ mf task review dispatch <review-id> ...  # 自动 reviewer（spawn-requested/fal
 mf bug add/list/show --packet/update/close
 mf knowledge add/list/show/render
 mf verify record/list/show/index
-mf release freeze/check/show
+mf release freeze/check/list/show
 mf context show/expand/log/policy        # expand 支持 --start/--end/--max-bytes 分段
 mf archive list/show/authorize/revoke/export  # 默认 deny，需用户 TTY grant
 mf maintainer authorize-external --action '<动作>' --reason '<原因>'
@@ -34,8 +34,9 @@ mf role --as <role> --reason <text>   # 仅用户终端
 mf hook pretool / mf hook session-start
 ```
 
-1.1.0 聚焦 R1 范围（REQ-0024–0027：上下文/guard、需求/版本流程、任务编排/自动评审、
-文档/证据/过程）与 T010/BUG-0001 N14 安全修复；DSH/试点移出 R1。R0 1.0.x 历史见
+1.2.0 聚焦 R2 范围（REQ-0028：P1–P6 发布列车、P3 首发 `x.y.0`、WIDP 工作项交付
+管线、branch-aware 与 P6 关闭门；CHG-0012/CHG-0013；MFP-0065）。R2+ 取消
+`flow_profile`，发布与关闭分离；R1 1.1.x 与 R0 1.0.x 历史见
 [RELEASE-NOTES](RELEASE-NOTES.md)。
 
 ## 安装
@@ -44,11 +45,11 @@ mf hook pretool / mf hook session-start
 
 ```bash
 UV_NO_CACHE=1 uv tool install --force git+ssh://git@github.com/hyde-zhao/meta-flow@main
-mf --version        # 应为 1.1.0
+mf --version        # 应为 1.2.0
 mf bootstrap
 ```
 
-> 1.1.0 为 R1 发布候选；发布后可用 `@v1.1.0` 安装。同版本号源码迭代必须带
+> 1.2.0 为 R2 首发；发布后可用 `@v1.2.0` 安装。同版本号源码迭代必须带
 > `UV_NO_CACHE=1` 或 `--reinstall`（MFP-0029）。
 
 生成 `~/.meta-flow/`：

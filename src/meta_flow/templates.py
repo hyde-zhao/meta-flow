@@ -1042,11 +1042,12 @@ PROJECT_PLAN = """# 项目计划（PROJECT-PLAN）
 
 | 阶段 | 目标 | 过程交付件 | 退出条件 |
 |---|---|---|---|
-| P1 计划 | | | |
+| P1 需求/计划 | | | |
 | P2 设计 | | | |
-| P3 实施 | | | |
-| P4 试运行 | | | |
-| P5 发布 | | | |
+| P3 实现+验证+首发 | | | |
+| P4 增量（小需求/MFP） | | | |
+| P5 稳定（仅 bug） | | | |
+| P6 关闭 | | | |
 
 ## 5. 能力地图
 
@@ -1868,7 +1869,33 @@ DESIGN_PACKAGE = """# DP-<域>-001 <标题>
 > related_reqs: [REQ-0001]
 > related_specs: [SPEC-<域>-001]
 > related_work_packages: [WP-001]
+> pipeline: WIDP
+> spec_packages: []        # SPM；每项字段见 §0（SPEC S9.6）
+> spec_acceptance: {mode: manual, accepted_by: null, accepted_at: null}  # manager 规格验收；R2 过渡
 > manager_verdict:          # PASS|PASS_WITH_RISK|NEEDS_REWORK（manager 验收填写）
+
+## 0. 规格包映射（SPM）与规格验收
+
+```yaml
+spec_packages:
+  - id: SP-001
+    subproject: <子项目>          # 一个 SP 只能属于一个子项目；多子项目必须拆多个 SP
+    modules: [<M1>]
+    work_items: [REQ-0001]
+    specs: [SPEC-<域>-001]
+    interfaces: []
+    acceptance: [A1]
+    dependencies: []
+    status: draft                # draft|accepted|dispatched|implemented|verified|released
+    tasks: []
+spec_acceptance:
+  mode: manual                   # R2 过渡：manager 人工验收；R3+ 工具强制
+  accepted_by: null
+  accepted_at: null
+  note: null
+```
+
+检查：SPM 无孤儿（WI→SP→IT→VR→RELEASE）；未 accepted SP 不得派发 IT。
 
 ## 1. 设计输入与问题清单
 
@@ -1971,17 +1998,21 @@ ARTIFACT_TEMPLATES = {
 
 | 阶段 | 目标 | 时间 | 负责人 | 过程交付件 | 退出条件 |
 |---|---|---|---|---|---|
-| P1 计划 | | | | | |
+| P1 需求/计划 | | | | | |
 | P2 设计 | | | | | |
-| P3 实施 | | | | | |
-| P4 试运行 | | | | | |
-| P5 发布 | | | | | |
+| P3 实现+验证+首发 | | | | | |
+| P4 增量（小需求/MFP） | | | | | |
+| P5 稳定（仅 bug） | | | | | |
+| P6 关闭 | | | | | |
 
 ## 交付库与依赖
 
 ## 风险与假设
 """,
     "PHASE-PLAN.md": """# R{n}-P{n} 阶段计划
+
+> R2+ 空阶段：`mf phase enter/exit --empty`；不写 PLAN/REPORT/HANDOFF、不建任务。
+> P6 不可为空；P1–P5 可为空。
 
 ## 阶段目标
 
@@ -2041,6 +2072,15 @@ ARTIFACT_TEMPLATES = {
 - [ ] 归档
 - [ ] P5 门禁（open blocker/critical=0，REQ 状态合法）
 
+## P6 关闭固定工作清单（仅 P6）
+
+- [ ] P1–P5 均已 exited 或 empty；无 active 任务/租约
+- [ ] 无 open REQ/BUG（defer 需用户批准）
+- [ ] 首发 `x.y.0` 与维护版本发布证据完整
+- [ ] 如使用维护分支：合并回 main 证据与冲突审核
+- [ ] 归档完成；main 交接给下一 R（不自动激活）
+- [ ] 用户关闭门（--approved-by）
+
 ## 时间与里程碑
 
 ## 风险
@@ -2082,6 +2122,13 @@ ARTIFACT_TEMPLATES = {
 ## 发布固定工作清单核对（仅 P5）
 
 - [ ] release freeze / 发布说明 / 用户手册 / 安装升级 smoke / 归档 / P5 门禁
+
+## P6 关闭清单核对（仅 P6）
+
+- [ ] P1–P5 exited/empty；无 active 任务/租约
+- [ ] 无 open REQ/BUG；发布证据完整
+- [ ] 合并证据（如使用维护分支）/ 归档 / main 交接
+- [ ] 用户关闭门
 
 ## 用户确认
 """,
@@ -2185,7 +2232,13 @@ scope:
 project_dir: /abs/app      # 由 mf 按 delivery 解析并显示；勿手写本机路径
 allowed_paths_base: /abs/app
 module: core               # 主责模块（P3 起，与规格-模块矩阵一致）
+spec_package: SP-001       # IT 必须引用 accepted SP；P4/P5 轻量 IT 可为 null（见 spec_lite）
 spec_ids: [SPEC-001]       # 关联规格；跨模块规格须另有独立 verify 任务
+spec_lite:                 # P4/P5 轻量 IT（spec_package: null）时必填
+  scope: "范围/非目标"
+  interfaces: ["接口/数据"]
+  acceptance: ["验收项"]
+  dependencies: []
 wave: W1
 depends_on: []
 status: draft             # draft|ready|in_progress|submitted|blocked|accepted|rejected|rework|cancelled

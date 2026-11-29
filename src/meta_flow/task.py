@@ -13,7 +13,7 @@ from typing import Any
 
 import yaml
 
-from . import bug, knowledge, roles
+from . import bug, knowledge, roles, widp
 from .state import ledger_append, refresh_current, review_needs_rework, task_summary
 from .workspace import (
     delivery_project_dir,
@@ -118,6 +118,146 @@ def _new_lease(owner: str = "worker", task_id: str | None = None, wave: str = "W
         "wave": wave,
         "started_at": _now(),
         "expires_at": (datetime.now(UTC).replace(microsecond=0) + timedelta(hours=2)).isoformat(),
+    }
+
+
+def _git_observation(path: Path | None) -> dict[str, Any]:
+    """只读观察 worktree 分支/HEAD；task start/rework 记录 branch/base_commit。"""
+    if path is None or not (path / ".git").exists():
+        return {
+            "is_repo": False,
+            "branch": None,
+            "commit": None,
+            "detached": False,
+        }
+    branch_result = subprocess.run(
+        ["git", "-C", str(path), "rev-parse", "--abbrev-ref", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    raw = branch_result.stdout.strip() if branch_result.returncode == 0 else None
+    detached = raw == "HEAD"
+    commit_result = subprocess.run(
+        ["git", "-C", str(path), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    commit = commit_result.stdout.strip() if commit_result.returncode == 0 else None
+    return {
+        "is_repo": True,
+        "branch": None if detached else raw,
+        "commit": commit,
+        "detached": detached,
+    }
+
+
+def _task_project_path(contract: Path, data: dict[str, Any]) -> Path:
+    """任务观察目录：project_dir > delivery 交付库 > contract（SPEC S4.1）。"""
+    raw = data.get("project_dir")
+    if raw:
+        return Path(str(raw)).expanduser().resolve()
+    delivery = data.get("delivery")
+    if delivery:
+        path = delivery_project_dir(contract, str(delivery))
+        if path is not None:
+            return path
+    return contract
+
+
+def _record_task_branch(data: dict[str, Any], contract: Path) -> list[str]:
+    """start/rework 观察并写入 branch/base_commit/branch_history；不一致 warning+ledger。"""
+    target = _task_project_path(contract, data)
+    observed = _git_observation(target)
+    previous = str(data.get("branch") or "") or None
+    data["branch"] = observed["branch"]
+    data["base_commit"] = observed["commit"]
+    history = list(data.get("branch_history") or [])
+    history.append(
+        {"branch": observed["branch"], "commit": observed["commit"], "at": _now()}
+    )
+    data["branch_history"] = history[-50:]
+    warnings: list[str] = []
+    if observed["is_repo"]:
+        if observed["detached"]:
+            warnings.append("detached HEAD：branch=null（需切回 main/维护分支）")
+    else:
+        warnings.append(f"无法观察 git 分支（{target} 不是 git 仓库）；branch=null")
+    if previous and observed["branch"] and previous != observed["branch"]:
+        warning = f"任务记录 branch={previous} 与当前观察 {observed['branch']} 不一致"
+        warnings.append(warning)
+        ledger_append(
+            contract,
+            {
+                "event": "task.branch.mismatch",
+                "task": data.get("id"),
+                "recorded": previous,
+                "observed": observed["branch"],
+                "source": "start",
+            },
+        )
+    if warnings:
+        data["branch_warnings"] = warnings
+        ledger_append(
+            contract,
+            {
+                "event": "task.branch.warning",
+                "task": data.get("id"),
+                "branch": observed["branch"],
+                "warnings": warnings,
+            },
+        )
+    return warnings
+
+
+def _task_roadmap_version(contract: Path, data: dict[str, Any]) -> str:
+    """当前任务的 roadmap version_target（只读 ROADMAP.yaml；缺失返回 -）。"""
+    roadmap = str(data.get("roadmap") or "")
+    try:
+        raw = (contract / "roadmap" / "ROADMAP.yaml").read_text(encoding="utf-8")
+        roadmap_data = yaml.safe_load(raw) or {}
+    except (OSError, yaml.YAMLError):
+        return "-"
+    for item in roadmap_data.get("roadmaps") or []:
+        if isinstance(item, dict) and str(item.get("id")) == roadmap:
+            return str(item.get("version_target") or item.get("version_range") or "-")
+    return "-"
+
+
+def _branch_display(contract: Path, data: dict[str, Any]) -> dict[str, Any]:
+    """show/prompt/packet 显示记录与当前观察；不一致 warning+ledger（不静默）。"""
+    target = _task_project_path(contract, data)
+    observed = _git_observation(target)
+    recorded = str(data.get("branch") or "") or None
+    warning: str | None = None
+    if observed["is_repo"]:
+        if observed["detached"]:
+            warning = "当前 worktree 为 detached HEAD（无当前分支）"
+        elif recorded and observed["branch"] and recorded != observed["branch"]:
+            warning = (
+                f"任务记录 branch={recorded} 与当前观察 {observed['branch']} 不一致"
+            )
+        elif recorded is None and observed["branch"]:
+            warning = f"任务未记录 branch（legacy/start 前），当前观察 {observed['branch']}"
+    if warning:
+        ledger_append(
+            contract,
+            {
+                "event": "task.branch.mismatch",
+                "task": data.get("id"),
+                "recorded": recorded,
+                "observed": observed["branch"],
+                "detached": observed["detached"],
+                "source": "display",
+            },
+        )
+        data["branch_warning"] = warning
+    return {
+        "recorded": recorded,
+        "observed": observed["branch"],
+        "detached": observed["detached"],
+        "warning": warning,
     }
 
 
@@ -487,6 +627,10 @@ def _task_data(
         "depends_on": [],
         "fixes": [],
         "lease": None,
+        # SPEC-R2-VERSION §S4.1/§S8.3：branch 只在 start/rework 观察写入。
+        "branch": None,
+        "base_commit": None,
+        "branch_history": [],
         "effort": effort,
         # SPEC-R1-VERSION V1/V2/V8：VU/工作量估计、切片与 verify 命令（legacy 可缺省）
         "estimate": {},
@@ -509,6 +653,7 @@ def _task_data(
         # MFP-0020：任务卡最小机器字段（module/spec_ids/verification/evidence）
         "module": None,
         "spec_ids": [],
+        "spec_package": None,
         "verification": {},
         "evidence": [],
         "inputs": inputs,
@@ -549,6 +694,7 @@ def create_task(
     fixes: list[str] | None = None,
     module: str | None = None,
     spec_ids: list[str] | None = None,
+    spec_package: str | None = None,
     verification: dict[str, Any] | None = None,
     evidence: list[str] | None = None,
     owner_role: str | None = None,
@@ -566,14 +712,33 @@ def create_task(
     estimate: dict[str, Any] | None = None,
     slice: str | None = None,
     verify: str | None = None,
+    release_version: str | None = None,
 ) -> dict[str, Any]:
     """创建任务卡；中高风险自动创建独立 review 任务。"""
     contract = resolve_contract(project)
     state = load_current_state(contract)
     roadmap = str(state.get("roadmap") or "R1")
     phase = str(state.get("phase") or "P1")
+    structured = widp.structured_roadmap(contract, roadmap)
+    if structured and bool(state.get("phase_empty")):
+        raise TaskError(
+            f"当前阶段 {phase} 为空阶段（--empty），不得创建任务；"
+            "请先退出并用非空阶段重新进入"
+        )
+    if structured and phase == "P3":
+        gate = state.get("last_phase_gate") or {}
+        if gate.get("phase") == "P2" and gate.get("empty"):
+            raise TaskError("P2 为空阶段，P3 必须为空，不得创建任务（WIDP）")
 
     data = dict(from_data or {})
+    forged_branch = [
+        key for key in ("branch", "base_commit", "branch_history") if key in data
+    ]
+    if forged_branch:
+        raise TaskError(
+            "branch/base_commit/branch_history 只能由 task start/rework 从 git 观察写入，"
+            "禁止任务创建时传入: " + ", ".join(forged_branch)
+        )
     title = str(data.get("title") or title)
     kind = str(data.get("kind") or kind)
     risk = str(data.get("risk", {}).get("level") if isinstance(data.get("risk"), dict) else data.get("risk") or risk)
@@ -600,6 +765,15 @@ def create_task(
     fixes = [str(item) for item in (data.get("fixes") or fixes or [])]
     module = str(data.get("module") or module or "") or None
     spec_ids = [str(item) for item in (data.get("spec_ids") or spec_ids or [])]
+    spec_package_value = (
+        str(data.get("spec_package") or spec_package or "").strip() or None
+    )
+    if spec_package_value is not None and not widp.SP_ID_RE.fullmatch(
+        spec_package_value
+    ):
+        raise TaskError(
+            f"spec_package 必须形如 SP-01（WIDP SP id）: {spec_package_value}"
+        )
     if verification is None and isinstance(data.get("verification"), dict):
         verification = data["verification"]
     verification = verification or {}
@@ -619,6 +793,15 @@ def create_task(
             raise TaskError("estimate.confidence 只能是 low|medium|high")
     slice_value = str(data.get("slice") or slice or "") or None
     verify_value = str(data.get("verify") or verify or "") or None
+    release_version_value = (
+        str(data.get("release_version") or release_version or "").strip() or None
+    )
+    if release_version_value is not None and re.fullmatch(
+        r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", release_version_value
+    ) is None:
+        raise TaskError(
+            f"release_version 必须形如 x.y.z[-pre]: {release_version_value}"
+        )
 
     # T033 A2：任务必须绑定子项目作用域；旧任务缺 scope 时按 single_subproject 兼容。
     raw_scope = data.get("scope")
@@ -752,11 +935,15 @@ def create_task(
     task["fixes"] = fixes
     task["module"] = module
     task["spec_ids"] = spec_ids
+    task["spec_package"] = spec_package_value
     task["verification"] = verification
     task["evidence"] = evidence
     task["estimate"] = estimate_data
     task["slice"] = slice_value
     task["verify"] = verify_value
+    if release_version_value:
+        # SPEC-R2-VERSION §7.3/§8.3：release task 记录目标版本，freeze 链接校验。
+        task["release_version"] = release_version_value
     task["scope"] = scope_data
     task["project_dir"] = str(project_dir) if project_dir else None
     task["allowed_paths_base"] = str(project_dir) if project_dir else None
@@ -765,6 +952,19 @@ def create_task(
     task["executor_role"] = requested_executor
     if owner_confirmation is not None:
         task["owner_confirmation"] = owner_confirmation
+    # WIDP（CHG-0013/DP-R2-01 §8.6）：IT 必须引用 accepted SP；未 accepted 拒绝派发。
+    spec_issues = widp.dispatch_issues(contract, task, require_missing=True)
+    if spec_issues["errors"]:
+        raise TaskError("SP→IT 派发校验失败: " + "；".join(spec_issues["errors"]))
+    spec_warnings = list(spec_issues["warnings"])
+    reused_by = widp.same_sp_package_usage(contract, task)
+    if reused_by and spec_package_value:
+        spec_warnings.append(
+            f"1 SP = 1 IT 默认：{spec_package_value} 已被 {', '.join(reused_by)} 引用；"
+            "合并需 manager 在计划/任务卡记录理由"
+        )
+    if spec_warnings:
+        task["spec_package_warnings"] = spec_warnings
     if not task.get("packet_budget"):
         # 按 effort 档位分配；显式 packet_budget 优先（MFP-0007 A4）
         task["packet_budget"] = _packet_budget(contract, effort)
@@ -826,8 +1026,19 @@ def create_task(
             "risk": risk,
             "owner_role": requested_owner,
             "executor_role": requested_executor,
+            "spec_package": spec_package_value,
         },
     )
+    if spec_warnings:
+        ledger_append(
+            contract,
+            {
+                "event": "task.spec_package.warning",
+                "task": task_id,
+                "spec_package": spec_package_value,
+                "warnings": spec_warnings,
+            },
+        )
     if owner_confirmation is not None:
         ledger_append(
             contract,
@@ -900,6 +1111,22 @@ def validate_task(project: str | Path, task_id: str) -> dict[str, Any]:
             warnings.append(
                 "正式实施任务缺 " + ", ".join(missing) + "（SPEC-R1-VERSION V1/V8；legacy warning）"
             )
+    if data.get("kind") not in {"design", "review"}:
+        number = widp.roadmap_number(str(data.get("roadmap") or ""))
+        require_missing = number is not None and number >= 3
+        spec_issues = widp.dispatch_issues(
+            contract, data, require_missing=require_missing
+        )
+        for message in spec_issues["errors"]:
+            (errors if active else warnings).append(message)
+        warnings.extend(spec_issues["warnings"])
+        if active and data.get("spec_package"):
+            reused = widp.same_sp_package_usage(contract, data)
+            if reused:
+                warnings.append(
+                    f"1 SP = 1 IT 默认：{data.get('spec_package')} 已被 "
+                    f"{', '.join(reused)} 引用"
+                )
     return {
         "task": task_id,
         "status": data.get("status"),
@@ -960,17 +1187,43 @@ def summary_text(data: dict[str, Any], contract: str | Path | None = None) -> st
     acceptance = data.get("acceptance") or []
     modules = data.get("module") or "-"
     specs = ", ".join(str(item) for item in data.get("spec_ids") or []) or "-"
+    spec_package = data.get("spec_package") or "-"
     lease = data.get("lease") or {}
     project_dir, base = _task_display_dirs(contract, data)
     scope = _task_scope(data)
     scope_text = scope["mode"]
     if scope["projects"]:
         scope_text += " [" + ", ".join(scope["projects"]) + "]"
+    contract_path = Path(contract) if contract else None
+    version = _task_roadmap_version(contract_path, data) if contract_path else "-"
+    branch_state = (
+        _branch_display(contract_path, data)
+        if contract_path
+        else {
+            "recorded": data.get("branch"),
+            "observed": None,
+            "detached": False,
+            "warning": None,
+        }
+    )
+    branch_line = (
+        f"roadmap/version/branch: {data.get('roadmap') or '-'} / {version} / "
+        f"{branch_state['recorded'] or '-'}"
+    )
+    if branch_state["observed"] or branch_state["detached"]:
+        branch_line += f"（当前 {branch_state['observed'] or 'detached'}）"
     return "\n".join(
         [
             f"任务: {data.get('id')} [{data.get('status')}] kind={data.get('kind')} risk={risk}",
             f"标题: {data.get('title')}",
             f"模块/规格: {modules} / {specs}",
+            f"规格包: {spec_package}",
+            branch_line,
+            *(
+                [f"branch warning: {branch_state['warning']}"]
+                if branch_state["warning"]
+                else []
+            ),
             f"交付库: {data.get('delivery') or '-'} wave={data.get('wave') or '-'}",
             f"子项目: delivery={data.get('delivery') or '-'} scope={scope_text}",
             f"工作目录: {project_dir or '-'}",
@@ -1091,6 +1344,7 @@ def start_task(
 ) -> dict[str, Any]:
     path, data = load_task(project, task_id)
     _ensure_task_actor(task_id, data)
+    spec_start_warnings: list[str] = []
     if data.get("kind") != "review":
         # T033 A3：安全类任务缺威胁模型/负向矩阵不得进入实施。
         security_errors = task_security_errors(data)
@@ -1099,6 +1353,18 @@ def start_task(
                 "安全类任务缺少必要字段，拒绝 start（先 mf task validate）: "
                 + "；".join(security_errors)
             )
+        # WIDP：IT 必须引用 accepted SP；R3+ 缺省 spec_package 拒绝启动。
+        number = widp.roadmap_number(str(data.get("roadmap") or ""))
+        spec_issues = widp.dispatch_issues(
+            resolve_contract(project),
+            data,
+            require_missing=number is not None and number >= 3,
+        )
+        if spec_issues["errors"]:
+            raise TaskError(
+                "SP→IT 派发校验失败，拒绝 start: " + "；".join(spec_issues["errors"])
+            )
+        spec_start_warnings = list(spec_issues["warnings"])
     status = data.get("status")
     stale_event: dict[str, Any] | None = None
     if status in {"rework", "rejected"}:
@@ -1171,6 +1437,18 @@ def start_task(
     contract = resolve_contract(project)
     _check_dependencies(contract, data)
     _check_wave_conflicts(contract, data)
+    _record_task_branch(data, contract)
+    if spec_start_warnings:
+        data["spec_package_warnings"] = spec_start_warnings
+        ledger_append(
+            contract,
+            {
+                "event": "task.spec_package.warning",
+                "task": task_id,
+                "spec_package": data.get("spec_package"),
+                "warnings": spec_start_warnings,
+            },
+        )
     if stale_event is not None:
         ledger_append(contract, stale_event)
     if data.get("kind") != "review":
@@ -1190,7 +1468,16 @@ def start_task(
     _save(path, data)
     ledger_append(
         contract,
-        {"event": "task.start", "task": task_id, "lease": lease["expires_at"], "owner": lease["owner"], "from": status, "to": "in_progress"},
+        {
+            "event": "task.start",
+            "task": task_id,
+            "lease": lease["expires_at"],
+            "owner": lease["owner"],
+            "branch": data.get("branch"),
+            "base_commit": data.get("base_commit"),
+            "from": status,
+            "to": "in_progress",
+        },
     )
     refresh_current(contract)
     return data
@@ -1233,6 +1520,7 @@ def rework_task(
     contract = resolve_contract(project)
     _check_dependencies(contract, data)
     _check_wave_conflicts(contract, data)
+    _record_task_branch(data, contract)
     project_path = Path(project).expanduser().resolve()
     exclude = contract if contract.is_relative_to(project_path) else None
     _save_worktree_snapshot(
@@ -1283,6 +1571,8 @@ def rework_task(
             "task": task_id,
             "review_task": str(review_id),
             "review_status": review_task.get("status"),
+            "branch": data.get("branch"),
+            "base_commit": data.get("base_commit"),
             "decision": data["rework"]["decision"],
             "items": items,
             "allowed_paths": data["rework"]["allowed_paths"],
@@ -1932,6 +2222,10 @@ def submit_task(
         raise TaskError(f"任务 {task_id} lease owner={lease.get('owner')}，与提交者 {owner} 不一致")
     actor = owner or os.environ.get("MF_WORKER_ID") or lease.get("actor_id") or lease.get("owner")
     contract = resolve_contract(project)
+    # 提交时再次观察分支；记录与当前观察不一致 warning + ledger（不静默）。
+    branch_state = _branch_display(contract, data)
+    if branch_state["warning"]:
+        data["branch_warning"] = branch_state["warning"]
     project_path = Path(project).expanduser().resolve()
     exclude = contract if contract.is_relative_to(project_path) else None
     bundle = path.parent
@@ -3269,7 +3563,16 @@ def packet_text(project: str | Path, task_id: str, *, review: bool = False) -> s
             f"任务包输入文件数 {len(input_refs)} 超过预算 {max_files}；"
             "缩小 inputs、拆分任务或显式上调 TASK.yaml 的 packet_budget"
         )
-    lines = [f"# {'REVIEW PACKET' if review else 'TASK PACKET'} {task_id}", ""]
+    version = _task_roadmap_version(contract, data)
+    branch_state = _branch_display(contract, data)
+    lines = [
+        f"# {'REVIEW PACKET' if review else 'TASK PACKET'} {task_id}",
+        f"- roadmap: {data.get('roadmap') or '-'} version: {version} "
+        f"branch: {branch_state['recorded'] or '-'}",
+    ]
+    if branch_state["warning"]:
+        lines.append(f"- branch warning: {branch_state['warning']}")
+    lines.append("")
     lines.append("## Read policy")
     lines.append(f"- must_read: TASK.yaml, {', '.join(input_refs) or '(none)'}")
     lines.append("- may_read: 自己的任务 bundle、allowed_paths；评审任务另加 review_scope")
@@ -3493,7 +3796,10 @@ def prompt_text(project: str | Path, task_id: str) -> str:
     review_task_path: Path | None = None
     if review_id:
         review_task_path, review_task = load_task(project, str(review_id))
-    bundle = _bundle(resolve_contract(project), task_id)
+    contract = resolve_contract(project)
+    bundle = _bundle(contract, task_id)
+    version = _task_roadmap_version(contract, data)
+    branch_state = _branch_display(contract, data)
 
     if (
         status == "submitted"
@@ -3523,6 +3829,19 @@ def prompt_text(project: str | Path, task_id: str) -> str:
         f"kind: {kind}",
         f"status: {status}",
         f"risk: {risk}",
+        f"roadmap: {data.get('roadmap') or '-'}",
+        f"version: {version}",
+        f"branch: {branch_state['recorded'] or '-'}"
+        + (
+            f"（当前 {branch_state['observed'] or 'detached'}）"
+            if branch_state["observed"] or branch_state["detached"]
+            else ""
+        ),
+        *(
+            [f"branch warning: {branch_state['warning']}"]
+            if branch_state["warning"]
+            else []
+        ),
         f"next_owner: {data.get('next_owner')}",
         f"owner_role: {data.get('owner_role') or '-'}",
         f"executor_role: {data.get('executor_role') or '-'}",

@@ -1,7 +1,7 @@
 ---
 name: verification
 roles: [worker, designer]
-trigger: 独立验证任务/工作包最终验证
+trigger: 独立验证任务/工作包最终验证（含发布/关闭门）
 inputs: [验证任务包, 验收项, 负向矩阵, 实现证据]
 outputs: [验证记录与结论]
 read: [review_scope, 目标 bundle]
@@ -20,8 +20,10 @@ budget: 验证任务包
 1. 确认非实现者；读任务包/验收/负向矩阵。
 2. 执行正向/负向/边界检查；记录命令、期望、实际、退出码。
 3. 安全任务复现负向矩阵全部命令；缺证据不得 PASS。
-4. 结论四值；失败列必须整改项（ID/文件/行/要求/验收方法），用人话写原因/风险/影响/期望。
-5. 写验证记录/交接；明确下一责任（worker 返工/决策点/manager）。
+4. 发布/关闭类核对：release task 步骤表与 next_owner、版本 `x.y.z=V.R.patch`、当前分支、open REQ/BUG、merge 证据、archive/main_handoff、P6 关闭门。
+5. 历史回归：R0/R1 legacy 只读解析与文件 hash 不得变化。
+6. 结论四值；失败列必须整改项（ID/文件/行/要求/验收方法），用人话写原因/风险/影响/期望。
+7. 写验证记录/交接；明确下一责任（worker 返工/决策点/manager）。
 
 ## 门禁
 
@@ -36,7 +38,7 @@ budget: 验证任务包
 
 ## 证据
 
-- 验证记录、命令输出、负向矩阵、ledger。
+- 验证记录、命令输出、负向矩阵、hash 对比、ledger。
 
 ## 反模式
 

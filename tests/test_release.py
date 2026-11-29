@@ -12,6 +12,7 @@ MFP-0028：pyproject/源码常量/RELEASE-NOTES/delivery.yaml/release 清单/tag
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from pathlib import Path
@@ -19,7 +20,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-from meta_flow import __version__, state, verify
+from meta_flow import __version__, roadmap, state, task, verify
+from meta_flow.cli import main
 from meta_flow.global_store import bootstrap
 from meta_flow.install import install_root, upgrade_project
 from meta_flow.workspace import workspace_init
@@ -343,3 +345,310 @@ def test_dev_install_syncs_global_manifest_tool_version(tmp_path, monkeypatch):
     manifest = global_store.load_manifest()
     assert manifest["tool_version"] == "9.9.9"
     assert manifest["source_dir"] == str(source)
+
+
+# --- SP-02：R2 版本/发布/branch（freeze V.R.patch、release list、release task、roadmap branch） ---
+
+
+def _setup_r2(root, contract, *, phase="P3", phase_status="exited"):
+    roadmap.plan(
+        root,
+        "R2",
+        title="v1.2 发布列车",
+        version_target="1.2.0",
+        goal="R2 流程改造",
+        activate=True,
+    )
+    _set_stage(contract, phase=phase, phase_status=phase_status)
+
+
+def _write_release_task(
+    contract,
+    *,
+    status="accepted",
+    release_version="1.2.0",
+    task_id="R2-P3-T900",
+):
+    bundle = contract / "roadmap" / "R2" / "phases" / "P3" / "tasks" / "T900"
+    bundle.mkdir(parents=True, exist_ok=True)
+    data = {
+        "id": task_id,
+        "title": f"发布 {release_version}",
+        "kind": "document",
+        "status": status,
+        "roadmap": "R2",
+        "phase": "P3",
+        "delivery": "meta-flow",
+        "release_version": release_version,
+        "acceptance": [{"id": "A1", "method": "artifact", "expect": "发布完成"}],
+    }
+    (bundle / "TASK.yaml").write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    return task_id
+
+
+def _r2_delivery(tmp_path, version="1.2.0", branch="main"):
+    delivery = _make_delivery(tmp_path / "delivery", version)
+    _git_init_with_commit(delivery)
+    subprocess.run(
+        ["git", "-C", str(delivery), "branch", "-M", "main"],
+        check=True,
+        capture_output=True,
+    )
+    if branch != "main":
+        subprocess.run(
+            ["git", "-C", str(delivery), "checkout", "-b", branch],
+            check=True,
+            capture_output=True,
+        )
+    return delivery
+
+
+def test_r2_version_mapping_allows_1_2_0_without_force(env):
+    """SPEC-R2-VERSION §7.2：x=V、y=R、z=0；R2/1.2.0 不要求 --force。"""
+    root, contract = env
+    _setup_r2(root, contract)
+    _write_release_task(contract)
+    result = verify.release_freeze(root, version="1.2.0", task="R2-P3-T900")
+    assert result["version"] == "1.2.0"
+    assert result["kind"] == "first"
+    assert result["release_task"] == "R2-P3-T900"
+    assert result["published"] is False
+    manifest = yaml.safe_load(
+        (contract / "release" / "RELEASE-1.2.0.yaml").read_text(encoding="utf-8")
+    )
+    assert manifest["schema"] == 2
+    assert manifest["roadmap"] == "R2"
+    assert manifest["kind"] == "first"
+    assert manifest["release_task"] == "R2-P3-T900"
+    assert manifest["stage"] == {"phase": "P3", "phase_status": "exited"}
+    current = state.read_current(contract)
+    assert current["release"]["version"] == "1.2.0"
+
+
+def test_r2_rejects_version_mapping_mismatch_even_with_force(env):
+    """R2+：y≠R 或 x≠V 拒绝，--force 不可绕过版本公式。"""
+    root, contract = env
+    _setup_r2(root, contract)
+    with pytest.raises(verify.VerifyError, match="V.R.patch"):
+        verify.release_freeze(
+            root, version="1.3.0", force=True, reason="例外", approved_by="user"
+        )
+    with pytest.raises(verify.VerifyError, match="V.R.patch"):
+        verify.release_freeze(
+            root, version="2.2.0", force=True, reason="例外", approved_by="user"
+        )
+
+
+def test_r2_first_formal_release_must_be_x_y_0(env):
+    root, contract = env
+    _setup_r2(root, contract)
+    with pytest.raises(verify.VerifyError, match="首个正式发布必须为"):
+        verify.release_freeze(root, version="1.2.1")
+
+
+def test_r2_z_rules_and_multi_version(env):
+    root, contract = env
+    _setup_r2(root, contract)
+    _write_release_task(contract, release_version="1.2.0")
+    verify.release_freeze(root, version="1.2.0", task="R2-P3-T900")
+    _set_stage(contract, phase="P4", phase_status="active")
+    _write_release_task(contract, release_version="1.2.3")
+    verify.release_freeze(root, version="1.2.3", task="R2-P3-T900")
+    with pytest.raises(verify.VerifyError, match="重复"):
+        verify.release_freeze(root, version="1.2.3", task="R2-P3-T900")
+    with pytest.raises(verify.VerifyError, match="严格递增"):
+        verify.release_freeze(root, version="1.2.2", task="R2-P3-T900")
+    listed = verify.release_list(root)
+    assert [item["version"] for item in listed["releases"]] == ["1.2.0", "1.2.3"]
+    assert [item["kind"] for item in listed["releases"]] == ["first", "maintenance"]
+    assert listed["latest"] == "1.2.3"
+
+
+def test_release_task_link_validations(env):
+    root, contract = env
+    _setup_r2(root, contract)
+    with pytest.raises(verify.VerifyError, match="--task"):
+        verify.release_freeze(root, version="1.2.0")
+    with pytest.raises(verify.VerifyError, match="--reason"):
+        verify.release_freeze(root, version="1.2.0", force=True)
+    forced = verify.release_freeze(
+        root, version="1.2.0", force=True, reason="用户批准的例外", approved_by="user"
+    )
+    assert forced["release_task"] is None
+    manifest = yaml.safe_load(
+        (contract / "release" / "RELEASE-1.2.0.yaml").read_text(encoding="utf-8")
+    )
+    assert manifest["release_task_override"]["approved_by"] == "user"
+
+    _write_release_task(contract, release_version="1.2.0")
+    with pytest.raises(verify.VerifyError, match="release_version"):
+        verify.release_freeze(root, version="1.2.1", task="R2-P3-T900")
+    _write_release_task(contract, status="ready", release_version="1.2.1")
+    with pytest.raises(verify.VerifyError, match="accepted 或 submitted"):
+        verify.release_freeze(root, version="1.2.1", task="R2-P3-T900")
+    _write_release_task(contract, status="submitted", release_version="1.2.1")
+    result = verify.release_freeze(root, version="1.2.1", task="R2-P3-T900")
+    assert result["release_task"] == "R2-P3-T900"
+
+
+def test_roadmap_branch_record_show_and_clear(env):
+    root, contract = env
+    _setup_r2(root, contract, phase="P5", phase_status="active")
+    view = roadmap.set_maintenance_branch(root)
+    assert view["maintenance_branch"] is None
+    assert view["default_branch"] == "r2-maint"
+    with pytest.raises(roadmap.RoadmapError, match="批准"):
+        roadmap.set_maintenance_branch(root, name="")
+    data = roadmap.set_maintenance_branch(root, name="", approved_by="user")
+    assert data["maintenance_branch"] == "r2-maint"
+    assert state.read_current(contract)["maintenance_branch"] == "r2-maint"
+    assert roadmap.show(root)["current"]["maintenance_branch"] == "r2-maint"
+    assert roadmap.phase_view(root)["maintenance_branch"] == "r2-maint"
+    with pytest.raises(roadmap.RoadmapError, match="main"):
+        roadmap.set_maintenance_branch(root, name="main", approved_by="user")
+    cleared = roadmap.set_maintenance_branch(root, clear=True)
+    assert cleared["cleared"] is True
+    assert "maintenance_branch" not in state.read_current(contract)
+    ledger = (contract / "state" / "ledger.ndjson").read_text(encoding="utf-8")
+    assert "roadmap.branch" in ledger
+    assert "roadmap.branch.clear" in ledger
+
+
+def test_roadmap_branch_requires_p5(env):
+    root, contract = env
+    _setup_r2(root, contract, phase="P4", phase_status="active")
+    with pytest.raises(roadmap.RoadmapError, match="P5"):
+        roadmap.set_maintenance_branch(root, name="r2-maint", approved_by="user")
+
+
+def test_freeze_branch_observation_and_maintenance_branch(env, tmp_path):
+    root, contract = env
+    _setup_r2(root, contract, phase="P5", phase_status="active")
+    _write_release_task(contract)
+    delivery = _r2_delivery(tmp_path, "1.2.0", "r2-maint")
+    with pytest.raises(verify.VerifyError, match="不是 main"):
+        verify.release_freeze(
+            root, version="1.2.0", task="R2-P3-T900", source_dir=delivery
+        )
+    roadmap.set_maintenance_branch(root, name="", approved_by="user")
+    result = verify.release_freeze(
+        root, version="1.2.0", task="R2-P3-T900", source_dir=delivery
+    )
+    assert result["branch"] == "r2-maint"
+    assert result["maintenance_branch"] == "r2-maint"
+    assert result["commit"]
+    manifest = yaml.safe_load(
+        (contract / "release" / "RELEASE-1.2.0.yaml").read_text(encoding="utf-8")
+    )
+    assert manifest["branch"] == "r2-maint"
+    assert manifest["maintenance_branch"] == "r2-maint"
+    assert manifest["commit"] == result["commit"]
+    assert manifest["worktree_dirty"] is False
+
+
+def test_freeze_rejects_detached_head(env, tmp_path):
+    root, contract = env
+    _setup_r2(root, contract)
+    _write_release_task(contract)
+    delivery = _r2_delivery(tmp_path, "1.2.0", "main")
+    subprocess.run(
+        ["git", "-C", str(delivery), "checkout", "--detach"],
+        check=True,
+        capture_output=True,
+    )
+    with pytest.raises(verify.VerifyError, match="detached"):
+        verify.release_freeze(
+            root, version="1.2.0", task="R2-P3-T900", source_dir=delivery
+        )
+
+
+def test_release_list_cli_json(env, capsys):
+    root, contract = env
+    _setup_r2(root, contract)
+    _write_release_task(contract)
+    verify.release_freeze(root, version="1.2.0", task="R2-P3-T900")
+    capsys.readouterr()
+    assert main(["release", "list", "--project-dir", str(root), "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["roadmap"] == "R2"
+    assert data["releases"][0]["version"] == "1.2.0"
+    assert data["releases"][0]["release_task"] == "R2-P3-T900"
+
+
+def test_roadmap_branch_cli(env, capsys):
+    root, contract = env
+    _setup_r2(root, contract, phase="P5", phase_status="active")
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "roadmap",
+                "branch",
+                "--project-dir",
+                str(root),
+                "--use",
+                "--approved-by",
+                "user",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    data = json.loads(capsys.readouterr().out)
+    assert data["maintenance_branch"] == "r2-maint"
+
+
+def test_legacy_release_manifest_read_only_and_listed(env):
+    """R0/R1 历史清单只读兼容：无 branch/kind/release_task 也可 list/show，且不改写。"""
+    root, contract = env
+    path = contract / "release" / "RELEASE-1.0.0.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "schema": 1,
+                "project_version": "1.0.0",
+                "roadmap": "R1",
+                "stage": {"phase": "P5", "phase_status": "exited"},
+                "frozen_at": "2026-01-01T00:00:00+00:00",
+                "status": "frozen",
+                "published": False,
+            },
+            sort_keys=False,
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    before = path.read_text(encoding="utf-8")
+    data = verify.release_list(root)
+    assert [item["version"] for item in data["releases"]] == ["1.0.0"]
+    assert data["releases"][0]["kind"] == "first"
+    assert data["releases"][0]["branch"] is None
+    assert data["releases"][0]["release_task"] is None
+    assert verify.show_release(root, "1.0.0")["schema"] == 1
+    assert path.read_text(encoding="utf-8") == before
+
+
+def test_create_task_records_release_version(env):
+    root, _contract = env
+    result = task.create_task(
+        root,
+        "发布 1.0.0",
+        kind="document",
+        risk="low",
+        acceptance=[{"id": "A1", "method": "artifact", "expect": "发布完成"}],
+        release_version="1.0.0",
+    )
+    _path, data = task.load_task(root, result["task"])
+    assert data["release_version"] == "1.0.0"
+    with pytest.raises(task.TaskError, match="release_version"):
+        task.create_task(
+            root,
+            "发布",
+            kind="document",
+            risk="low",
+            acceptance=[{"id": "A1", "method": "artifact", "expect": "发布完成"}],
+            release_version="1.0",
+        )

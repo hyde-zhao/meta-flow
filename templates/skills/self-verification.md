@@ -2,7 +2,7 @@
 name: self-verification
 roles: [worker, designer]
 trigger: 完成实现后自验 L1
-inputs: [任务验收项, 实现变更]
+inputs: [任务验收项, 实现变更, 受影响历史版本]
 outputs: [L1 证据（命令/期望/实际/退出码）]
 read: [任务包, allowed_paths]
 write: [任务 bundle evidence/]
@@ -17,15 +17,16 @@ budget: 任务包
 
 ## 步骤
 
-1. 逐条验收项执行定向测试（targeted → compatibility → full）。
+1. 逐条验收项执行定向测试（targeted → compatibility → full），记录层级与范围。
 2. 记录命令、期望、实际、退出码；失败保留日志。
-3. 安全任务跑负向矩阵并记录正/负例表。
-4. 结果写入 evidence/ 与 dev-record；不声称 L2/L3 通过。
+3. 安全任务跑负向矩阵并记录正/负例表与攻击面矩阵。
+4. 生命周期/发布/关闭变更必须做 R0/R1 历史只读回归：历史 ROADMAP/VERSION/release/manifest 内容与 hash 不变，legacy 只读命令不报错。
+5. 结果写入 evidence/ 与 dev-record；不声称 L2/L3 通过。
 
 ## 门禁
 
 - 证据缺失不得提交 PASS。
-- 自验不等于独立验证/验收。
+- 自验不等于独立验证/验收；`mf doctor`/`mf doctor docs` 的既有 warning 需如实记录，不得伪报通过。
 
 ## 失败/升级
 
@@ -33,8 +34,8 @@ budget: 任务包
 
 ## 证据
 
-- evidence/ 日志、pytest/ruff/doctor 输出。
+- evidence/ 日志、pytest/ruff/doctor 输出、历史 hash 对比。
 
 ## 反模式
 
-- 用高层结论代替命令输出；只跑全量不跑定向；伪造通过。
+- 用高层结论代替命令输出；只跑全量不跑定向；伪造通过；改写历史基线。

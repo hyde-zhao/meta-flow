@@ -154,8 +154,8 @@ def check(contract: Path, *, roadmap: str | None = None) -> list[str]:
                 f"版本隔离: {data.get('id')} 属于 {version}（当前 {current}）但状态为 {status}"
             )
 
-    # flow_profile/phase_plan（SPEC-R1-VERSION V3/V8）：非法 profile/mode 报 issue；
-    # merged/skipped 阶段不要求报告/任务。
+    # flow_profile/phase_plan：R2+ 已退场（固定 P1–P6，空阶段用 --empty）；
+    # R0/R1 历史字段只读兼容，仍按已知枚举校验。
     version_path = contract / "roadmap" / current / "VERSION.yaml"
     if version_path.is_file():
         try:
@@ -165,26 +165,45 @@ def check(contract: Path, *, roadmap: str | None = None) -> list[str]:
         except Exception:
             meta = {}
         if isinstance(meta, dict):
+            from .roadmap import is_p1_p6
+
+            structured = is_p1_p6(contract, current)
             profile = meta.get("flow_profile")
-            if profile is not None and profile not in {
-                "large",
-                "small",
-                "bugfix",
-                "patch",
-                "program",
-            }:
-                issues.append(f"VERSION.yaml flow_profile 非法: {profile}")
             plan = meta.get("phase_plan")
-            if plan is not None and not isinstance(plan, dict):
-                issues.append("VERSION.yaml phase_plan 必须是 P1–P5 映射")
-            elif isinstance(plan, dict):
-                for phase, entry in plan.items():
-                    if phase not in {"P1", "P2", "P3", "P4", "P5"}:
-                        issues.append(f"phase_plan 含未知阶段: {phase}")
-                        continue
-                    mode = (entry or {}).get("mode") if isinstance(entry, dict) else None
-                    if mode not in {"required", "merged_into", "skipped"}:
-                        issues.append(f"phase_plan.{phase}.mode 非法: {mode}")
+            if structured:
+                if profile is not None:
+                    issues.append(
+                        "VERSION.yaml flow_profile 已退场（R2+ 使用固定 P1–P6，仅历史只读）"
+                    )
+                if plan is not None:
+                    issues.append(
+                        "VERSION.yaml phase_plan 已退场（R2+ 空阶段用 mf phase enter/exit --empty）"
+                    )
+            else:
+                if profile is not None and profile not in {
+                    "large",
+                    "small",
+                    "bugfix",
+                    "patch",
+                    "program",
+                }:
+                    issues.append(f"VERSION.yaml flow_profile 非法: {profile}")
+                if plan is not None and not isinstance(plan, dict):
+                    issues.append("VERSION.yaml phase_plan 必须是 P1–P5 映射")
+                elif isinstance(plan, dict):
+                    for phase, entry in plan.items():
+                        if phase not in {"P1", "P2", "P3", "P4", "P5"}:
+                            issues.append(f"phase_plan 含未知阶段: {phase}")
+                            continue
+                        mode = (entry or {}).get("mode") if isinstance(entry, dict) else None
+                        if mode not in {"required", "merged_into", "skipped"}:
+                            issues.append(f"phase_plan.{phase}.mode 非法: {mode}")
+
+    # WIDP（CHG-0013/DP-R2-01 §8.6/§13.5）：DP spec_packages/SPM 与 TASK
+    # spec_package 一致性（R2+；R0/R1 legacy 跳过）。非阻断，doctor warning。
+    from . import widp
+
+    issues.extend(widp.check(contract, current))
     return issues
 
 

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -813,11 +814,17 @@ _COMPACT_RE = re.compile(r"[\s'\"+_\[\](),;:`]+")
 
 
 _SHELL_SPLIT_RE = re.compile(r"(?:&&|\|\||;|\n|\r|\|)")
-_LAUNCHER_PREFIXES = {"command", "exec", "env", "sudo", "nohup", "time"}
+_LAUNCHER_PREFIXES = {"builtin", "command", "exec", "env", "sudo", "nohup", "time"}
 
 
 def _command_segments(command: str) -> list[str]:
-    """按 shell 操作符粗分命令段（引号内的 ; | && 不分割）。"""
+    """按 shell 操作符粗分命令段（引号内的 ; | && 不分割）。
+
+    R1 返工：``(...)``、``{...}``、函数定义与 shell 保留字同样构成命令边界，
+    不能把 ``(git push ...)`` / ``{ git push ...; }`` / ``f(){ ...; }`` 当成
+    不可解析的命令名而漏检；``$(...)`` / ``${...}`` / ``<(...)`` / ``>(...)``
+    保持原样，交给动态 ref 规则 fail-closed。
+    """
     segments: list[str] = []
     buffer: list[str] = []
     quote: str | None = None
@@ -844,6 +851,21 @@ def _command_segments(command: str) -> list[str]:
         if char in {"'", '"'}:
             quote = char
             buffer.append(char)
+            index += 1
+            continue
+        if char in {"(", ")", "{", "}"}:
+            previous = command[index - 1] if index else ""
+            if (char == "(" and previous in {"$", "<", ">"}) or (
+                char == "{" and previous == "$"
+            ):
+                # 命令替换/进程替换/参数展开：保留给动态 ref 规则
+                buffer.append(char)
+                index += 1
+                continue
+            segment = "".join(buffer).strip()
+            if segment:
+                segments.append(segment)
+            buffer = []
             index += 1
             continue
         if command.startswith("&&", index) or command.startswith("||", index):
@@ -1303,6 +1325,1145 @@ def _external_authorization_valid(workspace_root: Path | None, action: str) -> b
     return False
 
 
+# --- SP-04 branch-aware push guard（SPEC-R2-VERSION §S4.3/§S10） ---
+# 只对可证明解析的 git push fail-closed：目标 ref != 当前分支、ref 删除、
+# --all/--mirror、动态/不可解析 ref 一律 deny；不可防范围见安全卡 uncovered。
+GIT_GLOBAL_VALUE_OPTIONS = {
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--exec-path",
+    "--config-env",
+    "--super-prefix",
+    "--shallow-file",
+}
+GIT_GLOBAL_REPO_OPTIONS = {"-C"}
+GIT_GLOBAL_UNPROVABLE_OPTIONS = {"--git-dir", "--work-tree", "--namespace"}
+GIT_PUSH_SAFE_LONG = {
+    "--set-upstream",
+    "--force",
+    "--force-with-lease",
+    "--force-if-includes",
+    "--no-verify",
+    "--verbose",
+    "--progress",
+    "--no-progress",
+    "--dry-run",
+    "--porcelain",
+    "--thin",
+    "--no-thin",
+    "--atomic",
+    "--no-atomic",
+    "--ipv4",
+    "--ipv6",
+    "--quiet",
+    "--no-recurse-submodules",
+    "--help",
+}
+GIT_PUSH_SAFE_SHORT = set("ufnvqh")
+GIT_PUSH_DENY_LONG = {
+    "--all",
+    "--mirror",
+    "--delete",
+    "--prune",
+    "--tags",
+    "--follow-tags",
+    "--exec",
+    "--receive-pack",
+}
+GIT_ENV_BRANCH_VARS = {
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_NAMESPACE",
+    "GIT_INDEX_FILE",
+    "GIT_CONFIG",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+}
+GIT_ENV_BRANCH_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+GIT_CONFIG_DENY_PREFIXES = (
+    "alias.",
+    "remote.",
+    "push.",
+    "include.",
+    "includeif.",
+    "url.",
+)
+# R5 返工：持久化 `git config` 是 push fail-closed 的一部分，不能只拦一次性
+# `-c`/`--config-env`；未知子命令/alias 与 push-capable 包装器同样 deny。
+GIT_CONFIG_DENY_SECTIONS = {"alias", "remote", "push", "include", "includeif", "url"}
+GIT_CONFIG_READ_ACTIONS = {
+    "--get",
+    "--get-all",
+    "--get-regexp",
+    "--get-urlmatch",
+    "--list",
+    "-l",
+}
+GIT_CONFIG_VALUE_OPTIONS = {
+    "--file",
+    "-f",
+    "--blob",
+    "--type",
+    "--default",
+    "--comment",
+}
+GIT_CONFIG_MUTATING_OPTIONS = {
+    "--add",
+    "--unset",
+    "--unset-all",
+    "--replace-all",
+    "--remove-section",
+    "--rename-section",
+}
+# push-capable 或可执行任意命令的 git 子命令：无法静态证明 push 目标，fail-closed。
+GIT_PUSH_CAPABLE_SUBCOMMANDS = {
+    "send-pack",
+    "receive-pack",
+    "for-each-repo",
+    "submodule--helper",
+    "hook",
+}
+# `git --list-cmds=builtins` 的非 push 子命令（不含 push/config，二者单独校验）；
+# 未列出的子命令可能是 alias 或外部 git-foo，一律 deny（DP-R2-01 §10.3）。
+GIT_KNOWN_SUBCOMMANDS = frozenset(
+    {
+        "add",
+        "am",
+        "annotate",
+        "apply",
+        "archive",
+        "bisect",
+        "blame",
+        "branch",
+        "bugreport",
+        "bundle",
+        "cat-file",
+        "check-attr",
+        "check-ignore",
+        "check-mailmap",
+        "check-ref-format",
+        "checkout",
+        "checkout--worker",
+        "checkout-index",
+        "cherry",
+        "cherry-pick",
+        "clean",
+        "clone",
+        "column",
+        "commit",
+        "commit-graph",
+        "commit-tree",
+        "count-objects",
+        "credential",
+        "credential-cache",
+        "credential-cache--daemon",
+        "credential-store",
+        "describe",
+        "diagnose",
+        "diff",
+        "diff-files",
+        "diff-index",
+        "diff-tree",
+        "difftool",
+        "fast-export",
+        "fast-import",
+        "fetch",
+        "fetch-pack",
+        "fmt-merge-msg",
+        "for-each-ref",
+        "format-patch",
+        "fsck",
+        "fsck-objects",
+        "fsmonitor--daemon",
+        "gc",
+        "get-tar-commit-id",
+        "grep",
+        "hash-object",
+        "help",
+        "index-pack",
+        "init",
+        "init-db",
+        "interpret-trailers",
+        "log",
+        "ls-files",
+        "ls-remote",
+        "ls-tree",
+        "mailinfo",
+        "mailsplit",
+        "maintenance",
+        "merge",
+        "merge-base",
+        "merge-file",
+        "merge-index",
+        "merge-ours",
+        "merge-recursive",
+        "merge-recursive-ours",
+        "merge-recursive-theirs",
+        "merge-subtree",
+        "merge-tree",
+        "mktag",
+        "mktree",
+        "multi-pack-index",
+        "mv",
+        "name-rev",
+        "notes",
+        "pack-objects",
+        "pack-redundant",
+        "pack-refs",
+        "patch-id",
+        "pickaxe",
+        "prune",
+        "prune-packed",
+        "pull",
+        "range-diff",
+        "read-tree",
+        "rebase",
+        "reflog",
+        "remote",
+        "remote-ext",
+        "remote-fd",
+        "repack",
+        "replace",
+        "rerere",
+        "reset",
+        "restore",
+        "rev-list",
+        "rev-parse",
+        "revert",
+        "rm",
+        "shortlog",
+        "show",
+        "show-branch",
+        "show-index",
+        "show-ref",
+        "sparse-checkout",
+        "stage",
+        "stash",
+        "status",
+        "stripspace",
+        "switch",
+        "symbolic-ref",
+        "tag",
+        "unpack-file",
+        "unpack-objects",
+        "update-index",
+        "update-ref",
+        "update-server-info",
+        "upload-archive",
+        "upload-archive--writer",
+        "upload-pack",
+        "var",
+        "verify-commit",
+        "verify-pack",
+        "verify-tag",
+        "version",
+        "whatchanged",
+        "worktree",
+        "write-tree",
+    }
+)
+GIT_PUSH_SAFE_DEFAULT = {"nothing", "current", "simple"}
+DYNAMIC_REF_RE = re.compile(r"\$\(|`|\$\{")
+
+
+def _observe_push_branch(repo: Path) -> dict[str, Any]:
+    """观察 push 目标仓库当前分支（只读；失败返回 None，由调用方 fail-closed）。"""
+    inside = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if inside.returncode != 0 or inside.stdout.strip() != "true":
+        return {"is_repo": False, "branch": None, "detached": False}
+    result = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return {"is_repo": True, "branch": None, "detached": False}
+    raw = result.stdout.strip()
+    return {
+        "is_repo": True,
+        "branch": None if raw == "HEAD" else raw,
+        "detached": raw == "HEAD",
+    }
+
+
+def _push_refspec_error(spec: str, current: str) -> str | None:
+    """校验单个 refspec：目标必须等于当前分支；删除/动态一律拒绝。"""
+    raw = spec.strip("'\"")
+    if not raw or DYNAMIC_REF_RE.search(raw):
+        return f"git push refspec 无法静态解析（动态/空）: {spec}"
+    if raw.startswith(":"):
+        return f"拒绝 ref 删除: {spec}"
+    if raw.startswith("+"):
+        raw = raw[1:]
+    if ":" in raw:
+        src, dst = raw.split(":", 1)
+        if not src or not dst:
+            return f"拒绝 ref 删除/空 refspec: {spec}"
+        if dst not in {current, f"refs/heads/{current}"}:
+            return f"git push 目标 {dst} 不是当前分支 {current}"
+        if src not in {current, f"refs/heads/{current}", "HEAD"}:
+            return f"git push 源 {src} 不是当前分支 {current}"
+        return None
+    if raw in {current, f"refs/heads/{current}", "HEAD"}:
+        return None
+    return f"git push 目标 {raw} 不是当前分支 {current}"
+
+
+def _git_config_entries(repo: Path) -> dict[str, list[str]] | None:
+    """读取仓库有效 git 配置（含 system/global/local/include）；失败返回 None。
+
+    R5：持久化 `git config` 可改写 alias/remote.push 等推送行为；push 前必须
+    检查已存在配置，不能只校验命令行 refspec。
+    """
+    result = subprocess.run(
+        ["git", "-C", str(repo), "config", "--list", "--null"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return None
+    entries: dict[str, list[str]] = {}
+    for item in result.stdout.split("\0"):
+        if not item:
+            continue
+        key, _, value = item.partition("\n")
+        entries.setdefault(key.strip().lower(), []).append(value)
+    return entries
+
+
+def _config_enabled(value: str) -> bool:
+    """git 布尔配置；`remote.<name>.mirror=push` 也视为启用。"""
+    return value.strip().lower() not in {"", "false", "no", "off", "0"}
+
+
+def _config_key_push_related(key: str) -> bool:
+    """持久化写入是否会改写推送目标/推送行为。"""
+    lowered = key.strip().lower()
+    if not lowered:
+        return False
+    if lowered in GIT_CONFIG_DENY_SECTIONS:
+        return True
+    if lowered.startswith(GIT_CONFIG_DENY_PREFIXES):
+        return True
+    parts = lowered.split(".")
+    return (
+        len(parts) >= 3
+        and parts[0] == "branch"
+        and parts[-1] in {"merge", "remote"}
+    )
+
+
+def _git_config_write_error(args: list[str]) -> str | None:
+    """R5：持久化 `git config` 写入命中不可证明推送配置即 deny。
+
+    只读 `--get/--get-all/--get-regexp/--get-urlmatch/--list` 不误伤；
+    `--edit`、动态键、`--remove-section`/`--rename-section` 触碰危险区一律
+    fail-closed。
+    """
+    positionals: list[str] = []
+    read_action = False
+    mutating: str | None = None
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token == "--":
+            positionals.extend(args[index + 1 :])
+            break
+        if token.startswith("-") and token != "-":
+            key, sep, _value = token.partition("=")
+            if key in {"-e", "--edit"}:
+                return "git config --edit 无法静态证明写入内容，保守拒绝"
+            if key in GIT_CONFIG_MUTATING_OPTIONS:
+                mutating = key
+            if key in GIT_CONFIG_READ_ACTIONS:
+                read_action = True
+            if key in GIT_CONFIG_VALUE_OPTIONS:
+                if sep:
+                    index += 1
+                else:
+                    if index + 1 >= len(args):
+                        return f"git config 选项 {key} 缺少参数，保守拒绝"
+                    index += 2
+                continue
+            index += 1
+            continue
+        positionals.append(token)
+        index += 1
+    if mutating is None and (read_action or len(positionals) < 2):
+        return None
+    if mutating == "--remove-section":
+        if not positionals:
+            return "git config --remove-section 缺少 section，保守拒绝"
+        keys = [positionals[0]]
+    elif mutating == "--rename-section":
+        if len(positionals) < 2:
+            return "git config --rename-section 缺少参数，保守拒绝"
+        keys = positionals[:2]
+    else:
+        if not positionals:
+            return "git config 写入缺少配置键，保守拒绝"
+        keys = [positionals[0]]
+    for key in keys:
+        if DYNAMIC_REF_RE.search(key):
+            return f"git config 键含动态变量，无法证明不会改写推送配置: {key}"
+        if _config_key_push_related(key):
+            return f"git config 写入不可证明推送配置 {key}，保守拒绝"
+    return None
+
+
+def _git_alias_error(repo: Path | None, subcommand: str) -> str | None:
+    """R5：已配置 alias 可能把任意 git 子命令改写成 push，fail-closed。
+
+    `git config --get` 读取 system/global/local 的有效值；无法读取或 alias
+    存在均拒绝，避免 ``git p`` / alias 覆盖内建子命令绕过 push 守卫。
+    """
+    if repo is None:
+        return (
+            f"无法证明 git 子命令 {subcommand} 的仓库，"
+            "无法排除 alias 改写，保守拒绝"
+        )
+    result = subprocess.run(
+        ["git", "-C", str(repo), "config", "--get", f"alias.{subcommand}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode == 0 and result.stdout.strip():
+        return (
+            f"git 子命令 {subcommand} 被 alias 改写，无法证明不会推送，保守拒绝"
+        )
+    if result.returncode not in {0, 1}:
+        return f"无法读取 git alias 配置（git {subcommand}），保守拒绝"
+    return None
+
+
+def _git_remote_mutation_error(args: list[str]) -> str | None:
+    """R5：`git remote` 也可持久化改写 push 行为（非 `git config` 路径）。"""
+    if not args:
+        return None
+    action = args[0].strip("'\"")
+    if action in {"add", "set-url"}:
+        if any(
+            token == "--mirror" or token.startswith("--mirror=")
+            for token in args
+        ):
+            return "git remote --mirror 可改写推送为全量/镜像，保守拒绝"
+        if action == "set-url" and "--push" in args:
+            return "git remote set-url --push 可改写推送目标，保守拒绝"
+    return None
+
+
+def _git_push_config_error(
+    repo: Path,
+    current: str,
+    remote: str | None,
+    *,
+    has_refspec: bool,
+) -> str | None:
+    """R5：检查仓库已持久化的 push 行为配置；无法证明目标即 deny。"""
+    entries = _git_config_entries(repo)
+    if entries is None:
+        return "无法读取仓库 git 配置，无法证明推送目标，保守拒绝"
+    target_remote = (remote or "").strip()
+    if not target_remote:
+        target_remote = (entries.get("remote.pushdefault") or [""])[-1].strip()
+    if not target_remote:
+        target_remote = (
+            entries.get(f"branch.{current.lower()}.remote") or [""]
+        )[-1].strip()
+    if not target_remote:
+        target_remote = "origin"
+    remote_key = target_remote.lower()
+    if not has_refspec:
+        push_default = (
+            (entries.get("push.default") or [""])[-1].strip().lower()
+        )
+        if push_default and push_default not in GIT_PUSH_SAFE_DEFAULT:
+            return f"push.default={push_default} 可推送非当前分支，保守拒绝"
+        if remote_key:
+            pushes = [
+                value
+                for value in entries.get(f"remote.{remote_key}.push", [])
+                if value.strip()
+            ]
+            if pushes:
+                return (
+                    f"remote.{target_remote}.push 已配置 refspec，"
+                    "无法证明推送目标，保守拒绝"
+                )
+    if remote_key:
+        mirror = (entries.get(f"remote.{remote_key}.mirror") or [""])[-1]
+        if _config_enabled(mirror):
+            return f"remote.{target_remote}.mirror 已启用，保守拒绝"
+        receivepack = [
+            value
+            for value in entries.get(
+                f"remote.{remote_key}.receivepack", []
+            )
+            if value.strip()
+        ]
+        if receivepack:
+            return f"remote.{target_remote}.receivepack 已配置，保守拒绝"
+        tagopt = (entries.get(f"remote.{remote_key}.tagopt") or [""])[-1]
+        if "--tags" in tagopt.lower():
+            return f"remote.{target_remote}.tagOpt 含 --tags，保守拒绝"
+    follow_tags = (entries.get("push.followtags") or [""])[-1]
+    if _config_enabled(follow_tags):
+        return "push.followTags 已启用，可能推送标签，保守拒绝"
+    return None
+
+
+def _git_push_args_error(
+    args: list[str],
+    repo: Path | None,
+    *,
+    role: str,
+    role_root: Path | None,
+    allow_unobservable: bool = False,
+) -> str | None:
+    """校验 git push 参数（含 flags/refspec）与当前分支；无法证明即拒绝。"""
+    if any(DYNAMIC_REF_RE.search(token) for token in args):
+        return "git push 参数含动态/不可解析 ref，保守拒绝"
+    if repo is None:
+        return "无法证明 git push 目录（pushd 或 popd 后 cwd 未知），保守拒绝"
+    observed = _observe_push_branch(repo)
+    if not observed["is_repo"]:
+        if allow_unobservable:
+            return None
+        return f"无法观察 git push 仓库分支: {repo}"
+    current = observed["branch"]
+    if observed["detached"] or not current:
+        return "detached HEAD / 无当前分支，拒绝 git push"
+    alias_error = _git_alias_error(repo, "push")
+    if alias_error is not None:
+        return alias_error
+    if role == "worker":
+        if role_root is None:
+            return "worker 无交付根绑定，拒绝 git push"
+        if not (repo == role_root or role_root in repo.parents):
+            return f"worker 只能在交付库当前分支 push: {repo}"
+    positional: list[str] = []
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token == "--":
+            index += 1
+            continue
+        if token.startswith("--"):
+            key, sep, value = token.partition("=")
+            if key in GIT_PUSH_DENY_LONG:
+                return f"拒绝 git push 选项 {key}（删除/全量/镜像/标签）"
+            if key == "--force-with-lease":
+                if sep and value:
+                    ref = value.split(":", 1)[0]
+                    if ref and ref not in {current, f"refs/heads/{current}", "HEAD"}:
+                        return f"--force-with-lease 目标 {ref} 不是当前分支 {current}"
+                index += 1
+                continue
+            if key == "--push-option" and not sep:
+                index += 2
+                continue
+            if key == "--recurse-submodules" and not sep:
+                index += 2
+                continue
+            if key in GIT_PUSH_SAFE_LONG:
+                index += 1
+                continue
+            return f"未知/不安全 git push 选项 {key}（fail-closed）"
+        if token.startswith("-") and token != "-":
+            for char in token[1:]:
+                if char not in GIT_PUSH_SAFE_SHORT:
+                    return f"未知/不安全 git push 选项 -{char}（fail-closed）"
+            index += 1
+            continue
+        positional.append(token)
+        index += 1
+    config_error = _git_push_config_error(
+        repo,
+        current,
+        positional[0] if positional else None,
+        has_refspec=len(positional) >= 2,
+    )
+    if config_error is not None:
+        return config_error
+    if len(positional) <= 1:
+        return None
+    if len(positional) > 2:
+        return "仅允许单个 refspec（fail-closed）"
+    return _push_refspec_error(positional[1], current)
+
+
+_SHELL_KEYWORD_PREFIXES = {
+    "!",
+    "then",
+    "do",
+    "else",
+    "elif",
+    "if",
+    "while",
+    "until",
+    "for",
+    "select",
+    "case",
+    "esac",
+    "fi",
+    "done",
+    "in",
+    "function",
+    "{",
+    "}",
+    "(",
+    ")",
+}
+
+_LAUNCHER_FLAGS: dict[str, set[str]] = {
+    "builtin": set(),
+    "command": {"-p"},
+    "env": {
+        "-i",
+        "--ignore-environment",
+        "-0",
+        "--null",
+        "-v",
+        "--verbose",
+        "--debug",
+    },
+    "exec": {"-c", "-l"},
+    "nohup": set(),
+    "sudo": {
+        "-A",
+        "-b",
+        "-E",
+        "-H",
+        "-n",
+        "-S",
+        "-s",
+        "-i",
+        "-P",
+        "--askpass",
+        "--background",
+        "--non-interactive",
+        "--preserve-env",
+        "--set-home",
+        "--login",
+        "--shell",
+        "--stdin",
+    },
+    "time": {"-p", "--portability", "-v", "--verbose", "--quiet", "-a", "--append"},
+}
+
+_LAUNCHER_VALUE_OPTIONS: dict[str, set[str]] = {
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
+    "exec": {"-a"},
+    "sudo": {
+        "-u",
+        "--user",
+        "-g",
+        "--group",
+        "-h",
+        "--host",
+        "-p",
+        "--prompt",
+        "-C",
+        "--close-from",
+        "-D",
+        "--chdir",
+        "-r",
+        "--role",
+        "-t",
+        "--type",
+        "-U",
+        "--other-user",
+        "-T",
+        "--command-timeout",
+    },
+    "time": {"-o", "--output", "-f", "--format"},
+}
+
+_LAUNCHER_NO_EXEC: dict[str, set[str]] = {
+    "command": {"-v", "-V"},
+    "nohup": {"--help", "--version"},
+    "sudo": {
+        "-v",
+        "-V",
+        "-k",
+        "-K",
+        "-l",
+        "--list",
+        "-e",
+        "--edit",
+        "--validate",
+        "--remove-timestamp",
+        "--reset-timestamp",
+        "--version",
+        "--help",
+    },
+    "time": {"--help", "--version"},
+}
+
+_LAUNCHER_CHDIR_OPTIONS: dict[str, set[str]] = {
+    "env": {"-C", "--chdir"},
+    "sudo": {"-D", "--chdir"},
+}
+
+
+def _launcher_skip(
+    name: str,
+    tokens: list[str],
+    index: int,
+    base: Path | None,
+) -> tuple[int, Path | None, str | None, bool]:
+    """跳过 launcher 选项（含带值项与 --），无法证明时 fail-closed。
+
+    R1 返工：此前只跳过 launcher 自身，``command -p git push ...``、
+    ``env -i /usr/bin/git push ...``、``nohup -- git push ...`` 会把选项当作
+    命令名，导致后续 git push 漏检。返回 (下一 token, cwd, error, 是否执行后续命令)。
+    """
+    flags = _LAUNCHER_FLAGS.get(name, set())
+    values = _LAUNCHER_VALUE_OPTIONS.get(name, set())
+    no_exec = _LAUNCHER_NO_EXEC.get(name, set())
+    chdir_options = _LAUNCHER_CHDIR_OPTIONS.get(name, set())
+    cursor = index + 1
+    while cursor < len(tokens):
+        token = tokens[cursor]
+        if token == "--":
+            return cursor + 1, base, None, True
+        if not token.startswith("-") or token == "-":
+            return cursor, base, None, True
+        key, sep, value = token.partition("=")
+        if token in no_exec or (sep and key in no_exec):
+            return cursor + 1, base, None, False
+        if token in flags or (sep and key in flags):
+            cursor += 1
+            continue
+        if token in values or (sep and key in values):
+            if sep:
+                raw_value = value
+                next_cursor = cursor + 1
+            else:
+                if cursor + 1 >= len(tokens):
+                    return (
+                        cursor,
+                        base,
+                        f"{name} 选项 {token} 缺少参数，保守拒绝",
+                        False,
+                    )
+                raw_value = tokens[cursor + 1]
+                next_cursor = cursor + 2
+            if key in chdir_options:
+                if _unresolved_path(raw_value):
+                    return (
+                        next_cursor,
+                        base,
+                        f"{name} 目录选项含动态变量，无法证明 push 仓库",
+                        False,
+                    )
+                expanded = Path(
+                    os.path.expandvars(raw_value.strip("'\""))
+                ).expanduser()
+                if base is None and not os.path.isabs(expanded):
+                    return next_cursor, None, None, True
+                base = _resolve_token_path(raw_value, base or Path("/"))
+            if name == "env" and key in {"-S", "--split-string"}:
+                return next_cursor, base, "env -S 分割字符串无法静态解析，保守拒绝", False
+            cursor = next_cursor
+            continue
+        return cursor, base, f"{name} 选项 {token} 无法静态解析，保守拒绝", False
+    return cursor, base, None, True
+
+
+def _directory_builtin_target(
+    name: str,
+    tokens: list[str],
+    index: int,
+    base: Path | None,
+) -> tuple[Path | None, str | None]:
+    """解析 cd/pushd 目标；None 表示后续 cwd 不可证明（push 时 fail-closed）。"""
+    cursor = index + 1
+    while cursor < len(tokens):
+        token = tokens[cursor]
+        if token == "--":
+            cursor += 1
+            break
+        if name == "pushd" and token == "-n":
+            # pushd -n 只压栈不切目录
+            return base, None
+        if name == "pushd" and re.fullmatch(r"[+-]\d+", token):
+            return None, None
+        if name == "cd" and token in {"-L", "-P", "-e", "-@", "-Pe", "-LP"}:
+            cursor += 1
+            continue
+        if token.startswith("-") and token != "-":
+            return None, f"{name} 选项 {token} 无法静态解析，保守拒绝"
+        break
+    if cursor >= len(tokens):
+        # cd 无参数走 HOME，pushd 无参数交换目录栈，均不可证明
+        return None, None
+    raw = tokens[cursor].strip("'\"")
+    if raw == "-":
+        return None, None
+    if _unresolved_path(raw):
+        return None, f"{name} 目标含动态变量，无法证明 push 仓库"
+    expanded = Path(os.path.expandvars(raw)).expanduser()
+    if base is None:
+        if not os.path.isabs(expanded):
+            return None, None
+        return _resolve_token_path(raw, Path("/")), None
+    return _resolve_token_path(raw, base), None
+
+
+_ENV_DECLARE_BUILTINS = {"export", "declare", "typeset", "readonly", "local"}
+
+
+def _git_risky_env_in_command(command: str) -> bool:
+    """R2/R6：同一命令内前段的赋值/声明也会影响后续 git push（shell 状态持久）。
+
+    逐段解析命令起始的赋值与 export/declare/typeset/readonly/local 声明内建；
+    跳过声明自身选项（``-x``/``--export``/``-g``/``-a``/组合短选项/``--``），
+    继续扫描被声明的 GIT_* 名称并 fail-closed，避免
+    ``declare -x GIT_DIR=...; git push`` 跨段绕过。
+    """
+    for segment in _command_segments(command):
+        tokens = _bash_tokens(segment)
+        index = 0
+        while index < len(tokens):
+            raw = tokens[index]
+            name = Path(raw.strip("'\"")).name
+            if raw in _SHELL_KEYWORD_PREFIXES or name in _SHELL_KEYWORD_PREFIXES:
+                index += 1
+                continue
+            if name in {"builtin", "command"}:
+                # `builtin export ...` / `command -p export ...` 仍执行声明内建。
+                index += 1
+                while index < len(tokens) and tokens[index].startswith("-"):
+                    index += 1
+                continue
+            if name in _ENV_DECLARE_BUILTINS:
+                index += 1
+                while index < len(tokens):
+                    token = tokens[index]
+                    if token == "--" or (
+                        token.startswith("-") and token != "-"
+                    ):
+                        index += 1
+                        continue
+                    declaration = re.fullmatch(
+                        r"([A-Za-z_][A-Za-z0-9_]*)(?:=.*)?", token
+                    )
+                    if declaration is None:
+                        if any(marker in token for marker in ("$", "`", "(")):
+                            # ANSI-C/参数展开可构造 GIT_* 名称，无法证明即拒绝。
+                            return True
+                        break
+                    variable = declaration.group(1)
+                    if variable in GIT_ENV_BRANCH_VARS or variable.startswith(
+                        GIT_ENV_BRANCH_PREFIXES
+                    ):
+                        return True
+                    index += 1
+                continue
+            assignment = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", raw)
+            if assignment:
+                variable = assignment.group(1)
+                if variable in GIT_ENV_BRANCH_VARS or variable.startswith(
+                    GIT_ENV_BRANCH_PREFIXES
+                ):
+                    return True
+                index += 1
+                continue
+            break
+    return False
+
+
+def _git_config_injection_error(tokens: list[str]) -> str | None:
+    """R2：git -c 或 --config-env 可注入 alias、remote.push 等改写推送目标。
+
+    只扫描 git 子命令前的全局选项；键名大小写不敏感，不可证明键 fail-closed。
+    """
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        if not token.startswith("-") or token == "-":
+            break
+        key, sep, value = token.partition("=")
+        config_value: str | None = None
+        if token == "-c" and index + 1 < len(tokens):
+            config_value = tokens[index + 1]
+            index += 2
+        elif token.startswith("-c") and not token.startswith("--") and len(token) > 2:
+            config_value = token[2:]
+            index += 1
+        elif token == "--config-env" and index + 1 < len(tokens):
+            config_value = tokens[index + 1]
+            index += 2
+        elif token.startswith("--config-env="):
+            config_value = value
+            index += 1
+        elif key in GIT_GLOBAL_VALUE_OPTIONS or key in GIT_GLOBAL_REPO_OPTIONS:
+            index += 1 if sep else 2
+        else:
+            index += 1
+        if config_value is None:
+            continue
+        config_key = config_value.split("=", 1)[0].strip().lower()
+        if config_key and any(
+            config_key.startswith(prefix) for prefix in GIT_CONFIG_DENY_PREFIXES
+        ):
+            return f"git -c 或 --config-env 注入不可证明配置 {config_key}，保守拒绝"
+    return None
+
+
+def _git_push_segment_error(
+    segment: str,
+    base: Path | None,
+    *,
+    role: str,
+    role_root: Path | None,
+    depth: int,
+    seen: set[str],
+    allow_unobservable: bool = False,
+    command_env_unprovable: bool = False,
+) -> tuple[str | None, Path | None]:
+    """分析单个命令段；返回 (deny reason, 段后 cwd；None 表示不可证明)。"""
+    tokens = _bash_tokens(segment)
+    index = 0
+    env_vars: set[str] = set()
+    while index < len(tokens):
+        raw = tokens[index]
+        name = Path(raw.strip("'\"")).name
+        if raw in _SHELL_KEYWORD_PREFIXES or name in _SHELL_KEYWORD_PREFIXES:
+            index += 1
+            continue
+        if name in _LAUNCHER_PREFIXES:
+            index, base, error, run_command = _launcher_skip(name, tokens, index, base)
+            if error is not None:
+                return error, base
+            if not run_command:
+                return None, base
+            continue
+        assignment = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", raw)
+        if assignment:
+            env_vars.add(assignment.group(1))
+            index += 1
+            continue
+        break
+    if index >= len(tokens):
+        return None, base
+    name = Path(tokens[index].strip("'\"")).name
+    rest = tokens[index + 1 :]
+    if name in {"cd", "pushd"}:
+        target, error = _directory_builtin_target(name, tokens, index, base)
+        if error is not None:
+            return error, base
+        return None, target
+    if name == "popd":
+        # 目录栈内容无法静态证明；若后续未用 cd/pushd 复位，push 时 fail-closed。
+        return None, None
+    if name in BASH_SHELLS:
+        nested = _nested_shell_parts(tokens, index)
+        if nested is None:
+            return None, base
+        nested_command, next_index = nested
+        if next_index < len(tokens):
+            # `bash -c git push origin x`（无引号）：剩余 token 属于嵌套命令
+            nested_command = " ".join(tokens[next_index - 1 :])
+        return (
+            _git_push_command_error(
+                nested_command,
+                base,
+                role=role,
+                role_root=role_root,
+                depth=depth + 1,
+                seen=seen,
+                allow_unobservable=allow_unobservable,
+                command_env_unprovable=command_env_unprovable,
+            ),
+            base,
+        )
+    if name == "eval":
+        return (
+            _git_push_command_error(
+                " ".join(rest),
+                base,
+                role=role,
+                role_root=role_root,
+                depth=depth + 1,
+                seen=seen,
+                allow_unobservable=allow_unobservable,
+                command_env_unprovable=command_env_unprovable,
+            ),
+            base,
+        )
+    if name == "alias":
+        if re.search(r"\bgit\b[\s\S]*\bpush\b", segment):
+            return "alias 定义包含 git push，无法证明目标，保守拒绝", base
+        return None, base
+    if name in {"xargs", "find"}:
+        if any(Path(item.strip("'\"")).name == "git" for item in rest):
+            return f"{name} 调用 git，无法证明 push 目标，保守拒绝", base
+        return None, base
+    if re.fullmatch(r"python[0-9.]*", name) or name in {"uv", "python"}:
+        compact = re.sub(r"[\s'\"+_\[\](),;:`]+", "", segment.lower())
+        if "gitpush" in compact:
+            return "解释器内联 git push，无法静态证明目标，保守拒绝", base
+        if "git" in compact and "push" in compact and any(
+            marker in compact
+            for marker in (
+                "subprocess",
+                "ossystem",
+                "popen",
+                "importlib",
+                "getattr",
+                "__import__",
+                "run",
+                "call",
+            )
+        ):
+            return "解释器内联 git push，无法静态证明目标，保守拒绝", base
+        return None, base
+    if name != "git":
+        return None, base
+    lowered = segment.lower()
+    if DYNAMIC_REF_RE.search(segment) and "push" in lowered:
+        return "git 命令含动态替换，无法证明 push 目标，保守拒绝", base
+    config_error = _git_config_injection_error(tokens[index:])
+    if config_error is not None:
+        return config_error, base
+    sub_index = index + 1
+    repo = base
+    unprovable = False
+    while sub_index < len(tokens):
+        token = tokens[sub_index]
+        if token == "--":
+            sub_index += 1
+            break
+        if token in GIT_GLOBAL_VALUE_OPTIONS or token in GIT_GLOBAL_REPO_OPTIONS:
+            if token == "-C":
+                if sub_index + 1 >= len(tokens):
+                    return "git -C 缺少路径", base
+                raw = tokens[sub_index + 1].strip("'\"")
+                if _unresolved_path(raw):
+                    return "git -C 路径含动态变量，无法证明当前分支", base
+                expanded = Path(os.path.expandvars(raw)).expanduser()
+                if os.path.isabs(expanded):
+                    repo = _resolve_token_path(raw, Path("/"))
+                elif repo is None:
+                    # pushd/popd 后相对 -C 无法证明
+                    unprovable = True
+                else:
+                    repo = _resolve_token_path(raw, repo)
+            elif token in GIT_GLOBAL_UNPROVABLE_OPTIONS:
+                unprovable = True
+            sub_index += 2
+            continue
+        if token.startswith("--") and "=" in token:
+            key = token.split("=", 1)[0]
+            if key in GIT_GLOBAL_VALUE_OPTIONS or key in GIT_GLOBAL_REPO_OPTIONS:
+                if key in GIT_GLOBAL_UNPROVABLE_OPTIONS:
+                    unprovable = True
+                sub_index += 1
+                continue
+        if token.startswith("-"):
+            sub_index += 1
+            continue
+        break
+    if sub_index >= len(tokens):
+        return None, base
+    subcommand = tokens[sub_index].strip("'\"")
+    sub_args = rest[sub_index - index :]
+    env_unprovable = (
+        command_env_unprovable
+        or bool(env_vars & GIT_ENV_BRANCH_VARS)
+        or any(
+            variable.startswith(prefix)
+            for variable in env_vars
+            for prefix in GIT_ENV_BRANCH_PREFIXES
+        )
+    )
+    if subcommand == "push":
+        if env_unprovable or unprovable:
+            return "git push 带 GIT_* / --git-dir 等环境或全局选项，无法证明当前分支，保守拒绝", base
+        if repo is None:
+            return "pushd 或 popd 后无法证明 git push 目录，保守拒绝", base
+        return (
+            _git_push_args_error(
+                sub_args,
+                repo,
+                role=role,
+                role_root=role_root,
+                allow_unobservable=allow_unobservable,
+            ),
+            base,
+        )
+    if subcommand == "config":
+        # R5：持久化配置写入是 push 主线，不是只读查询；安全键仍允许。
+        if env_unprovable or unprovable:
+            return "git config 带 GIT_* / --git-dir 等环境或全局选项，无法证明写入目标，保守拒绝", base
+        return _git_config_write_error(sub_args), base
+    if env_unprovable:
+        return "git 命令带 GIT_* 环境，无法排除 alias/配置注入，保守拒绝", base
+    if unprovable:
+        return "git 全局选项使仓库不可证明，无法排除 alias 改写，保守拒绝", base
+    if subcommand in GIT_PUSH_CAPABLE_SUBCOMMANDS:
+        return f"git {subcommand} 可执行推送/任意命令，无法证明目标，保守拒绝", base
+    if subcommand not in GIT_KNOWN_SUBCOMMANDS:
+        return f"未知 git 子命令/alias {subcommand}，无法证明不会推送，保守拒绝", base
+    if subcommand == "remote":
+        remote_error = _git_remote_mutation_error(sub_args)
+        if remote_error is not None:
+            return remote_error, base
+    alias_error = _git_alias_error(repo, subcommand)
+    if alias_error is not None:
+        return alias_error, base
+    return None, base
+
+
+def _git_push_command_error(
+    command: str,
+    cwd: Path | None,
+    *,
+    role: str,
+    role_root: Path | None,
+    depth: int = 0,
+    seen: set[str] | None = None,
+    allow_unobservable: bool = False,
+    command_env_unprovable: bool = False,
+) -> str | None:
+    """分析 shell 命令（含嵌套 shell/eval/操作符）中的 git push；保守 fail-closed。"""
+    if seen is None:
+        seen = set()
+    if depth > MAX_SHELL_DEPTH or command in seen:
+        return "嵌套 shell 过深或循环，保守拒绝"
+    seen.add(command)
+    risky_env = command_env_unprovable or _git_risky_env_in_command(command)
+    base = cwd
+    for segment in _command_segments(command):
+        error, base = _git_push_segment_error(
+            segment,
+            base,
+            role=role,
+            role_root=role_root,
+            depth=depth,
+            seen=seen,
+            allow_unobservable=allow_unobservable,
+            command_env_unprovable=risky_env,
+        )
+        if error is not None:
+            return error
+    return None
+
+
 def _manager_source_denied(path: Path, workspace_root: Path | None) -> bool:
     if workspace_root is None:
         return False
@@ -1376,31 +2537,55 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
     elif role == "designer":
         tasks = _designer_tasks(contract)
     audit_task = str(tasks[0].get("id")) if tasks else "无"
+    authorized_external = False
     if role == "maintainer":
         # D0-M1=A：maintainer 在 meta-flow 内不受流程限制，但外部/不可逆动作
         # （push/merge/tag、发布/部署、网络、真实安装、凭据）仍需用户显式授权。
         external = _external_action(command)
-        if external is not None and not _external_authorization_valid(
-            workspace_root, external
-        ):
-            _audit_guard(
-                contract,
-                role=role,
-                task=audit_task,
-                tool="Bash",
-                decision="deny",
-                command=command,
-                reason=f"外部动作 {external} 未获用户授权",
-            )
-            return _deny_with_hint(
-                f"maintainer 外部动作（{external}）需要用户显式授权："
-                "请在用户终端运行 mf maintainer authorize-external "
-                f"--action \"{external}\" --reason <原因>（短时有效），"
-                "或由用户直接在终端执行；无授权 BLOCKED，不得静默执行",
-                contract=contract,
-                role=role,
-                role_root=role_root,
-            )
+        if external is not None:
+            if not _external_authorization_valid(workspace_root, external):
+                _audit_guard(
+                    contract,
+                    role=role,
+                    task=audit_task,
+                    tool="Bash",
+                    decision="deny",
+                    command=command,
+                    reason=f"外部动作 {external} 未获用户授权",
+                )
+                return _deny_with_hint(
+                    f"maintainer 外部动作（{external}）需要用户显式授权："
+                    "请在用户终端运行 mf maintainer authorize-external "
+                    f"--action \"{external}\" --reason <原因>（短时有效），"
+                    "或由用户直接在终端执行；无授权 BLOCKED，不得静默执行",
+                    contract=contract,
+                    role=role,
+                    role_root=role_root,
+                )
+            authorized_external = True
+    # SP-04：可证明解析的 git push 只允许当前分支（fail-closed）。
+    # maintainer 已获用户显式外部授权时视为“用户显式授权 push”（uncovered 范围），
+    # 仅在无法观察当前分支时豁免；可观察仓库仍校验目标 = 当前分支。
+    push_error = _git_push_command_error(
+        command,
+        cwd,
+        role=role,
+        role_root=role_root,
+        allow_unobservable=authorized_external,
+    )
+    if push_error is not None:
+        _audit_guard(
+            contract,
+            role=role,
+            task=audit_task,
+            tool="Bash",
+            decision="deny",
+            command=command,
+            reason=push_error,
+        )
+        return _deny_with_hint(
+            push_error, contract=contract, role=role, role_root=role_root
+        )
     write_all = bool(write_paths) or _bash_write_heuristic(command)
     read_like = _bash_read_like(command)
     max_bytes = _read_budget(contract, role)

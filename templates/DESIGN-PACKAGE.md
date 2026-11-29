@@ -5,7 +5,33 @@
 > related_reqs: [REQ-0001]
 > related_specs: [SPEC-<域>-001]
 > related_work_packages: [WP-001]
+> pipeline: WIDP
+> spec_packages: []        # SPM；每项字段见 §0（SPEC S9.6）
+> spec_acceptance: {mode: manual, accepted_by: null, accepted_at: null}  # manager 规格验收；R2 过渡
 > manager_verdict:          # PASS|PASS_WITH_RISK|NEEDS_REWORK（manager 验收填写）
+
+## 0. 规格包映射（SPM）与规格验收
+
+```yaml
+spec_packages:
+  - id: SP-001
+    subproject: <子项目>          # 一个 SP 只能属于一个子项目；多子项目必须拆多个 SP
+    modules: [<M1>]
+    work_items: [REQ-0001]
+    specs: [SPEC-<域>-001]
+    interfaces: []
+    acceptance: [A1]
+    dependencies: []
+    status: draft                # draft|accepted|dispatched|implemented|verified|released
+    tasks: []
+spec_acceptance:
+  mode: manual                   # R2 过渡：manager 人工验收；R3+ 工具强制
+  accepted_by: null
+  accepted_at: null
+  note: null
+```
+
+检查：SPM 无孤儿（WI→SP→IT→VR→RELEASE）；未 accepted SP 不得派发 IT。
 
 ## 1. 设计输入与问题清单
 

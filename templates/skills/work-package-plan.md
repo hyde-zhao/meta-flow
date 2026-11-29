@@ -1,9 +1,9 @@
 ---
 name: work-package-plan
 roles: [manager]
-trigger: 设计验收通过，进入实施
-inputs: [DP/SPEC, REQ/MFP, 接口]
-outputs: [每子项目工作包（上下文/任务/决策/验证）]
+trigger: 设计验收通过，PG 计划确认后进入实施（P3/P4/P5）
+inputs: [DP/SPEC/SPM, REQ/MFP, 接口, accepted SP]
+outputs: [每子项目工作包（SP→IT/决策/验证/release task）]
 read: ["roadmap/R{n}/phases/P2/", "architecture/"]
 write: ["roadmap/R{n}/phases/P3/work-packages/"]
 budget: 按 manager 预算
@@ -12,22 +12,25 @@ budget: 按 manager 预算
 # SKILL work-package-plan
 
 > 适用角色: manager
-> 触发: 规划实施工作包（REQ-0019/CHG-0005）
-> 输出: 工作包与任务区间
+> 触发: 规划实施工作包（WIDP/CHG-0005/CHG-0013）
+> 输出: 工作包、SP→IT 派发与 release task
 
 ## 步骤
 
-1. 每子项目每个设计周期创建一个工作包：
-   `mf work create --subproject <sub> --requirement ... --spec ... --allowed-path ... --acceptance ...`
-2. 仅在“需要人工决策/必要独立验证”时 `mf work task` 拆分；连续实现用一个任务。
-3. 决策用 `mf work decision`（问题/影响/选项/建议/级别/owner），阻塞工作包。
-4. 默认不按任务生成 review 任务；工作包完成做子项目最终验证，再 `mf work accept`。
-5. 必要独立验证场景：安全/角色/guard/权限、跨子项目接口/E2E、用户可见/UAT、高风险不可逆、manager/designer 判定必要。
+1. **PG 计划确认门**：先向用户提交计划提案（任务数、任务 ID/kind/owner/依赖/wave、人工参与点、范围/非目标、预算、allowed_paths、风险、退出条件）；用户 approve 后写计划并记录 `plan_approval`；未确认不落盘、不建 WP/任务。
+2. P3（R 级）：按 accepted SP 派发 IT，默认 1 SP = 1 IT；任务数 = SP 数 + release 任务（+ 独立设计任务）；P2 为空则 P3 必须为空。
+3. P4/P5（单阶段形态）：WI →（设计可选）→ SP → IT；同一子项目/模块的小 WI 合并 1 SP；多子项目拆多 SP/IT；P5 只接 bug，不接新需求/MFP。
+4. `mf work create --subproject <sub> --requirement ... --spec ... --allowed-path ... --acceptance ...`；每版本只建一个 release task。
+5. 仅在“需要人工决策/必要独立验证”时 `mf work task` 拆分；连续实现用一个任务；IT 写 `spec_package`（P4/P5 轻量 IT 可 null + spec-lite）。
+6. 决策用 `mf work decision`（问题/影响/选项/建议/级别/owner），阻塞工作包。
+7. 默认不按任务生成 review 任务；工作包完成做子项目最终验证，再 `mf work accept`。
+8. 必要独立验证场景：安全/角色/guard/权限、跨子项目接口/E2E、用户可见/UAT、高风险不可逆、manager/designer 判定必要。
 
 ## 门禁
 
-- 工作包必须有 DP/SPEC 引用、allowed_paths、预算、验收。
-- 设计未验收不得建实现工作包；任务卡只用于独立验证/决策/跨项目/审计。
+- 工作包必须有 DP/SPEC/SP 引用、allowed_paths、预算、验收；未 accepted SP 不得派发 IT。
+- 设计未验收/PG 未确认不得建实现工作包；空阶段不得建任务。
+- P2 冻结 SPM 后新增/变更 SP 需 CHG 重新基线。
 
 ## 失败/升级
 
@@ -37,8 +40,8 @@ budget: 按 manager 预算
 
 ## 证据
 
-- WORK-PACKAGE.yaml、ledger `work_package.*`。
+- WORK-PACKAGE.yaml、SPM/SP、release task 步骤表、ledger `work_package.*`。
 
 ## 反模式
 
-- 每文件/命令一个任务包；把决策藏进实现；按任务机械开 review。
+- 每文件/命令一个任务包；把决策藏进实现；按任务机械开 review；未确认计划先落盘。

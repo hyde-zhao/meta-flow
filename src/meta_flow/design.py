@@ -13,6 +13,7 @@ from typing import Any
 
 import yaml
 
+from . import widp
 from .state import ledger_append, read_current
 from .workspace import resolve_contract
 
@@ -153,6 +154,8 @@ def validate_design(meta: dict[str, Any]) -> list[str]:
         errors.append("设计包必须列出 SPEC 映射")
     if not meta.get("subprojects"):
         errors.append("设计包必须描述子项目/职责")
+    # WIDP（CHG-0013/DP-R2-01 §8.6）：DP front matter spec_packages/SPM 结构校验。
+    errors.extend(widp.validate_spec_packages(meta))
     return errors
 
 
@@ -214,6 +217,8 @@ def create_design(
     interfaces: list[str] | None = None,
     mapping: list[str] | None = None,
     pre_research: list[str] | None = None,
+    pipeline: str | None = None,
+    spec_packages: list[dict[str, Any]] | None = None,
     actor_role: str = "designer",
 ) -> dict[str, Any]:
     """designer 创建设计包；worker 不得冒充 designer 写设计正文。"""
@@ -240,6 +245,10 @@ def create_design(
         "created_at": _now(),
         "acceptance": None,
     }
+    if pipeline:
+        meta["pipeline"] = str(pipeline)
+    if spec_packages is not None:
+        meta["spec_packages"] = list(spec_packages)
     errors = validate_design(meta)
     if errors:
         raise DesignError("设计包不完整: " + "；".join(errors))
@@ -280,6 +289,7 @@ def accept_design(
     verdict: str,
     note: str | None = None,
     accepted_by: str = "manager",
+    spec_status: dict[str, str] | None = None,
     actor_role: str = "manager",
 ) -> dict[str, Any]:
     if actor_role != "manager":
@@ -289,6 +299,24 @@ def accept_design(
     contract = resolve_contract(project)
     path, meta = find_design(contract, dp_id)
     body = str(meta.pop("_body", ""))
+    if spec_status:
+        # WIDP 规格验收：manager 在验收 DP 时标记 SP accepted（R2 过渡亦可用）。
+        packages = {str(item.get("id")): item for item in widp.spec_packages(meta)}
+        for sp_id, status in spec_status.items():
+            if sp_id not in packages:
+                raise DesignError(f"设计包 {dp_id} 不存在 SP: {sp_id}")
+            if status not in widp.SP_STATUSES:
+                raise DesignError(
+                    f"SP {sp_id} status 非法: {status}（允许 {'|'.join(widp.SP_STATUSES)}）"
+                )
+            packages[sp_id]["status"] = status
+    if verdict in {"PASS", "PASS_WITH_RISK"}:
+        sp_errors = widp.validate_spec_packages(meta)
+        if sp_errors:
+            raise DesignError(
+                "设计包 SPM（spec_packages）不完整，不能验收: "
+                + "；".join(sp_errors)
+            )
     meta["status"] = "accepted" if verdict in {"PASS", "PASS_WITH_RISK"} else "rejected"
     meta["acceptance"] = {
         "verdict": verdict,
@@ -300,7 +328,13 @@ def accept_design(
     update_design_meta(path, meta, body)
     ledger_append(
         contract,
-        {"event": "design.accepted", "design": dp_id, "verdict": verdict, "accepted_by": accepted_by},
+        {
+            "event": "design.accepted",
+            "design": dp_id,
+            "verdict": verdict,
+            "accepted_by": accepted_by,
+            "spec_status": dict(spec_status or {}),
+        },
     )
     meta["_path"] = str(path)
     return meta

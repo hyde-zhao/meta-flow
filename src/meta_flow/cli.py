@@ -450,6 +450,20 @@ def _print_workspace_status(data: dict[str, Any]) -> None:
     hot = data.get("hot_state") or {}
     if hot:
         print(f"当前: {hot.get('roadmap')} / {hot.get('phase')} ({hot.get('phase_status') or '-'})")
+        release = hot.get("release") or {}
+        print(
+            "  roadmap/version: {roadmap} target={target} latest_release={release}".format(
+                roadmap=hot.get("roadmap") or "-",
+                target=data.get("version_target") or "-",
+                release=release.get("version") or "-",
+            )
+        )
+        print(
+            "  branch: maintenance_branch={maintenance}；"
+            "推送规则: 只允许 push 当前分支（guard fail-closed；merge/tag 需人工命令）".format(
+                maintenance=hot.get("maintenance_branch") or "-"
+            )
+        )
         tasks = data.get("tasks") or {}
         print(f"任务: {tasks.get('counts') or {}}")
         if hot.get("truncated"):
@@ -542,6 +556,27 @@ def _workspace_view(root: Path) -> dict[str, Any]:
         data["hot_state"] = state.refresh_current(contract)
         data["tasks"] = task_summary(root)
         data["active_view"] = _active_view(contract)
+        version_target = None
+        try:
+            roadmap_data = (
+                yaml.safe_load(
+                    (contract / "roadmap" / "ROADMAP.yaml").read_text(encoding="utf-8")
+                )
+                or {}
+            )
+            roadmap_id = str((data.get("hot_state") or {}).get("roadmap") or "")
+            entry = next(
+                (
+                    item
+                    for item in roadmap_data.get("roadmaps") or []
+                    if isinstance(item, dict) and str(item.get("id")) == roadmap_id
+                ),
+                None,
+            )
+            version_target = (entry or {}).get("version_target")
+        except (OSError, yaml.YAMLError):
+            version_target = None
+        data["version_target"] = version_target
         policy_data = context.policy(contract)
         roles = policy_data.get("roles") or {}
         manager_budget = (roles.get("manager") or {}).get("budget") or {
@@ -1064,6 +1099,7 @@ def _cmd_task_create(args: argparse.Namespace) -> int:
         fixes=args.fixes or [],
         module=getattr(args, "module", None),
         spec_ids=getattr(args, "spec_id", None) or [],
+        spec_package=getattr(args, "spec_package", None),
         evidence=getattr(args, "evidence", None) or [],
         owner_role=getattr(args, "owner_role", None),
         executor_role=getattr(args, "executor_role", None),
@@ -1079,6 +1115,7 @@ def _cmd_task_create(args: argparse.Namespace) -> int:
         estimate=estimate_data,
         slice=getattr(args, "slice", None),
         verify=getattr(args, "verify", None),
+        release_version=getattr(args, "release_version", None),
     )
     print(f"任务: {result['task']} ({result['status']}, risk={result['risk']})")
     if result.get("review_task"):
@@ -1581,7 +1618,11 @@ def _cmd_req_validate(args: argparse.Namespace) -> int:
 
 def _print_roadmap(data: dict[str, Any]) -> None:
     current = data.get("current") or {}
-    print(f"当前: {current.get('roadmap')} / {current.get('phase')}")
+    branch = current.get("maintenance_branch")
+    print(
+        f"当前: {current.get('roadmap')} / {current.get('phase')}"
+        + (f" maintenance_branch={branch}" if branch else "")
+    )
     for item in data.get("roadmaps") or []:
         print(
             "{id} [{status}] {title} version={version} goal={goal}".format(
@@ -1623,11 +1664,28 @@ def _cmd_roadmap_plan(args: argparse.Namespace) -> int:
 
 
 def _cmd_roadmap_close(args: argparse.Namespace) -> int:
-    result = roadmap.close(args.project_dir, args.roadmap_id, note=args.note, force=args.force)
+    result = roadmap.close(
+        args.project_dir,
+        args.roadmap_id,
+        note=args.note,
+        force=args.force,
+        approved_by=getattr(args, "approved_by", None),
+    )
     print(f"已关闭: {result['roadmap']}")
     print(f"归档: {result['archive']}")
     if result.get("next"):
-        print(f"下一路标: {result['next']}")
+        if result.get("next_activated"):
+            print(f"下一路标: {result['next']}（已激活）")
+        else:
+            print(f"下一路标: {result['next']}（未自动激活；需用户确认后启动）")
+    if result.get("main_handoff"):
+        handoff = result["main_handoff"]
+        print(
+            f"main 交接: to={handoff.get('to')} branch={handoff.get('branch')} "
+            f"head={handoff.get('head') or '-'}（未自动激活下一 R）"
+        )
+    if result.get("overrides"):
+        print(f"技术例外（--force 记录）: {len(result['overrides'])}")
     print(f"未完成任务: {result['unfinished_tasks']}；未关闭 blocker/critical BUG: {result['open_blocking_bugs']}")
     return 0
 
@@ -1638,8 +1696,12 @@ def _cmd_roadmap_sizing(args: argparse.Namespace) -> int:
         _print_json(data)
         return 0
     estimate = data["estimate"]
+    if data.get("flow_profile"):
+        head = f"{data['roadmap']} profile={data['flow_profile']}"
+    else:
+        head = f"{data['roadmap']} lifecycle={data.get('lifecycle') or '-'}"
     print(
-        f"{data['roadmap']} profile={data['flow_profile']} "
+        f"{head} "
         f"tasks={data['task_count']} VU={estimate['vu_count']} "
         f"effort={estimate['effort_hours']}h confidence={estimate['confidence']} "
         f"suggestion={data['suggestion']}"
@@ -1670,33 +1732,82 @@ def _cmd_roadmap_classify(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_roadmap_branch(args: argparse.Namespace) -> int:
+    data = roadmap.set_maintenance_branch(
+        args.project_dir,
+        name=args.use,
+        clear=args.clear,
+        approved_by=args.approved_by,
+    )
+    if args.json:
+        _print_json(data)
+        return 0
+    if data.get("cleared"):
+        print(
+            f"维护分支已清除: {data.get('previous') or '-'} "
+            f"({data['roadmap']} {data.get('phase')})"
+        )
+    elif data.get("maintenance_branch"):
+        print(
+            f"维护分支: {data['maintenance_branch']} "
+            f"({data['roadmap']} {data.get('phase')}/{data.get('phase_status') or '-'})"
+        )
+        if data.get("message"):
+            print(data["message"])
+    else:
+        print(
+            f"维护分支: -（默认 main；默认名 {data.get('default_branch')}；"
+            f"{data['roadmap']} {data.get('phase')}）"
+        )
+    return 0
+
+
 def _cmd_phase_show(args: argparse.Namespace) -> int:
     data = roadmap.phase_view(args.project_dir)
     if args.json:
         _print_json(data)
         return 0
-    print(
-        f"{data['roadmap']} current={data['current']}/{data['current_status']} "
-        f"flow_profile={data['flow_profile']}（{data['source']}）"
-    )
+    if data.get("lifecycle") == "p1-p6":
+        head = (
+            f"{data['roadmap']} current={data['current']}/{data['current_status']} "
+            f"lifecycle=p1-p6 version_target={data.get('version_target') or '-'}"
+        )
+        if data.get("current_empty"):
+            head += " (empty)"
+        if data.get("maintenance_branch"):
+            head += f" maintenance_branch={data['maintenance_branch']}"
+    else:
+        head = (
+            f"{data['roadmap']} current={data['current']}/{data['current_status']} "
+            f"flow_profile={data['flow_profile']}（{data['source']}）"
+        )
+    print(head)
     for item in data["phases"]:
         target = f" -> {item['target']}" if item.get("target") else ""
+        status = item["status"] + (", empty" if item.get("empty") else "")
         print(
             f"  {item['phase']} {item['name']}: {item['mode']}{target} "
-            f"[{item['status']}]"
+            f"[{status}]"
         )
     return 0
 
 
 def _cmd_phase_enter(args: argparse.Namespace) -> int:
-    result = roadmap.phase_enter(args.project_dir, args.phase)
-    print(f"{result['roadmap']}-{result['phase']} -> active")
-    print(f"计划: {result['plan']}")
+    result = roadmap.phase_enter(args.project_dir, args.phase, empty=args.empty)
+    suffix = "（空阶段）" if result.get("empty") else ""
+    print(f"{result['roadmap']}-{result['phase']} -> active{suffix}")
+    if result.get("plan"):
+        print(f"计划: {result['plan']}")
+    else:
+        print("计划: 未生成（空阶段不建 PLAN；非空阶段由 manager 确认后写入）")
     return 0
 
 
 def _cmd_phase_review(args: argparse.Namespace) -> int:
     result = roadmap.phase_review(args.project_dir)
+    if result.get("skipped"):
+        print(f"{result['roadmap']}-{result['phase']} 空阶段：跳过 REPORT")
+        return 0
     print(f"{result['roadmap']}-{result['phase']} 报告: {result['report']}")
     print(result["text"], end="")
     return 0
@@ -1708,11 +1819,18 @@ def _cmd_phase_exit(args: argparse.Namespace) -> int:
         approved_by=args.approved_by,
         note=args.note,
         force=args.force,
+        empty=args.empty,
     )
-    print(f"{result['roadmap']}-{result['phase']} -> {result.get('next') or 'done'}")
-    print(f"报告: {result['report']}")
+    suffix = "（空阶段）" if result.get("empty") else ""
+    print(f"{result['roadmap']}-{result['phase']} -> {result.get('next') or 'done'}{suffix}")
+    if result.get("report"):
+        print(f"报告: {result['report']}")
     if result.get("handoff"):
         print(f"交接: {result['handoff']}")
+    if result.get("spm_freeze"):
+        print(f"SPM 冻结: {result['spm_freeze']}")
+    for warning in result.get("spm_warnings") or []:
+        print(f"  warning: {warning}")
     return 0
 
 
@@ -2188,14 +2306,23 @@ def _cmd_release_freeze(args: argparse.Namespace) -> int:
         reason=args.reason,
         approved_by=args.approved_by,
         source_dir=args.source_dir,
+        task=getattr(args, "task", None),
     )
-    print(f"已冻结: {result['version']} ({result['roadmap']})")
+    print(f"已冻结: {result['version']} ({result['roadmap']}, {result.get('kind') or '-'})")
     stage = result.get("stage") or {}
     if stage:
         print(f"阶段: {stage.get('phase')}/{stage.get('phase_status')}")
+    print(
+        f"分支: {result.get('branch') or '-'} "
+        f"commit={result.get('commit') or '-'} "
+        f"维护分支={result.get('maintenance_branch') or '-'}"
+    )
+    print(f"release task: {result.get('release_task') or '-'}")
     print(f"清单: {result['manifest']}")
     print(f"published: {result['published']}；冻结不等于发布")
     print(f"已知问题: {result['known_issues']}")
+    for warning in result.get("warnings") or []:
+        print(f"warning: {warning}")
     if args.force:
         print(f"override: reason={args.reason or '-'} approved_by={args.approved_by or '-'}")
     return 0
@@ -2233,6 +2360,35 @@ def _cmd_release_show(args: argparse.Namespace) -> int:
         _print_json(data)
     else:
         print(yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
+    return 0
+
+
+def _cmd_release_list(args: argparse.Namespace) -> int:
+    data = verify.release_list(
+        args.project_dir,
+        roadmap=args.roadmap,
+        all_roadmaps=bool(args.all),
+    )
+    if args.json:
+        _print_json(data)
+        return 0
+    print(f"路标: {data['roadmap']} latest={data['latest'] or '-'}")
+    if not data["releases"]:
+        print("没有发布记录")
+        return 0
+    for item in data["releases"]:
+        print(
+            "{version} kind={kind} phase={phase}/{status} branch={branch} "
+            "published={published} task={task}".format(
+                version=item.get("version"),
+                kind=item.get("kind") or "-",
+                phase=item.get("phase") or "-",
+                status=item.get("phase_status") or "-",
+                branch=item.get("branch") or "-",
+                published=item.get("published"),
+                task=item.get("release_task") or "-",
+            )
+        )
     return 0
 
 
@@ -2715,6 +2871,15 @@ def _cmd_work_show(args: argparse.Namespace) -> int:
 
 
 def _cmd_design_create(args: argparse.Namespace) -> int:
+    spec_packages = None
+    raw = getattr(args, "spec_packages", None)
+    if raw:
+        candidate = Path(raw).expanduser()
+        text = candidate.read_text(encoding="utf-8") if candidate.is_file() else raw
+        parsed = yaml.safe_load(text)
+        if not isinstance(parsed, list):
+            raise design.DesignError("--spec-packages 必须是 YAML/JSON 列表（SPM）")
+        spec_packages = parsed
     data = design.create_design(
         args.project_dir,
         args.title,
@@ -2727,6 +2892,8 @@ def _cmd_design_create(args: argparse.Namespace) -> int:
         interfaces=args.interface or [],
         mapping=args.mapping or [],
         pre_research=args.pre_research or [],
+        pipeline=getattr(args, "pipeline", None),
+        spec_packages=spec_packages,
         actor_role=_effective_role(args)[0],
     )
     print(f"设计包: {data['id']} ({data['status']})")
@@ -2735,11 +2902,20 @@ def _cmd_design_create(args: argparse.Namespace) -> int:
 
 
 def _cmd_design_accept(args: argparse.Namespace) -> int:
+    spec_status: dict[str, str] = {}
+    for item in getattr(args, "sp_status", None) or []:
+        if "=" not in item:
+            raise design.DesignError(
+                f"--sp-status 需形如 SP-01=accepted: {item}"
+            )
+        sp_id, status = item.split("=", 1)
+        spec_status[sp_id.strip()] = status.strip()
     data = design.accept_design(
         args.project_dir,
         args.dp_id,
         verdict=args.verdict,
         note=args.note,
+        spec_status=spec_status or None,
         actor_role=_effective_role(args)[0],
     )
     print(f"{data['id']} -> {data['status']} (verdict={args.verdict})")
@@ -2907,7 +3083,7 @@ def build_parser() -> argparse.ArgumentParser:
     ws_init.add_argument("--contract-remote")
     ws_init.add_argument("--link-mode", choices=["auto", "symlink", "copy"], default="auto")
     ws_init.add_argument("--roadmap", default="R1", help="初始路标 ID（如 R0/R1）")
-    ws_init.add_argument("--phase", choices=["P1", "P2", "P3", "P4", "P5"], default="P1")
+    ws_init.add_argument("--phase", choices=list(state.VALID_PHASES), default="P1")
     ws_init.add_argument("--version", default="1.0.0-alpha.1", help="当前版本（x.y.z[-pre]）")
     ws_init.add_argument("--roadmap-title", help="路标标题（默认按 roadmap 推导）")
     ws_init.add_argument("--force", action="store_true")
@@ -2995,6 +3171,10 @@ def build_parser() -> argparse.ArgumentParser:
     task_create.add_argument(
         "--verify", help="可复核验收命令（如 pytest tests/x.py::test_y）"
     )
+    task_create.add_argument(
+        "--release-version",
+        help="release task 的目标版本 x.y.z（SPEC-R2-VERSION §7.3；freeze 链接校验）",
+    )
     task_create.add_argument("--review-mode", choices=["manager", "independent", "user"])
     task_create.add_argument("--reviews", help="review 任务对应的实现/设计任务 ID")
     task_create.add_argument("--review-scope", action="append")
@@ -3005,6 +3185,10 @@ def build_parser() -> argparse.ArgumentParser:
     task_create.add_argument("--fixes", action="append", help="关联 BUG id")
     task_create.add_argument("--module", help="主责模块（与规格-模块矩阵一致）")
     task_create.add_argument("--spec-id", action="append", help="关联 SPEC id")
+    task_create.add_argument(
+        "--spec-package",
+        help="WIDP IT 引用的 accepted SP（如 SP-01；未 accepted SP 拒绝派发）",
+    )
     task_create.add_argument("--evidence", action="append", help="证据路径（机器字段）")
     task_create.add_argument("--no-review", action="store_true", help="不自动创建 review 任务")
     task_create.set_defaults(func=_cmd_task_create)
@@ -3223,6 +3407,11 @@ def build_parser() -> argparse.ArgumentParser:
     roadmap_close.add_argument("--project-dir", default=".")
     roadmap_close.add_argument("--note")
     roadmap_close.add_argument("--force", action="store_true")
+    roadmap_close.add_argument(
+        "--approved-by",
+        dest="approved_by",
+        help="R2+ P6 关闭用户门禁（必需；--force 不能绕过）",
+    )
     roadmap_close.set_defaults(func=_cmd_roadmap_close)
     roadmap_sizing = roadmap_sub.add_parser(
         "sizing", help="汇总 VU/effort/风险并给出 large/small/split 建议（不自动分类）"
@@ -3232,7 +3421,8 @@ def build_parser() -> argparse.ArgumentParser:
     roadmap_sizing.add_argument("--json", action="store_true")
     roadmap_sizing.set_defaults(func=_cmd_roadmap_sizing)
     roadmap_classify = roadmap_sub.add_parser(
-        "classify", help="用户 TTY 显式决定版本 flow_profile（写 VERSION/SIZING/ledger）"
+        "classify",
+        help="R0/R1 历史 flow_profile 决策（R2+ 已取消，改用固定 P1–P6）",
     )
     roadmap_classify.add_argument("roadmap_id")
     roadmap_classify.add_argument("--project-dir", default=".")
@@ -3241,16 +3431,43 @@ def build_parser() -> argparse.ArgumentParser:
     roadmap_classify.add_argument("--reason", required=True)
     roadmap_classify.add_argument("--json", action="store_true")
     roadmap_classify.set_defaults(func=_cmd_roadmap_classify)
+    roadmap_branch = roadmap_sub.add_parser(
+        "branch", help="记录/清除 P5 维护分支（默认 r{n}-maint；不自动创建/切换）"
+    )
+    roadmap_branch.add_argument("--project-dir", default=".")
+    roadmap_branch_branch = roadmap_branch.add_mutually_exclusive_group()
+    roadmap_branch_branch.add_argument(
+        "--use",
+        nargs="?",
+        const="",
+        default=None,
+        help="记录维护分支；省略名字用默认 r{n}-maint",
+    )
+    roadmap_branch_branch.add_argument(
+        "--clear", action="store_true", help="清除已记录的维护分支（回到 main）"
+    )
+    roadmap_branch.add_argument(
+        "--approved-by", dest="approved_by", help="用户显式批准人（P5 D1，记录时必填）"
+    )
+    roadmap_branch.add_argument("--json", action="store_true")
+    roadmap_branch.set_defaults(func=_cmd_roadmap_branch)
 
-    phase_p = sub.add_parser("phase", help="五阶段进入/评审/退出（按 flow_profile 显示）")
+    phase_p = sub.add_parser(
+        "phase", help="R 版本生命周期 P1–P6 进入/评审/退出（R0/R1 历史 profile 只读）"
+    )
     phase_sub = phase_p.add_subparsers(dest="action", required=True)
-    phase_show = phase_sub.add_parser("show", help="显示 required/merged_into/skipped 与状态")
+    phase_show = phase_sub.add_parser(
+        "show", help="显示 P1–P6 固定阶段、空阶段与当前状态"
+    )
     phase_show.add_argument("--project-dir", default=".")
     phase_show.add_argument("--json", action="store_true")
     phase_show.set_defaults(func=_cmd_phase_show)
     phase_enter = phase_sub.add_parser("enter")
     phase_enter.add_argument("phase", choices=list(roadmap.PHASES))
     phase_enter.add_argument("--project-dir", default=".")
+    phase_enter.add_argument(
+        "--empty", action="store_true", help="声明空阶段（R2+；不建 PLAN/任务/报告）"
+    )
     phase_enter.set_defaults(func=_cmd_phase_enter)
     phase_review = phase_sub.add_parser("review")
     phase_review.add_argument("--project-dir", default=".")
@@ -3260,6 +3477,9 @@ def build_parser() -> argparse.ArgumentParser:
     phase_exit.add_argument("--approved-by")
     phase_exit.add_argument("--note")
     phase_exit.add_argument("--force", action="store_true")
+    phase_exit.add_argument(
+        "--empty", action="store_true", help="空阶段退出（R2+；免 REPORT/HANDOFF）"
+    )
     phase_exit.set_defaults(func=_cmd_phase_exit)
 
     bug_p = sub.add_parser("bug", help="缺陷生命周期")
@@ -3448,6 +3668,10 @@ def build_parser() -> argparse.ArgumentParser:
     release_freeze.add_argument("--force", action="store_true")
     release_freeze.add_argument("--reason", help="--force 的可审计原因")
     release_freeze.add_argument("--approved-by", dest="approved_by", help="--force 的批准人/记录")
+    release_freeze.add_argument(
+        "--task",
+        help="release task ID（R2+ 正式发布必填；任务需 release_version 匹配）",
+    )
     release_freeze.set_defaults(func=_cmd_release_freeze)
     release_check_p = release_sub.add_parser(
         "check", help="发布一致性校验（pyproject/源码版本/RELEASE-NOTES/清单/tag）"
@@ -3468,6 +3692,14 @@ def build_parser() -> argparse.ArgumentParser:
     release_show.add_argument("--version")
     release_show.add_argument("--json", action="store_true")
     release_show.set_defaults(func=_cmd_release_show)
+    release_list_p = release_sub.add_parser(
+        "list", help="列出本 R 的发布记录（多版本；含 kind/branch/published）"
+    )
+    release_list_p.add_argument("--project-dir", default=".")
+    release_list_p.add_argument("--roadmap", help="路标 ID（默认当前 R）")
+    release_list_p.add_argument("--all", action="store_true", help="列出所有路标发布")
+    release_list_p.add_argument("--json", action="store_true")
+    release_list_p.set_defaults(func=_cmd_release_list)
 
     context_p = sub.add_parser("context", help="热区上下文与读扩展")
     context_sub = context_p.add_subparsers(dest="action", required=True)
@@ -3738,6 +3970,13 @@ def build_parser() -> argparse.ArgumentParser:
     design_create.add_argument("--interface", action="append")
     design_create.add_argument("--mapping", action="append")
     design_create.add_argument("--pre-research", action="append")
+    design_create.add_argument(
+        "--pipeline", help="交付管线（WIDP 设计包写 WIDP）"
+    )
+    design_create.add_argument(
+        "--spec-packages",
+        help="WIDP SPM（spec_packages）YAML/JSON 文件路径或内联列表",
+    )
     design_create.set_defaults(func=_cmd_design_create)
     design_accept = design_sub.add_parser("accept")
     design_accept.add_argument("dp_id")
@@ -3746,6 +3985,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--verdict", choices=list(design.DESIGN_VERDICTS), required=True
     )
     design_accept.add_argument("--note")
+    design_accept.add_argument(
+        "--sp-status",
+        action="append",
+        help="manager 规格验收：SP-01=accepted（可重复；未 accepted SP 不得派发 IT）",
+    )
     design_accept.set_defaults(func=_cmd_design_accept)
     design_list = design_sub.add_parser("list")
     design_list.add_argument("--project-dir", default=".")
