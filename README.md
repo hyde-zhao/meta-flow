@@ -4,7 +4,7 @@
 
 ## 状态
 
-**v1.2.2 / R2 1.2.x（P4 增量热修复）**。当前已实现安装、工作区、MFP、P1–P6 发布列车、WIDP、branch-aware 与质量/控制闭环：
+**v1.2.3 / R2 1.2.x（P4 增量：WIDP 模板/分发）**。当前已实现安装、工作区、MFP、P1–P6 发布列车、WIDP、branch-aware 与质量/控制闭环：
 
 ```text
 mf bootstrap
@@ -36,7 +36,9 @@ mf hook pretool / mf hook session-start
 
 1.2.0 聚焦 R2 范围（REQ-0028：P1–P6 发布列车、P3 首发 `x.y.0`、WIDP 工作项交付
 管线、branch-aware 与 P6 关闭门；CHG-0012/CHG-0013；MFP-0065）。R2+ 取消
-`flow_profile`，发布与关闭分离；R1 1.1.x 与 R0 1.0.x 历史见
+`flow_profile`，发布与关闭分离；1.2.1（MFP-0067）/1.2.2（BUG-0009）为 P4
+热修复；1.2.3 增量交付 WIDP 交付件模板、设计技能与 standards/artifacts/skills
+增量分发（MFP-quant-lab-0011）。R1 1.1.x 与 R0 1.0.x 历史见
 [RELEASE-NOTES](RELEASE-NOTES.md)。
 
 ## 安装
@@ -45,7 +47,7 @@ mf hook pretool / mf hook session-start
 
 ```bash
 UV_NO_CACHE=1 uv tool install --force git+ssh://git@github.com/hyde-zhao/meta-flow@main
-mf --version        # 应为 1.2.2
+mf --version        # 应为 1.2.3
 mf bootstrap
 ```
 
@@ -58,7 +60,7 @@ mf bootstrap
 ~/.meta-flow/
 ├── manifest.yaml      # tool/template 版本、repo_url、source_dir
 ├── agents/            # manager / designer / maintainer / worker
-└── templates/         # 16 份规范 + 19 份制品模板 + 根配置模板
+└── templates/         # 19 份规范 + 25 份制品模板 + 19 个技能 + 根配置模板
 ```
 
 ### 2. 项目安装
@@ -95,14 +97,24 @@ mf install designer --project-dir <contract>   # 在契约库装 designer（设�
 
 ```bash
 mf bootstrap --force                         # 只刷新 ~/.meta-flow 全局模板库
+mf upgrade --project-dir <项目根> --dry-run   # 预检：只输出将创建/更新/跳过/冲突清单
 mf upgrade --project-dir <项目根> --force
 mf upgrade --project-dir <子项目> --force
 ```
 
+升级分发语义（standards/artifacts/skills 一致）：
+
+- **缺失补齐**；**已安装且未修改的旧版**在覆盖前备份 `.bak` 后更新；
+- **用户自定义**不覆盖，写 `.new` 旁路文件并报告冲突；
+- **只读**目标需要更新时显式报告，不写、不部分写；
+- 重复执行幂等；无内容变化时实际内容 mutation=0；
+- `--dry-run` 只输出计划，不写任何文件（含全局模板、安装镜像与 contract 分发）。
+
 `--force` 只覆盖安装镜像（`.claude/agents`、`CLAUDE.md` 受管块、settings hook），
 旧文件保留 `.bak`；contract 骨架只补缺失文件，不覆盖项目自定义的 standards/
-templates/policies/README 与 phase plans（BUG-0015）。contract 内容变更走
-manager 的评审/变更流程。
+templates/skills/policies/README 与 phase plans（BUG-0015）。contract 内容变更走
+manager 的评审/变更流程。安装状态记录在工作区根 `.meta-flow/template-state.yaml`
+（本机忽略，不入库）。
 
 ### 3. manager 初始化工作区
 
@@ -177,8 +189,14 @@ SessionStart hook 会按宿主会话目录写角色锚点；用户终端可用
   `--owner-confirmed-by` 显式确认并写 ledger。
 - designer 只写 contract 设计区（`architecture/`、`specs/`、P2 设计包、
   `templates/DESIGN-PACKAGE.md`）与任务 bundle；子项目源码只读、禁止写入。
-- 设计包模板 `templates/DESIGN-PACKAGE.md`：信息流、子项目/职责/接口、模块/接口、
+- 设计包模板 `templates/DESIGN-PACKAGE.md`（WIDP）：`pipeline: WIDP`、`spec_packages`
+  （SPM）、`spec_acceptance`；front matter 使用工具字段
+  `requirements/mfps/specs/subprojects`，信息流、子项目/职责/接口、模块/接口、
   REQ/MFP→SPEC→子项目/模块映射、跨子项目验证、预研计划与 manager 设计验收。
+- WIDP 交付件模板：`RP.md`、`DTP.md`、`DESIGN-PACKAGE.md`、`SPEC-MODULE-MATRIX.md`
+  （SP/SPM 视图，SP 默认嵌入 DP `spec_packages`）、`TASK.yaml`（IT：
+  `spec_package`/`spec_ids`/`spec_lite`）、`WORK-PACKAGE.md`、`VERIFICATION-RECORD.yaml`、
+  `RELEASE.md`（发布步骤表/next_owner）。
 
 ## PreToolUse 守卫
 
@@ -319,7 +337,9 @@ mf docs summary
   manager；D3 自动并审计；worker/designer 不得代记用户/manager 决策。
 - worker 的工作包/设计包命令按子项目 + 当前 R 隔离；跨子项目/其他 R 读写拒绝（rc=3）。
 - 角色提示词只定义身份/权限/工作区；活动步骤见 `mf skill`（安装于
-  `~/.meta-flow/templates/skills/` 或项目 `contract/skills/`）。
+  `~/.meta-flow/templates/skills/` 或项目 `contract/skills/`）。发现顺序：
+  子项目 `skills/`、`templates/skills/` → contract `skills/` → 全局
+  `~/.meta-flow/templates/skills/`（最低优先级；项目同名技能覆盖全局）。
 - 文档模型：架构/标准/知识/模板为继承文档；DP/SPEC/WP/TASK/VR/BUG/RELEASE 为过程文档；
   SPEC 目标 `roadmap/R{n}/phases/P2/specs/`（legacy `specs/` 兼容读取）；worker 只读当前 R。
 

@@ -675,7 +675,16 @@ def _cmd_uninstall_claude(args: argparse.Namespace) -> int:
 
 
 def _cmd_upgrade(args: argparse.Namespace) -> int:
-    result = upgrade_project(args.project_dir, force=args.force)
+    result = upgrade_project(
+        args.project_dir, force=args.force, dry_run=args.dry_run
+    )
+    if args.dry_run:
+        print(
+            f"dry-run: {result['project_dir']} ({result['role']}) "
+            "未写入任何文件"
+        )
+        print(json.dumps(result.get("plan") or {}, ensure_ascii=False, indent=2))
+        return 0
     print(f"已更新: {result['project_dir']} ({result['role']})")
     print("updated: " + ", ".join(result["updated"]))
     return 0
@@ -4149,6 +4158,7 @@ def build_parser() -> argparse.ArgumentParser:
     upgrade_p = sub.add_parser("upgrade", help="按全局模板更新项目安装")
     upgrade_p.add_argument("--project-dir", default=".")
     upgrade_p.add_argument("--force", action="store_true")
+    upgrade_p.add_argument("--dry-run", action="store_true", help="只输出计划，不写文件")
     upgrade_p.set_defaults(func=_cmd_upgrade)
 
     role_p = sub.add_parser("role", help="显示/切换角色（切换仅限用户终端）")

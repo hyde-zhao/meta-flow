@@ -1,7 +1,8 @@
 # 技能索引（Skills INDEX）
 
 > 提示词只定义身份/权限/工作区；活动步骤见 skill。`mf skill list` 读取
-> `contract/skills/`、子项目 `skills/` 与 `templates/skills/`；`mf skill validate` 校验结构。
+> 子项目 `skills/`、`templates/skills/`、`contract/skills/` 与全局
+> `~/.meta-flow/templates/skills/`（最低优先级，项目同名覆盖全局）；`mf skill validate` 校验结构。
 > 规则：每个 skill ≤1 页；不改权限；输出写文件/ledger；结束明确 next_owner。
 
 | skill | 角色 | 触发 | 主要输出 |
@@ -9,8 +10,10 @@
 | req-intake | manager | 用户提出需求（P1/P4；P5 仅 bug，转下一 R） | REQ 草案 |
 | req-triage | manager | 评估 REQ（P4 小需求准入；P5 拒绝新需求） | accepted/rejected/deferred + 下一步 |
 | mfp-triage | manager | 评估 MFP（P4 准入；P5 非 bug 转下一 R） | 评估结论/设计或实现 |
-| design-intake | designer | 接收设计任务包（RP） | DG/DL 计划、DP/SPM |
+| design-intake | designer | 接收设计任务包（DTP/RP） | required outputs 覆盖表、DG/DL 计划、DP/SPM |
 | spec-authoring | designer | 编写 SPEC 并拆规格包（SP） | SPEC、SPM、SP |
+| spec-package-authoring | designer | DP/SPEC 就绪后拆 SP | spec_packages、SP 状态、验收请求 |
+| spec-mapping | designer | DP/SPM 创建/变更/评审 | 映射表、SPEC-MODULE-MATRIX、孤儿报告 |
 | work-package-plan | manager | 设计验收/PG 计划确认后规划 | SP→IT、工作包/决策/验证 |
 | work-package-execution | worker | 执行 IT（P3/P4/P5） | 实现/证据/交接 |
 | self-verification | worker/designer | 提交前自验 L1 | L1 证据 |

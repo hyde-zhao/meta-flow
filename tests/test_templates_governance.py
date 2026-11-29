@@ -31,12 +31,22 @@ def test_phase_plan_covers_all_five_phases_with_inputs_rules_validation():
 
 def test_spec_module_matrix_template_has_fields_and_three_examples():
     matrix = _artifact("SPEC-MODULE-MATRIX.md")
-    for field in ("spec_id", "主责模块", "参与模块", "接口/契约", "验证任务", "状态"):
+    for field in (
+        "sp_id",
+        "subproject",
+        "modules（主责/参与）",
+        "work_items",
+        "specs",
+        "acceptance",
+        "验证任务",
+        "status",
+    ):
         assert field in matrix
-    # 一个规格落多模块、一个模块承载多规格、跨模块独立验证任务
-    assert "一个规格落多模块" in matrix
-    assert "一个模块承载多规格" in matrix
-    assert "跨模块验证任务" in matrix
+    # 一个 SP 一子项目、无孤儿、无重复、跨模块独立验证
+    assert "一个 SP 只能属于一个子项目" in matrix
+    assert "无孤儿" in matrix and "无重复" in matrix
+    assert "跨模块" in matrix and "独立 `kind: verify` 任务" in matrix
+    assert "SP-01" in matrix and "SP-02" in matrix and "SP-03" in matrix
     assert "SPEC-BILL-001" in matrix and "web" in matrix
 
 
@@ -47,9 +57,16 @@ def test_task_card_dor_and_minimal_fields():
     assert "验证方式" in card and "证据" in card
     assert "blocked" in card and "manager 裁决" in card
     task = _artifact("TASK.yaml")
-    for field in ("module:", "spec_ids:", "verification:", "evidence:"):
+    for field in (
+        "module:",
+        "spec_package:",
+        "spec_ids:",
+        "spec_lite:",
+        "verification:",
+        "acceptance:",
+    ):
         assert field in task
-    assert "command" in task and "evidence" in task
+    assert "command" in task and "expect" in task
 
 
 def test_decision_levels_template_and_log_fields():

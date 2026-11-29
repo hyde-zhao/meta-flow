@@ -372,30 +372,20 @@ def _git_remote_add(path: Path, remote: str | None) -> None:
         raise WorkspaceError(f"git remote add 失败: {result.stderr.strip()}")
 
 
-def _copy_global_tree(subdir: str, target: Path, *, force: bool = True) -> None:
-    source = global_store.global_home() / "templates" / subdir
-    target.mkdir(parents=True, exist_ok=True)
-    if source.is_dir():
-        for item in source.iterdir():
-            if item.is_file() and not item.name.endswith(".bak"):
-                destination = target / item.name
-                if destination.exists() and not force:
-                    continue
-                shutil.copyfile(item, destination)
-        return
-    if subdir == "standards":
-        for name, content in templates.STANDARDS.items():
-            destination = target / name
-            if destination.exists() and not force:
-                continue
-            _write(destination, content)
-    elif subdir == "artifacts":
-        for name, content in templates.ARTIFACT_TEMPLATES.items():
-            destination = target / name
-            if destination.exists() and not force:
-                continue
-            _write(destination, content)
+def _copy_global_tree(
+    subdir: str,
+    target: Path,
+    *,
+    state_path: Path | None = None,
+    force: bool = True,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """增量同步全局模板树（standards/artifacts/skills）；语义见 template_sync。"""
+    from .template_sync import sync_workspace_tree
 
+    return sync_workspace_tree(
+        subdir, target, state_path=state_path, force=force, dry_run=dry_run
+    )
 
 def _managed_import_block(role: str, import_line: str) -> str:
     return (
@@ -547,8 +537,10 @@ def workspace_init(
     ):
         directory.mkdir(parents=True, exist_ok=True)
 
-    _copy_global_tree("standards", contract / "standards")
-    _copy_global_tree("artifacts", contract / "templates")
+    state_path = root / LOCAL_META / "template-state.yaml"
+    _copy_global_tree("standards", contract / "standards", state_path=state_path)
+    _copy_global_tree("artifacts", contract / "templates", state_path=state_path)
+    _copy_global_tree("skills", contract / "skills", state_path=state_path)
     _write(
         contract / "templates" / "README.md",
         _TEMPLATES_README,
@@ -904,13 +896,30 @@ def _initial_state(
     )
 
 
-def workspace_upgrade(root: str | Path, *, force: bool = False) -> dict[str, Any]:
+def workspace_upgrade(
+    root: str | Path, *, force: bool = False, dry_run: bool = False
+) -> dict[str, Any]:
     """把全局 standards/templates 的新增内容同步到 contract 仓。"""
     root = Path(root).expanduser().resolve()
     local = _load_local_workspace(root)
     contract = _contract_path(root, local)
-    _copy_global_tree("standards", contract / "standards", force=force)
-    _copy_global_tree("artifacts", contract / "templates", force=force)
+    from .template_sync import sync_contract_trees
+
+    distribution = sync_contract_trees(
+        contract,
+        state_path=root / LOCAL_META / "template-state.yaml",
+        force=force,
+        dry_run=dry_run,
+    )
+    if dry_run:
+        return {
+            "root": str(root),
+            "contract_dir": str(contract),
+            "force": force,
+            "dry_run": True,
+            "distribution": distribution,
+            "skeleton_skipped": True,
+        }
     improvements = contract / "improvements"
     improvements.mkdir(parents=True, exist_ok=True)
     readme = improvements / "README.md"
@@ -1002,7 +1011,13 @@ def workspace_upgrade(root: str | Path, *, force: bool = False) -> dict[str, Any
                     .replace("R{n}", roadmap_id)
                     .replace("P{n}", phase),
                 )
-    return {"root": str(root), "contract_dir": str(contract), "force": force}
+    return {
+        "root": str(root),
+        "contract_dir": str(contract),
+        "force": force,
+        "dry_run": dry_run,
+        "distribution": distribution,
+    }
 
 
 def workspace_add_project(    root: str | Path,

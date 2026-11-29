@@ -11,6 +11,7 @@ from typing import Any
 
 import yaml
 
+from . import global_store
 from .workspace import resolve_contract
 
 REQUIRED_KEYS = ("name", "roles", "trigger", "inputs", "outputs", "read", "write")
@@ -42,12 +43,19 @@ def _split(text: str) -> tuple[dict[str, Any], str]:
 
 
 def skill_dirs(project: str | Path) -> list[Path]:
+    """技能发现路径（优先级从高到低）。
+
+    - 子项目 `skills/`、`templates/skills/`（项目自定义优先）；
+    - contract `skills/`（init/upgrade 分发的工作区副本）；
+    - 全局 `~/.meta-flow/templates/skills/`（最低优先级，项目同名覆盖全局）。
+    """
     contract = resolve_contract(project)
     project_path = Path(project).expanduser().resolve()
     candidates = [
-        contract / "skills",
         project_path / "skills",
         project_path / "templates" / "skills",
+        contract / "skills",
+        global_store.global_home() / "templates" / "skills",
     ]
     seen: set[Path] = set()
     result = []
@@ -62,13 +70,18 @@ def skill_dirs(project: str | Path) -> list[Path]:
 
 
 def discover_skills(project: str | Path) -> list[dict[str, Any]]:
+    """发现技能；同名技能按 skill_dirs 优先级取第一个（项目覆盖全局）。"""
     items: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for directory in skill_dirs(project):
         for path in sorted(directory.glob("*.md")):
             if path.name.upper().startswith("INDEX"):
                 continue
             meta, _body = _split(path.read_text(encoding="utf-8"))
             name = str(meta.get("name") or path.stem)
+            if name in seen:
+                continue
+            seen.add(name)
             items.append(
                 {
                     "name": name,

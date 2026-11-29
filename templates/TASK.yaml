@@ -1,0 +1,91 @@
+id: R1-P3-T001
+title: ...
+kind: implement            # implement|design|verify|document|review|fix
+work_package: R0-P3-WP-<sub>-01  # 所属工作包（可选）
+delivery: app              # single_subproject 必填
+module: M1
+spec_package: SP-01        # P2/P3 IT；P4/P5 轻量 IT 可为 null（见 spec_lite）
+spec_ids: [SPEC-...]
+spec_lite:                 # P4/P5 轻量 IT（spec_package: null）时必填
+  scope: <范围/非目标>
+  interfaces: []
+  acceptance: []
+  dependencies: []
+release_version: null      # release 任务填写
+branch: null
+base_commit: null
+branch_history: []
+design_ref: null
+design_not_required_reason: null
+scope:
+  mode: single_subproject  # single_subproject|cross_subproject|workspace
+  projects: []             # cross_subproject 时列出
+  operations: []           # read|test|release|sync|doctor
+  justification: null      # cross/workspace 必填
+owner_role: worker         # 责任主体：manager|designer|worker|maintainer（design 默认 designer）
+executor_role: worker      # 执行者：manager|designer|worker|maintainer
+verification:
+  mode: none|peer|independent|designer|manager
+  verifier: null
+decision:
+  required: false
+  problem: null
+  impact: null
+  options: []
+  recommendation: null
+  level: null              # D1|D2|D3
+  owner: null              # user|manager
+wave: W1
+depends_on: []
+status: draft             # draft|ready|in_progress|submitted|accepted|rejected|cancelled
+inputs:
+  requirements: [REQ-0001]
+  specs: [SPEC-T033-BASE-CAPABILITIES]
+  design: [architecture/DESIGN.md]
+  standards: [TASK-CARD, DEVELOPMENT, VERIFICATION, ACCEPTANCE]
+security:                  # 安全/guard/权限/白名单类任务必填
+  applies: false
+  threat_model:
+    assets: []
+    attackers: []
+    entry_points: []
+    trust_boundary: []
+    attacker_capabilities: []
+  uncovered: []           # 明确不可防范围与理由
+  risk_acceptor: null     # 不可防范围的风险接受人
+  invariants: []
+  negative_matrix: []     # 入口×变形×shell×环境；含命令/期望/证据
+  fail_closed: true       # 仅用于可证明范围
+allowed_paths:
+  - src/**
+  - tests/**
+forbidden:
+  - contracts/**
+effort: M
+estimate: {vu: 1, effort_hours: 1, confidence: low}
+slice: null
+verify: ...
+risk:
+  level: medium            # low|medium|high|critical
+  score: 8                 # 5-15
+  factors: {impact: 2, complexity: 2, reversibility: 1, verification: 2, security: 1}
+  rationale: ...
+review:
+  mode: manager            # manager|independent|user
+  scope: []
+  checklist: [requirements, design, contracts, tests, security, scope, maintainability]
+  # NEEDS_REWORK: reviewer 必须写人话返工说明（原因/风险/影响/期望）；实现 worker 直接返工，不经 manager
+authorization:
+  network: false
+  production_write: false
+  credentials: false
+deliverables:
+  - path: src/...
+  - path: tests/...
+acceptance:
+  - id: A1
+    method: automated
+    command: ...
+    expect: exit_code=0
+handoff: required
+dev_record: required

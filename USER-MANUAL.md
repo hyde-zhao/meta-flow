@@ -1,6 +1,6 @@
 # Meta Flow 用户手册
 
-> 适用版本：meta-flow **1.2.2**（V1/R2 1.2.x）。R1 1.1.x 与 R0 1.0.x 为历史版本，仅作迁移参考。
+> 适用版本：meta-flow **1.2.3**（V1/R2 1.2.x）。R1 1.1.x 与 R0 1.0.x 为历史版本，仅作迁移参考。
 > 本手册描述 R2 的 P1–P6 发布列车、WIDP 与角色/信息流/任务流程；具体参数以 `mf <命令> --help` 为准。
 
 ## 目录
@@ -17,7 +17,7 @@
 
 ### 0.1 版本规则
 
-- 版本公式：`x.y.z = V.R.patch`。当前 **V1/R2 = 1.2.x（工具版本 1.2.2）**；
+- 版本公式：`x.y.z = V.R.patch`。当前 **V1/R2 = 1.2.x（工具版本 1.2.3）**；
   V1/R1 = 1.1.x（已关闭，历史）；V1/R0 = 1.0.x（已关闭，历史）。
 - 版本单一来源：`pyproject.toml`、源码 `__version__`、`delivery.yaml`、
   `RELEASE-NOTES.md` 与发布清单 `release/RELEASE-<version>.yaml` 必须一致；
@@ -256,7 +256,7 @@ mf release show --version 1.2.0
 git clone git@github.com:hyde-zhao/meta-flow.git
 cd meta-flow
 UV_NO_CACHE=1 uv tool install --force .
-mf --version        # 应为 1.2.2
+mf --version        # 应为 1.2.3
 mf bootstrap
 mf doctor --global
 ```
@@ -265,7 +265,8 @@ mf doctor --global
   或 `uv tool install --force --reinstall .`；安装后确认 `mf --version` 输出源码版本。
 - 1.2.0 为 R2 首发；发布后可用 `@v1.2.0` 源码 tag 安装。
 - `mf bootstrap` 生成 `~/.meta-flow/`：manifest、agents（manager/designer/worker/
-  maintainer）与 templates（规范、制品模板、技能）。
+  maintainer）与 templates（19 份规范、25 份制品模板、19 个技能），并写入
+  `templates/skills/` 供 `mf skill list/validate` 全局发现。
 
 ### 2.2 项目、contract 与子项目安装
 
@@ -312,6 +313,7 @@ mf install worker --project-dir <项目根>/<子项目>
 
 ```bash
 mf bootstrap --force                         # 只刷新 ~/.meta-flow 全局模板
+mf upgrade --project-dir <项目根> --dry-run   # 预检：只输出计划，不写文件
 mf upgrade --project-dir <项目根> --force
 mf upgrade --project-dir <contract> --force
 mf upgrade --project-dir <子项目> --force
@@ -319,10 +321,15 @@ mf doctor --path <项目根>
 mf workspace sync --check
 ```
 
+- 升级分发（standards/artifacts/skills）：缺失补齐；已安装且未修改的旧版在覆盖前
+  备份 `.bak` 后更新；用户自定义不覆盖并写 `.new`/报告冲突；只读目标显式报告、
+  不写、不部分写；重复执行幂等，无内容变化时内容 mutation=0。
+- `--dry-run` 输出将创建/更新/跳过/冲突的清单，不写全局模板、安装镜像或 contract。
+  安装状态记录在工作区根 `.meta-flow/template-state.yaml`（本机忽略）。
 - `--force` 只覆盖安装镜像（`.claude/agents`、`CLAUDE.md` 受管块、
   `.claude/settings.json` hook），旧文件保留 `.bak`；contract 的 standards/templates/
-  policies/improvements README 与 phase plans 只补缺失文件，**不覆盖项目自定义内容**
-  （BUG-0015）。
+  skills/policies/improvements README 与 phase plans 只补缺失文件，**不覆盖项目自定义
+  内容**（BUG-0015）。
 - 回滚：恢复全局 `mf` 到上一版本源码/工具快照，项目侧恢复 `.meta-flow/install.yaml`
   与全局模板，contract 按 git 历史回退。
 - 卸载：`mf uninstall claude --project-dir <path>`；`--purge` 额外移除 workspace 元数据；
@@ -603,7 +610,10 @@ mf work accept WP-01 --verdict PASS
    每次单独 release task + 用户授权；发布≠关闭，关闭归 P6。
 4. **WIDP**：R2+ 的 IT 任务使用 `spec_package` 引用 accepted SP；P4/P5 轻量
    IT 可 `spec_package: null` + 任务内 spec-lite。R2 使用人工 SP accepted 过渡，
-   R3+ 工具强制。
+   R3+ 工具强制。交付件模板随 `mf bootstrap/upgrade` 安装：RP、DTP、DP（含
+   `spec_packages`/`spec_acceptance`）、SPEC-MODULE-MATRIX、TASK（`spec_package`/
+   `spec_lite`）、WORK-PACKAGE、VERIFICATION-RECORD、RELEASE；SP 默认嵌入 DP
+   `spec_packages`，不单设文件。
 5. **回滚**：恢复全局 `mf` 到 1.1.x 源码/工具快照，项目侧恢复
    `.meta-flow/install.yaml`，contract 按 git 历史回退；R2 新增字段/文件对旧工具
    为增量。
@@ -887,7 +897,10 @@ mf bug show BUG-0001 --packet
   （SPEC/DP/WP/TASK/VR/BUG/RELEASE）分层；SPEC 目标 P2 `specs/`，legacy `specs/`
   兼容读取；worker 只读当前 R。
 - **技能**：角色提示词只定义身份/权限/工作区；活动步骤见 `mf skill`；
-  `mf bootstrap` 部署 `~/.meta-flow/templates/skills/`，`mf skill validate` 校验。
+  `mf bootstrap/upgrade` 分发 `~/.meta-flow/templates/skills/` 与
+  `contract/skills/`，`mf skill validate` 校验所有已发现技能。发现顺序：
+  子项目 `skills/`、`templates/skills/` → contract `skills/` → 全局（最低优先级；
+  项目同名技能覆盖全局）。
 - **验证记录**：VR `items[]` 含 command/environment/result_digest/reuse_of/retention；
   `PASS` 摘要+digest，FAIL/BLOCKED/高风险保留原始；fingerprint 不变才可复用。
 - **安全卡**：`mf verify security-card --path <SECURITY-CARD.md>` 校验信任边界/

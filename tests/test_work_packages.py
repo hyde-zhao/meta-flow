@@ -254,13 +254,17 @@ def test_skill_discovery_and_validation(tmp_path, monkeypatch, capsys):
         encoding="utf-8",
     )
     items = skills.discover_skills(root)
-    assert [item["name"] for item in items] == ["sample"]
+    names = [item["name"] for item in items]
+    # 项目自定义技能优先；全局安装层（bootstrap）作为最低优先级补充发现。
+    assert names[0] == "sample"
+    assert "spec-mapping" in names
     assert skills.validate_skills(root)[0]["errors"] == []
 
     capsys.readouterr()
     assert main(["skill", "list", "--project-dir", str(root), "--json"]) == 0
     listed = json.loads(capsys.readouterr().out)
     assert listed[0]["name"] == "sample"
+    assert any(item["name"] == "spec-mapping" for item in listed)
     assert main(["skill", "validate", "--project-dir", str(root)]) == 0
 
     # 结构缺失 → 校验失败

@@ -1,0 +1,16 @@
+id: VR-0001
+layer: implementation      # implementation|design|requirement
+scope: ...
+requirement_refs: [REQ-0001]
+design_refs: [SPEC-001, DESIGN-001]
+task_refs: [R1-P3-T001]
+spec_package: null         # SP-xx（IT/验证追踪）
+spec_ids: []
+work_items: []
+method: automated          # automated|artifact|demonstration|metric
+result: PASS               # PASS|PASS_WITH_RISK|FAIL|BLOCKED
+evidence: []
+bugs: []
+verifier: ...
+date: ...
+notes: ...

@@ -141,7 +141,7 @@ def test_design_package_template_single_source(env):
 def test_task_template_has_spec_package_and_spec_lite():
     """SP-06b：TASK.yaml 模板支持 IT 引用 accepted SP 与 P4/P5 轻量 spec-lite。"""
     template = templates.ARTIFACT_TEMPLATES["TASK.yaml"]
-    assert "spec_package: SP-001" in template
+    assert "spec_package: SP-01" in template
     assert "spec_lite:" in template
 
 

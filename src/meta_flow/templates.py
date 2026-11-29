@@ -2573,3 +2573,18 @@ resolution:
   note: null
 """,
 }
+
+
+# R2-P4-T003：WIDP 模板/技能嵌入（避免三处演化；见 SPEC-R2-P4-WIDP-TEMPLATES R2/R9）。
+SKILL_TEMPLATES: dict[str, str] = {}
+
+
+def _merge_widp_templates() -> None:
+    from .widp_templates import ARTIFACT_OVERRIDES
+    from .widp_templates import SKILL_TEMPLATES as _skills
+
+    ARTIFACT_TEMPLATES.update(ARTIFACT_OVERRIDES)
+    SKILL_TEMPLATES.update(_skills)
+
+
+_merge_widp_templates()

@@ -105,18 +105,30 @@ def _workspace_claude_import(project: Path) -> str | None:
     return value or None
 
 
-def _install_file(project: Path, relative: Path, content: str, force: bool) -> dict[str, Any]:
+def _install_file(
+    project: Path, relative: Path, content: str, force: bool, *, dry_run: bool = False
+) -> dict[str, Any]:
     target = project / relative
-    target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists():
         current = target.read_text(encoding="utf-8")
         if current == content:
-            return {"path": str(relative), "digest": _digest_text(current)}
+            return {"path": str(relative), "digest": _digest_text(current), "action": "unchanged"}
         if not force:
+            if dry_run:
+                return {
+                    "path": str(relative),
+                    "action": "conflict",
+                    "reason": "已存在且内容不同；使用 --force 覆盖",
+                }
             raise InstallError(f"{target} 已存在且内容不同；使用 --force 覆盖")
+        if dry_run:
+            return {"path": str(relative), "action": "update", "backup": True}
         (target.with_suffix(target.suffix + ".bak")).write_text(current, encoding="utf-8")
+    elif dry_run:
+        return {"path": str(relative), "action": "create"}
+    target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
-    return {"path": str(relative), "digest": _digest_text(content)}
+    return {"path": str(relative), "digest": _digest_text(content), "action": "create"}
 
 
 def _ensure_hook(data: dict[str, Any]) -> None:
@@ -205,13 +217,16 @@ def _merge_settings(
     project: Path,
     agent: str,
     force: bool,
+    *,
+    dry_run: bool = False,
 ) -> tuple[dict[str, Any], str | None, bool]:
     path = project / SETTINGS_REL
-    path.parent.mkdir(parents=True, exist_ok=True)
     if not path.is_file():
         data = {"agent": agent}
         _ensure_hook(data)
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        if not dry_run:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
         return (
             {"path": str(SETTINGS_REL), "agent": agent, "agent_before": None, "created": True},
             None,
@@ -227,12 +242,25 @@ def _merge_settings(
 
     before = data.get("agent")
     if before is not None and before != agent and not force:
+        if dry_run:
+            return (
+                {
+                    "path": str(SETTINGS_REL),
+                    "agent": agent,
+                    "agent_before": before,
+                    "created": False,
+                    "action": "conflict",
+                },
+                before,
+                False,
+            )
         raise InstallError(
             f"{path} 已设置 agent={before!r}；使用 --force 覆盖为 {agent!r}"
         )
     data["agent"] = agent
     _ensure_hook(data)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    if not dry_run:
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
     return (
         {"path": str(SETTINGS_REL), "agent": agent, "agent_before": before, "created": False},
         before,
@@ -301,7 +329,7 @@ def _apply_gitignore_block(text: str) -> str:
     return prefix + "\n" + block
 
 
-def ensure_gitignore(project: Path) -> dict[str, Any]:
+def ensure_gitignore(project: Path, *, dry_run: bool = False) -> dict[str, Any]:
     """git 仓库维护安装镜像忽略块；非 git 仓库跳过。"""
     if not _is_git_repo(project):
         return {"path": None, "updated": False, "skipped": "not-a-git-repo"}
@@ -310,6 +338,8 @@ def ensure_gitignore(project: Path) -> dict[str, Any]:
     new_text = _apply_gitignore_block(current)
     if new_text == current:
         return {"path": str(GITIGNORE_REL), "updated": False, "skipped": None}
+    if dry_run:
+        return {"path": str(GITIGNORE_REL), "updated": True, "skipped": None, "dry_run": True}
     target.write_text(new_text, encoding="utf-8")
     return {"path": str(GITIGNORE_REL), "updated": True, "skipped": None}
 
@@ -800,7 +830,9 @@ def uninstall_claude(
     }
 
 
-def upgrade_project(project_dir: str | Path, *, force: bool = False) -> dict[str, Any]:
+def upgrade_project(
+    project_dir: str | Path, *, force: bool = False, dry_run: bool = False
+) -> dict[str, Any]:
     """按当前全局模板更新项目安装镜像。
 
     ``force`` 只覆盖安装镜像（``.claude/agents``、``CLAUDE.md`` 受管块、
@@ -808,10 +840,24 @@ def upgrade_project(project_dir: str | Path, *, force: bool = False) -> dict[str
     contract 中项目自定义的 standards/templates/policies/README 与 phase plans
     （BUG-0015）。需要强制刷新 contract 内容时必须走 manager 的评审/变更流程，
     而不是安装升级。
+
+    ``dry_run=True`` 只计算计划（含全局模板、安装镜像、contract 分发），
+    不写任何文件；等价于 ``mf upgrade --dry-run`` 预检。
     """
     project = Path(project_dir).expanduser().resolve()
     manifest = load_install_manifest(project)
-    global_store.bootstrap()
+    plan: dict[str, Any] = {
+        "dry_run": bool(dry_run),
+        "agents": [],
+        "settings": None,
+        "claude": None,
+        "contract": None,
+        "gitignore": None,
+        "global": None,
+        "conflicts": [],
+    }
+    global_store.bootstrap(dry_run=dry_run, plan_out=plan)
+    plan["global"] = plan.pop("templates", None)
     role = manifest.get("role", "manager")
     agents = manifest.get("agents", ["manager"] if role == "manager" else ["worker"])
 
@@ -821,11 +867,23 @@ def upgrade_project(project_dir: str | Path, *, force: bool = False) -> dict[str
             f"agents/{name}.md",
             getattr(templates, f"AGENT_{name.upper()}"),
         )
-        info = _install_file(project, Path(".claude/agents") / f"{name}.md", content, force)
-        updated.append(info["path"])
+        info = _install_file(
+            project, Path(".claude/agents") / f"{name}.md", content, force, dry_run=dry_run
+        )
+        plan["agents"].append(info)
+        if info.get("action") == "conflict":
+            plan["conflicts"].append(info["path"])
+        else:
+            updated.append(info["path"])
 
-    settings_info, _, _ = _merge_settings(project, role, force=force)
-    manifest["settings"] = settings_info
+    settings_info, _, _ = _merge_settings(
+        project, role, force=force, dry_run=dry_run
+    )
+    plan["settings"] = settings_info
+    if settings_info.get("action") == "conflict":
+        plan["conflicts"].append(str(SETTINGS_REL))
+    if not dry_run:
+        manifest["settings"] = settings_info
 
     if role == "manager":
         contract_dir = manifest.get("contract_dir")
@@ -839,7 +897,11 @@ def upgrade_project(project_dir: str | Path, *, force: bool = False) -> dict[str
         body = _global_template("CLAUDE.worker.md", templates.WORKER_CLAUDE)
     claude_path = project / CLAUDE_REL
     current = claude_path.read_text(encoding="utf-8") if claude_path.exists() else ""
-    claude_path.write_text(_replace_managed_block(current, role, body), encoding="utf-8")
+    new_claude = _replace_managed_block(current, role, body)
+    action = "unchanged" if current == new_claude else ("create" if not current else "update")
+    plan["claude"] = {"path": str(CLAUDE_REL), "action": action}
+    if not dry_run:
+        claude_path.write_text(new_claude, encoding="utf-8")
 
     contract_sync: dict[str, Any] | None = None
     if role == "manager" and (project / ".meta-flow" / "workspace.yaml").is_file():
@@ -847,21 +909,33 @@ def upgrade_project(project_dir: str | Path, *, force: bool = False) -> dict[str
 
         # BUG-0015：contract 是项目公共真相，安装升级的 --force 不得覆盖其自定义
         # 内容；骨架同步只补缺失文件（force=False）。
-        contract_sync = workspace_upgrade(project, force=False)
+        contract_sync = workspace_upgrade(project, force=False, dry_run=dry_run)
+        distribution = contract_sync.get("distribution")
+        if isinstance(distribution, dict):
+            plan["contract"] = distribution
 
-    manifest["tool_version"] = __version__
-    manifest["template_version"] = global_store.load_manifest().get("template_version")
-    manifest["updated_at"] = _now()
-    for item in manifest.get("files", []):
-        path = project / str(item.get("path", ""))
-        if path.is_file():
-            item["digest"] = _digest_file(path)
-    manifest["gitignore"] = ensure_gitignore(project)
-    _write_manifest(project, manifest)
+    plan["gitignore"] = ensure_gitignore(project, dry_run=dry_run)
+
+    if not dry_run:
+        try:
+            template_version = global_store.load_manifest().get("template_version")
+        except global_store.GlobalStoreError:
+            template_version = None
+        manifest["tool_version"] = __version__
+        manifest["template_version"] = template_version
+        manifest["updated_at"] = _now()
+        for item in manifest.get("files", []):
+            path = project / str(item.get("path", ""))
+            if path.is_file():
+                item["digest"] = _digest_file(path)
+        manifest["gitignore"] = plan["gitignore"]
+        _write_manifest(project, manifest)
     return {
         "project_dir": str(project),
         "updated": updated,
         "role": role,
         "contract": contract_sync,
-        "gitignore": manifest["gitignore"],
+        "gitignore": plan["gitignore"],
+        "dry_run": bool(dry_run),
+        "plan": plan,
     }

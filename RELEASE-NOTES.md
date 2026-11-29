@@ -1,5 +1,79 @@
 # 发布说明
 
+## 1.2.3（R2/P4 增量：WIDP 交付件模板与增量分发）
+
+- 版本：1.2.3（V1/R2）
+- 日期：2026-11-29
+- 状态：**P4 增量发布候选（准备完成，未发布）**。版本单源同步
+  `pyproject.toml`、`src/meta_flow/__init__.py`、`delivery.yaml` 与本节；
+  正式 freeze、tag、push、安装面发布由 maintainer 在用户授权后执行；
+  MFP-quant-lab-0011 导入归档与 release manifest 同由 maintainer 完成。
+- 范围：MFP-quant-lab-0011（WIDP 交付件模板/技能/安装同步）、MFP-0068
+  （P4/P5 SP 工具注册，显式延期）；1.2.1（MFP-0067）与 1.2.2（BUG-0009）
+  为已发布热修复，本版在其之上增量，不重复交付。
+
+### Added
+
+- WIDP 交付件模板落盘：`RP.md`、`DTP.md`、`DESIGN-PACKAGE.md`（WIDP/SPM/
+  `spec_acceptance`）、`SPEC-MODULE-MATRIX.md`、`TASK.yaml`（`spec_package`/
+  `spec_ids`/`spec_lite`）、`WORK-PACKAGE.md`、`VERIFICATION-RECORD.yaml`、
+  `RELEASE.md`（发布步骤表/next_owner）。
+- 设计类技能：`design-intake`/`spec-authoring` 增补；新增
+  `spec-package-authoring`、`spec-mapping`。
+- 全局 skills 发现：`mf skill list/validate` 覆盖
+  `~/.meta-flow/templates/skills/`（最低优先级，项目同名覆盖全局）。
+- `mf upgrade --dry-run`：输出创建/更新/跳过/冲突计划，不写任何文件。
+
+### Changed
+
+- `mf bootstrap` / `mf upgrade` 对 standards/artifacts/skills 使用增量分发：
+  缺失补齐、未修改旧版覆盖前备份更新、自定义不覆盖（`.new` + 报告）、只读报告、
+  幂等；安装状态存工作区根 `.meta-flow/template-state.yaml`（本机忽略）。
+- DP 模板 front matter 规范化为工具字段 `requirements/mfps/specs/subprojects`，
+  与 `mf design create`/`widp.validate_spec_packages` 对齐。
+- skills 发现顺序：子项目 `skills/`、`templates/skills/` → contract `skills/` →
+  全局（最低优先级）。
+- 模板分发版本标记更新为 `2026-11-29.1`（standards 19 份、artifacts 25 份、
+  skills 19 个，INDEX 除外）。
+
+### Fixed（已发布热修复汇总）
+
+- 1.2.1 / MFP-0067：`mf phase enter <P>` 可在 `active-empty` 阶段转非空；
+  `mf roadmap plan --activate` 新路标 P1 默认可建任务；空阶段残留 PLAN/任务
+  fail-closed 告警。
+- 1.2.2 / BUG-0009 扩展：manager 自持 `review/verify/document/decision` 卡可
+  `task start/submit/reject/withdraw`（实现/设计任务仍 worker/designer-only）；
+  自动 review 卡 ownership 与 `reviewer_role` 一致；新增 `kind: decision`。
+
+### Upgrade notes
+
+- 升级后运行 `mf upgrade --project-dir <项目根> --dry-run` 预检，再执行实际升级；
+  contract 中用户自定义的 standards/templates/skills 不会被覆盖。
+- 首次升级旧工作区时，无安装记录的自定义文件会按“自定义”处理（不覆盖并写
+  `.new`）；确认后可合并。需要强制刷新安装镜像时使用 `--force`（仅镜像）。
+- 全局 skills 在 `mf bootstrap/upgrade` 后出现于 `~/.meta-flow/templates/skills/`。
+- 完整更新摘要见 `docs/USER-MANUAL-1.2.3-UPDATES.md`。
+
+### Deferred（显式记录）
+
+- `mf dtp` 命令与 DTP 深度 CLI 校验：后续 CHG/MFP（MFP-quant-lab-0011 A2/A5）。
+- doctor/task validate 全量 RP/DTP 校验：后续 CHG。
+- `mf improve new` 存量 ID 冲突：另开 BUG。
+- P4/P5 SP 工具注册（`collect_spec_packages` 仅 P2 design）：MFP-0068。
+- BUG-0019/0020（branch guard）：不阻塞本批，P4 退出前处置或用户批准延期。
+- contract `templates/DESIGN-PACKAGE.md`：本批 source/嵌入/安装层已定稿；项目
+  contract 副本由 manager 定稿流程更新（T003 不得写 contract）。
+
+### Evidence
+
+- T003 L1：`pytest` 506 passed / 1 skipped（contract DP 待 manager 定稿）/
+  1 xfailed；`ruff check src tests` 通过；`mf skill list` 非空、
+  `mf skill validate` 全部 OK（含 4 个设计技能）；`mf upgrade --dry-run` 不写
+  文件；分发负向矩阵见 `tests/test_widp_templates_distribution.py`。
+- T004 1.2.3 发布准备：版本单源与 release check、临时目录 smoke（bootstrap/
+  skills/upgrade 语义/doctor）证据见任务 bundle `evidence/` 与
+  `release/RELEASE-CHECKLIST-1.2.3.md`。
+
 ## 1.2.2（R2/P4 增量热修复：manager 自持评审任务）
 
 - 版本：1.2.2（V1/R2）

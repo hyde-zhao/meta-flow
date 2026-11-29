@@ -97,7 +97,7 @@ def test_design_intake_and_spec_authoring_document_widp_and_design_gates():
             "spec_packages",
             "SPM",
             "SP",
-            "一个 SP 只能属于一个子项目",
+            "一 SP 一子项目",
             "无孤儿",
             "accepted",
             "CHG",

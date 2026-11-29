@@ -12,10 +12,10 @@ from typing import Any
 
 import yaml
 
-from . import __version__, templates
+from . import __version__, template_sync, templates
 
 DEFAULT_REPO_URL = "git@github.com:hyde-zhao/meta-flow.git"
-TEMPLATE_VERSION = "2026-11-23.1"
+TEMPLATE_VERSION = "2026-11-29.1"
 
 
 class GlobalStoreError(Exception):
@@ -42,16 +42,25 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _write_if_changed(path: Path, content: str, force: bool) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _write_if_changed(
+    path: Path, content: str, force: bool, *, dry_run: bool = False
+) -> bool:
+    """写入全局文件；返回是否发生内容变更（dry-run 只报告）。"""
     if path.exists():
         current = path.read_text(encoding="utf-8")
         if current == content:
-            return
+            return False
         if not force:
-            return
+            return False
+        if dry_run:
+            return True
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.with_suffix(path.suffix + ".bak").write_text(current, encoding="utf-8")
+    elif dry_run:
+        return True
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+    return True
 
 
 def _dump_yaml(path: Path, data: dict[str, Any]) -> None:
@@ -75,16 +84,31 @@ def load_manifest() -> dict[str, Any]:
     return data
 
 
-def bootstrap(repo_url: str | None = None, force: bool = False) -> Path:
-    """创建或刷新 ~/.meta-flow 全局模板库。"""
-    home = global_home()
-    (home / "agents").mkdir(parents=True, exist_ok=True)
-    (home / "templates" / "standards").mkdir(parents=True, exist_ok=True)
-    (home / "templates" / "artifacts").mkdir(parents=True, exist_ok=True)
-    (home / "schemas").mkdir(parents=True, exist_ok=True)
-    (home / "improvements" / "inbox").mkdir(parents=True, exist_ok=True)
+def bootstrap(
+    repo_url: str | None = None,
+    force: bool = False,
+    *,
+    dry_run: bool = False,
+    plan_out: dict[str, Any] | None = None,
+) -> Path:
+    """创建或刷新 ~/.meta-flow 全局模板库。
 
-    (home / "VERSION").write_text(__version__ + "\n", encoding="utf-8")
+    standards/artifacts/skills 按 ``template_sync`` 语义增量分发：缺失补齐、
+    未修改旧版更新（覆盖前备份）、自定义不覆盖并写 ``.new``、只读报告；
+    ``dry_run=True`` 只计算计划，不写任何文件。
+    """
+    home = global_home()
+    if not dry_run:
+        for directory in (
+            home / "agents",
+            home / "templates" / "standards",
+            home / "templates" / "artifacts",
+            home / "templates" / "skills",
+            home / "schemas",
+            home / "improvements" / "inbox",
+        ):
+            directory.mkdir(parents=True, exist_ok=True)
+        (home / "VERSION").write_text(__version__ + "\n", encoding="utf-8")
 
     for name, content in {
         "manager": templates.AGENT_MANAGER,
@@ -93,24 +117,48 @@ def bootstrap(repo_url: str | None = None, force: bool = False) -> Path:
         "worker": templates.AGENT_WORKER,
         "reviewer": templates.AGENT_REVIEWER,
     }.items():
-        _write_if_changed(home / "agents" / f"{name}.md", content, force)
+        _write_if_changed(home / "agents" / f"{name}.md", content, force, dry_run=dry_run)
 
-    for name, content in templates.STANDARDS.items():
-        _write_if_changed(home / "templates" / "standards" / name, content, force)
+    # REQ-0020 / R2-P4-T003：skills 与 standards/artifacts 一样走增量分发；
+    # 内容来自 templates.SKILL_TEMPLATES（嵌入副本，wheel 安装亦可用）。
+    skill_files = dict(getattr(templates, "SKILL_TEMPLATES", {}) or {})
+    if not skill_files:
+        repo_skills = Path(__file__).resolve().parents[2] / "templates" / "skills"
+        if repo_skills.is_dir():
+            skill_files = {
+                path.name: path.read_text(encoding="utf-8")
+                for path in sorted(repo_skills.glob("*.md"))
+            }
 
-    for name, content in templates.ARTIFACT_TEMPLATES.items():
-        _write_if_changed(home / "templates" / "artifacts" / name, content, force)
-
-    # REQ-0020：skill 模板随全局模板部署（源码安装时从仓库 templates/skills 复制；
-    # wheel 安装无该目录时跳过，项目可自行放置 contract/skills/）。
-    repo_skills = Path(__file__).resolve().parents[2] / "templates" / "skills"
-    if repo_skills.is_dir():
-        for path in sorted(repo_skills.glob("*.md")):
-            _write_if_changed(
-                home / "templates" / "skills" / path.name,
-                path.read_text(encoding="utf-8"),
-                force,
-            )
+    state_path = home / template_sync.STATE_FILE
+    trees = [
+        template_sync.sync_tree(
+            "standards",
+            templates.STANDARDS,
+            home / "templates" / "standards",
+            state_path=state_path,
+            force=force,
+            dry_run=dry_run,
+        ),
+        template_sync.sync_tree(
+            "artifacts",
+            templates.ARTIFACT_TEMPLATES,
+            home / "templates" / "artifacts",
+            state_path=state_path,
+            force=force,
+            dry_run=dry_run,
+        ),
+        template_sync.sync_tree(
+            "skills",
+            skill_files,
+            home / "templates" / "skills",
+            state_path=state_path,
+            force=force,
+            dry_run=dry_run,
+        ),
+    ]
+    if plan_out is not None:
+        plan_out["templates"] = template_sync.summarize(trees)
 
     # 自动评审 verdict schema（T6-M5）：源码安装从 templates/schemas 复制。
     repo_schemas = Path(__file__).resolve().parents[2] / "templates" / "schemas"
@@ -120,6 +168,7 @@ def bootstrap(repo_url: str | None = None, force: bool = False) -> Path:
                 home / "schemas" / path.name,
                 path.read_text(encoding="utf-8"),
                 force,
+                dry_run=dry_run,
             )
 
     for name, content in {
@@ -131,7 +180,7 @@ def bootstrap(repo_url: str | None = None, force: bool = False) -> Path:
         "workspace/CLAUDE.md": templates.MANAGER_CLAUDE,
         "workspace/README.md": templates.PROJECT_README,
     }.items():
-        _write_if_changed(home / "templates" / name, content, force)
+        _write_if_changed(home / "templates" / name, content, force, dry_run=dry_run)
 
     old: dict[str, Any] = {}
     if manifest_path().is_file():
@@ -142,19 +191,20 @@ def bootstrap(repo_url: str | None = None, force: bool = False) -> Path:
         except yaml.YAMLError:
             old = {}
 
-    _dump_yaml(
-        manifest_path(),
-        {
-            "schema": 1,
-            "tool_version": __version__,
-            "template_version": TEMPLATE_VERSION,
-            "repo_url": repo_url or old.get("repo_url") or DEFAULT_REPO_URL,
-            "source_dir": old.get("source_dir") or str(home / "source"),
-            "installed_at": old.get("installed_at") or _now(),
-            "updated_at": _now(),
-            "agents": ["manager", "designer", "maintainer", "worker"],
-        },
-    )
+    if not dry_run:
+        _dump_yaml(
+            manifest_path(),
+            {
+                "schema": 1,
+                "tool_version": __version__,
+                "template_version": TEMPLATE_VERSION,
+                "repo_url": repo_url or old.get("repo_url") or DEFAULT_REPO_URL,
+                "source_dir": old.get("source_dir") or str(home / "source"),
+                "installed_at": old.get("installed_at") or _now(),
+                "updated_at": _now(),
+                "agents": ["manager", "designer", "maintainer", "worker"],
+            },
+        )
     return home
 
 

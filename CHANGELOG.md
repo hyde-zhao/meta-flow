@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.2.3 — 2026-11-29
+
+### Added
+
+- WIDP 交付件模板落盘：`RP.md`、`DTP.md`、`DESIGN-PACKAGE.md`（WIDP/SPM/
+  `spec_acceptance`）、`SPEC-MODULE-MATRIX.md`、`TASK.yaml`（`spec_package`/
+  `spec_ids`/`spec_lite`）、`WORK-PACKAGE.md`、`VERIFICATION-RECORD.yaml`、
+  `RELEASE.md`（发布步骤表/next_owner）。
+- 设计类技能：`design-intake`/`spec-authoring` 增补；新增
+  `spec-package-authoring`、`spec-mapping`。
+- 全局 skills 发现：`mf skill list/validate` 覆盖
+  `~/.meta-flow/templates/skills/`（最低优先级，项目同名覆盖全局）。
+- `mf upgrade --dry-run`：输出创建/更新/跳过/冲突计划，不写任何文件。
+
+### Changed
+
+- `mf bootstrap` / `mf upgrade` 对 standards/artifacts/skills 采用增量分发：
+  缺失补齐、未修改旧版备份后更新、自定义不覆盖（`.new` + 报告）、只读报告、
+  幂等；安装状态存 `<工作区根>/.meta-flow/template-state.yaml`（本机忽略）。
+- DP 模板 front matter 规范化为工具字段 `requirements/mfps/specs/subprojects`，
+  与 `mf design create`/`widp.validate_spec_packages` 对齐。
+- skills 发现顺序：子项目 `skills/`、`templates/skills/` → contract `skills/` →
+  全局（最低优先级）。
+- 模板分发版本标记更新为 `2026-11-29.1`（standards 19 份、artifacts 25 份、
+  skills 19 个，INDEX 除外）。
+
+### Fixed（已发布热修复汇总）
+
+- 1.2.1 / MFP-0067：`mf phase enter <P>` 可在 `active-empty` 阶段转非空；
+  `mf roadmap plan --activate` 新路标 P1 默认可建任务；空阶段残留 PLAN/任务
+  fail-closed 告警。
+- 1.2.2 / BUG-0009 扩展：manager 自持 `review/verify/document/decision` 卡可
+  `task start/submit/reject/withdraw`（实现/设计任务仍 worker/designer-only）；
+  自动 review 卡 ownership 与 `reviewer_role` 一致；新增 `kind: decision`。
+
 ## 1.2.2 — 2026-11-29
 
 ### Fixed
