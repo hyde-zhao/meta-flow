@@ -1,11 +1,11 @@
-id: MFP-quant-contract-0008
+id: MFP-quant-lab-0008
 title: PHASE-REPORT 用户确认未消费 last_phase_gate（显示待确认）
-status: accepted
+status: submitted
 priority: should
 category: cli
 classification: bug
 source:
-  project: quant-contract
+  project: quant-lab
   role: manager
   created_by: manager
   created_at: '2026-11-28T12:43:30.833010+00:00'
@@ -43,7 +43,7 @@ rollback: 报告模板变更不影响 state/TASK 真相。
 privacy:
   sanitized: true
   removed: []
-source_record: BUG-0008
+source_record: null
 resolution:
   version: null
   commit: null
@@ -52,5 +52,5 @@ resolution:
   verified_at: null
   note: null
 submitted_at: '2026-11-28T12:59:41.006475+00:00'
-inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-contract/MFP-quant-contract-0008.yaml
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-lab/MFP-quant-lab-0008.yaml
 digest: sha256:bb746546c500900762e0a99c1cd05ca64b8ba8ca8cb01364f8a2fdbebe4487e0

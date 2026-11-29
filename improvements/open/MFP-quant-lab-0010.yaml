@@ -1,0 +1,86 @@
+id: MFP-quant-lab-0010
+title: 非 maintainer 可经 unbound 目录或 MF_ROLE 环境变量执行 mf dev，写入 meta-flow 源码仓
+status: accepted
+priority: must
+category: bug
+classification: bug
+source:
+  project: quant-lab
+  role: manager
+  created_by: manager
+  created_at: '2026-11-29T10:05:46.628439+00:00'
+  mf_version: 1.2.0
+  platform: linux
+  agent: manager
+problem: 角色门本应只允许 meta-flow maintainer 把 MFP 同步/归档到 meta-flow 源码仓，但存在两条绕过： (1) `cli._enforce_role`
+  的 `dev` 分支允许 `role=unbound`，任何 AI/用户从非工作区目录（如 /tmp） 可直接运行 `mf dev improve import/update/archive`、`mf
+  dev install/update/clone`； (2) `_effective_role` 在无会话锚点时接受 `MF_ROLE=maintainer`：agent
+  取消 `CLAUDE_CODE_SESSION_ID` 后即可在 manager 工作区以 maintainer 身份运行同一组命令。 其中 `source_import`
+  / `source_update` / `archive_improvement` 直接写 `_source_root(source)/improvements/{inbox,open,closed,records,archive}`，即
+  meta-flow 源码仓。
+context:
+  scenario: quant-contract 的 manager 会话（锚点 manager）只应有 MFP 创建/校验/提交权限；meta-flow 源码仓的
+    MFP 导入/归档/状态更新应仅由 maintainer 执行。当前在 manager 工作区正常调用 dev 会被拒绝， 但换 cwd 或改环境变量即可绕过。
+  reproduction:
+  - 'cd /tmp && mf role  # => unbound'
+  - 'cd /tmp && mf dev improve index  # => 成功（read-only，证明 dev 门对 unbound 放行）'
+  - 'cd /tmp && mf dev improve list --scope open  # => 成功，读到 ~/.meta-flow/source 的
+    MFP 记录'
+  - 'cd <manager-workspace> && mf dev improve index  # => 错误: dev 命令只允许 maintainer（exit
+    3）'
+  - 'cd <manager-workspace> && env -u CLAUDE_CODE_SESSION_ID MF_ROLE=maintainer mf
+    dev improve index  # => 成功'
+  - 把 index 换成 import/update/archive，或 mf dev install/update，即会写 meta-flow 源码/安装源
+  expected: '`mf dev`（尤其 improve import/update/archive 与 install/update/clone）必须要求
+    maintainer user-tty 锚点或显式用户授权；unbound 不得放行写命令；MF_ROLE 不得在 manager/worker/designer
+    或无锚点场景把角色提升为 maintainer；缺锚点时应 fail-closed。'
+  actual: unbound 可直接运行 dev 命令；取消会话环境变量后 MF_ROLE=maintainer 可在 manager 工作区生效； 两条路径都能写
+    meta-flow 源码仓，绕过 maintainer 独占边界。
+  evidence:
+  - 'cli.py::_enforce_role dev 分支：if role not in {"maintainer", "unbound"}: raise（unbound
+    被放行）'
+  - cli.py::_effective_role：env_role 为 maintainer/worker 时，即使 detected_role=manager
+    也返回 env_role
+  - roles.py::read_anchor：无 session_id 且无 user-tty 锚点时返回 None，随后回退到 MF_ROLE/目录推导
+  - '实测：cd /tmp && mf dev improve index => exit 0；manager 工作区直接执行 => exit 3（错误: dev
+    命令只允许 maintainer）'
+  - 实测：env -u CLAUDE_CODE_SESSION_ID MF_ROLE=maintainer mf dev improve index => exit
+    0
+  - improve.py::source_import/source_update 写 _source_root(source)/improvements/{inbox,open,closed,records}；archive_improvement
+    写 archive/index.json
+  affected:
+  - src/meta_flow/cli.py::_enforce_role（dev/unbound）
+  - src/meta_flow/cli.py::_effective_role（MF_ROLE 提权）
+  - src/meta_flow/roles.py::read_anchor/current_session_id（缺 session 时回退）
+  - src/meta_flow/improve.py::source_import/source_update/archive_improvement（源码仓写路径）
+  - mf dev improve import/update/archive；mf dev install/update/clone
+  - MFP 权限边界（manager 仅写/提交，maintainer 独占源码仓同步）
+acceptance:
+- 'A1: unbound 角色不能运行 mf dev improve import/update/archive（以及 dev install/update/clone
+  等写命令）；只允许 maintainer user-tty 锚点或显式用户授权'
+- 'A2: MF_ROLE=maintainer 在 detected_role=manager/worker/designer、无 maintainer 锚点时不得生效；缺锚点
+  fail-closed'
+- 'A3: 取消/伪造 CLAUDE_CODE_SESSION_ID 不能绕过；maintainer 权限必须来自 user-tty 锚点或用户授权记录'
+- 'A4: 负向矩阵覆盖 manager/worker/designer/unbound × dev improve import/update/archive
+  × 有无 MF_ROLE/session id；均 exit 3 且 source root 无写入'
+- 'A5: 正向用例：maintainer user-tty 锚点可正常 import/update/archive；mf role --as 的 TTY 校验不回归'
+- 'A6: 错误信息与文档一致，明确 unbound 不是 maintainer，不能执行 dev 写命令'
+testing_plan: 用临时 source root（含 pyproject.toml）做角色矩阵测试：manager/worker/designer/unbound
+  × dev improve import/update/archive × MF_ROLE=maintainer/无 × CLAUDE_CODE_SESSION_ID
+  有/无； 断言非 maintainer 均 exit 3 且 source root 文件 digest 不变；再用 user-tty maintainer 锚点验证正向路径；
+  复现两条 exploit（cd /tmp；env -u ...）确认修复后均被拒绝。
+rollback: 仅收紧角色门，无数据迁移；如需兼容首次 bootstrap，可为 dev clone/install 提供用户显式授权路径。
+privacy:
+  sanitized: true
+  removed: []
+source_record: BUG-0011
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-29T10:06:00.119793+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-lab/MFP-quant-lab-0010.yaml
+digest: sha256:8e320da59318133e6ea44d7247e1802128cb1fdbfb9712f370aadeeb90f3f756

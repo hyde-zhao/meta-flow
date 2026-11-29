@@ -1,0 +1,17 @@
+id: BUG-0010
+kind: bug
+title: mf upgrade 为 planned/非当前线 roadmap 预生成空阶段骨架 PLAN
+status: open
+source_mfp: MFP-quant-lab-0009
+source_project: quant-lab
+acceptance:
+- 'A1: 修复后对 quant-contract 副本复跑 mf upgrade，contract 新增文件为 0（当前 R2 骨架已齐）'
+- 'A2: planned/cold roadmap 不生成 PLAN 或 phase 骨架；非当前 line 的 roadmap 不生成 phase PLAN'
+- 'A3: 当前 roadmap 的缺失骨架仍能补齐；已存在文件不覆盖；mf doctor 0 error'
+- 'A4: 提供 mf upgrade --dry-run 或 --no-contract-sync（二选一或同时），使“只升级安装镜像”可显式执行'
+- 'A5: 正向/负向用例覆盖 planned、cold、多 active line、当前 roadmap 骨架缺失、已存在自定义内容'
+created_at: '2026-11-29T10:20:19.536474+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

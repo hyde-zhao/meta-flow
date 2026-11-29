@@ -2,8 +2,8 @@ id: REQ-0003
 kind: requirement
 title: 双版本线（main R1 + r2 R2）缺少原生 line/多 current 状态支持
 status: open
-source_mfp: MFP-quant-contract-0003
-source_project: quant-contract
+source_mfp: MFP-quant-lab-0003
+source_project: quant-lab
 acceptance:
 - 'A1: roadmap 支持 line/branch 字段并有 schema/doctor 校验'
 - 'A2: workspace status/req list/trace/bug/task next 支持 --line/--roadmap 过滤；默认明确当前线'

@@ -1,0 +1,21 @@
+id: BUG-0011
+kind: bug
+title: 非 maintainer 可经 unbound 目录或 MF_ROLE 环境变量执行 mf dev，写入 meta-flow 源码仓
+status: open
+source_mfp: MFP-quant-lab-0010
+source_project: quant-lab
+acceptance:
+- 'A1: unbound 角色不能运行 mf dev improve import/update/archive（以及 dev install/update/clone
+  等写命令）；只允许 maintainer user-tty 锚点或显式用户授权'
+- 'A2: MF_ROLE=maintainer 在 detected_role=manager/worker/designer、无 maintainer 锚点时不得生效；缺锚点
+  fail-closed'
+- 'A3: 取消/伪造 CLAUDE_CODE_SESSION_ID 不能绕过；maintainer 权限必须来自 user-tty 锚点或用户授权记录'
+- 'A4: 负向矩阵覆盖 manager/worker/designer/unbound × dev improve import/update/archive
+  × 有无 MF_ROLE/session id；均 exit 3 且 source root 无写入'
+- 'A5: 正向用例：maintainer user-tty 锚点可正常 import/update/archive；mf role --as 的 TTY 校验不回归'
+- 'A6: 错误信息与文档一致，明确 unbound 不是 maintainer，不能执行 dev 写命令'
+created_at: '2026-11-29T10:20:19.599364+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

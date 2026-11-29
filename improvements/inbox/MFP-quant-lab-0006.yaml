@@ -1,0 +1,62 @@
+id: MFP-quant-lab-0006
+title: mf task start 只允许 worker/designer，manager owner 的 verify/document 任务无法启动
+status: submitted
+priority: should
+category: cli
+classification: bug
+source:
+  project: quant-lab
+  role: manager
+  created_by: manager
+  created_at: '2026-11-28T12:43:30.710607+00:00'
+  mf_version: 1.1.0
+  platform: linux
+  agent: manager
+problem: '`mf task start` 仅允许 worker/designer；`owner_role=manager` 的 verify/document
+  任务（contract 级验收/文档任务）无法 start，只能手工改 submitted 再 `mf task accept`，丢失 start/lease/submit
+  的正常 ledger 流转。'
+context:
+  scenario: quant-lab R2-P1-T010 是 manager owner 的 verify 任务；执行 `mf task start` 返回"task
+    start 只允许 worker/designer"，只能用 submitted→accept 收口。
+  reproduction:
+  - 创建 kind=verify/owner_role=manager/executor_role=manager 的任务（T010）
+  - 执行 `mf task start R2-P1-T010 --owner manager`
+  - 返回错误：task start 只允许 worker/designer
+  - 只能手工把 TASK.yaml 改 submitted，再 `mf task accept`，缺少 task.start/task.submit 事件
+  expected: manager owner/executor 的 verify/document 任务可以 start/lease/submit/accept；或提供
+    manager 任务执行通道；状态机、ledger、state、guard 都支持。
+  actual: start 硬限制 worker/designer；manager 任务只能绕过，审计链不完整。
+  evidence:
+  - quant-contract/roadmap/R2/phases/P1/tasks/T010/TASK.yaml
+  - '`mf task start R2-P1-T010 --owner manager` 错误输出'
+  - quant-contract/roadmap/R2/phases/P1/REPORT.md（T010 收口说明）
+  affected:
+  - mf task start
+  - state/lease
+  - roles
+  - ledger
+  - CLI
+  - docs
+acceptance:
+- 'A1: manager owner/executor 的 verify/document/design 任务可以 start（或明确 manager 专用通道）'
+- 'A2: start/submit/accept 产生完整 ledger 事件与 lease；state 对账通过'
+- 'A3: 角色/guard 负向用例：worker 不能冒用 manager、manager 不能绕过审核'
+- 'A4: 旧数据（手工 submitted）可兼容/迁移；不破坏现有 worker 任务'
+- 'A5: 文档/用户手册说明 manager 任务执行方式'
+testing_plan: 构造 manager verify/document 任务，执行 start/submit/accept；检查 ledger/state/lease；负向测试
+  worker 冒用与越权；回归 worker 任务。
+rollback: 新增 manager 通道可配置开关；旧手工 submitted 路径保留兼容。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-28T12:59:40.880720+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-lab/MFP-quant-lab-0006.yaml
+digest: sha256:418343f2c7ef74e07b054135bf4a53927a8ab996861997a725bdcb93a539e0e5

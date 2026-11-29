@@ -2,8 +2,8 @@ id: REQ-0002
 kind: requirement
 title: 可执行契约资产与契约层任务缺少规范位置/路径基座
 status: open
-source_mfp: MFP-quant-contract-0002
-source_project: quant-contract
+source_mfp: MFP-quant-lab-0002
+source_project: quant-lab
 acceptance:
 - 'A1: 模板/文档定义可执行契约资产位置/归属/保护级别，且不破坏下游 import/path 依赖'
 - 'A2: docs 模型能分类 contract 根级契约资产，不误报 unknown；doctor 可校验资产清单/哈希'

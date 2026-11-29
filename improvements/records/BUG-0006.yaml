@@ -2,8 +2,8 @@ id: BUG-0006
 kind: bug
 title: READ-LOG.ndjson 被 hook 每次读取写入，导致工作树持续 dirty
 status: open
-source_mfp: MFP-quant-contract-0005
-source_project: quant-contract
+source_mfp: MFP-quant-lab-0005
+source_project: quant-lab
 acceptance:
 - 'A1: 默认 READ-LOG 不入库（加入 .gitignore 或改到 .meta-flow/ 本地路径）'
 - 'A2: 普通读取不写 READ-LOG，或写入不影响 git status；保留 expand/archive/deny 审计'

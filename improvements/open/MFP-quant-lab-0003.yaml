@@ -1,11 +1,11 @@
-id: MFP-quant-contract-0003
+id: MFP-quant-lab-0003
 title: 双版本线（main R1 + r2 R2）缺少原生 line/多 current 状态支持
 status: accepted
 priority: should
 category: feature
 classification: requirement
 source:
-  project: quant-contract
+  project: quant-lab
   role: manager
   created_by: manager
   created_at: '2026-11-28T11:47:13.596237+00:00'
@@ -61,5 +61,5 @@ resolution:
   verified_at: null
   note: null
 submitted_at: '2026-11-28T12:59:40.700887+00:00'
-inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-contract/MFP-quant-contract-0003.yaml
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-lab/MFP-quant-lab-0003.yaml
 digest: sha256:9ff810f215ea8e582644b7fff8071c8c27d4be98bbf93cf3ab52381404b68173

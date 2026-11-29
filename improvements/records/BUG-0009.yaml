@@ -1,0 +1,17 @@
+id: BUG-0009
+kind: bug
+title: mf task start 只允许 worker/designer，manager owner 的 verify/document 任务无法启动
+status: open
+source_mfp: MFP-quant-lab-0006
+source_project: quant-lab
+acceptance:
+- 'A1: manager owner/executor 的 verify/document/design 任务可以 start（或明确 manager 专用通道）'
+- 'A2: start/submit/accept 产生完整 ledger 事件与 lease；state 对账通过'
+- 'A3: 角色/guard 负向用例：worker 不能冒用 manager、manager 不能绕过审核'
+- 'A4: 旧数据（手工 submitted）可兼容/迁移；不破坏现有 worker 任务'
+- 'A5: 文档/用户手册说明 manager 任务执行方式'
+created_at: '2026-11-29T10:20:19.472962+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

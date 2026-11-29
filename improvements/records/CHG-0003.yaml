@@ -2,8 +2,8 @@ id: CHG-0003
 kind: change
 title: 存量 contract 迁移/接入缺少结构迁移与批量导入能力
 status: open
-source_mfp: MFP-quant-contract-0001
-source_project: quant-contract
+source_mfp: MFP-quant-lab-0001
+source_project: quant-lab
 acceptance:
 - 'A1: `mf workspace attach --migrate --dry-run` 输出骨架/文件清单/冲突，不写目标 contract'
 - 'A2: 提供需求/Bug/证据批量导入（YAML/CSV/JSON 映射），重复 ID/非法状态/未知引用被拒绝或显式映射'

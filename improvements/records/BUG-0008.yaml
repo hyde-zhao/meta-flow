@@ -2,8 +2,8 @@ id: BUG-0008
 kind: bug
 title: PHASE-REPORT 用户确认未消费 last_phase_gate（显示待确认）
 status: open
-source_mfp: MFP-quant-contract-0008
-source_project: quant-contract
+source_mfp: MFP-quant-lab-0008
+source_project: quant-lab
 acceptance:
 - 'A1: PHASE-REPORT 用户确认段消费 last_phase_gate 的 approved_by/note/at'
 - 'A2: 无门禁的阶段报告明确写“无用户门禁”而不是待确认'

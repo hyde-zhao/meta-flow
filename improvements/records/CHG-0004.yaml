@@ -2,8 +2,8 @@ id: CHG-0004
 kind: change
 title: standards/templates 仍使用 contracts/ 前缀与默认 R{n}=n.x 版本映射
 status: open
-source_mfp: MFP-quant-contract-0004
-source_project: quant-contract
+source_mfp: MFP-quant-lab-0004
+source_project: quant-lab
 acceptance:
 - 'A1: standards/templates 不再出现失效的 `contracts/` 前缀，或明确说明前缀由布局配置决定'
 - 'A2: VERSION.md 记录 `version_major/version_range` 项目覆盖方式与 V0 示例'

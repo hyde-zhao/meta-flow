@@ -1,11 +1,11 @@
-id: MFP-quant-contract-0002
+id: MFP-quant-lab-0002
 title: 可执行契约资产与契约层任务缺少规范位置/路径基座
-status: submitted
+status: accepted
 priority: should
 category: template
-classification: feature
+classification: requirement
 source:
-  project: quant-contract
+  project: quant-lab
   role: manager
   created_by: manager
   created_at: '2026-11-28T11:47:13.541366+00:00'
@@ -51,7 +51,7 @@ rollback: 模板/模型新增为可选声明；不改现有文档型 contract �
 privacy:
   sanitized: true
   removed: []
-source_record: null
+source_record: REQ-0002
 resolution:
   version: null
   commit: null
@@ -60,5 +60,5 @@ resolution:
   verified_at: null
   note: null
 submitted_at: '2026-11-28T12:59:40.642070+00:00'
-inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-contract/MFP-quant-contract-0002.yaml
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-lab/MFP-quant-lab-0002.yaml
 digest: sha256:f92c32c0f6894e9f764bef1458880fd1a90ec4749ab785119bd7ccad05154ddc
