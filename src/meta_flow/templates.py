@@ -1823,6 +1823,8 @@ WORKER_CLAUDE = """# Meta Flow 子项目（worker）
 ## 评审责任
 
 - 被指派 `kind: review` 时，你是独立评审者：只读、不改实现代码。
+- manager-owned `review/verify/document/decision` 卡只能由 manager 执行；worker 不得
+  `mf task start/submit` 冒充 manager。
 - 不得评审自己参与的任务；结论仅 PASS / PASS_WITH_RISK / NEEDS_REWORK / BLOCKED，PASS_WITH_RISK 写风险与接受人。
 - 按 REVIEW 模板输出发现、结论、证据。
 - 评审结论只作为 manager 决策输入，不代替 manager 验收。
