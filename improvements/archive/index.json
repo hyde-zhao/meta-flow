@@ -169,44 +169,6 @@
       "updated_at": "2026-11-30T06:26:18.094223+00:00"
     },
     {
-      "id": "MFP-0044",
-      "source_project": "meta-flow",
-      "title": "验证/评审任务证据过度碎片化：payload/输出/场景汇总三层重复，缺证据组织规范与打包提示",
-      "status": "archived",
-      "decision": "duplicate",
-      "reason": "与 MFP-0070 同题重复（2026-11-30 对账）；合并后归档，不导入为新项",
-      "target": null,
-      "resolution": {
-        "version": null,
-        "commit": null,
-        "tests": [],
-        "verified_by": null,
-        "verified_at": null,
-        "note": null
-      },
-      "archive_ref": "improvements/archive/MFP-0044.yaml",
-      "updated_at": "2026-11-30T06:26:09.457156+00:00"
-    },
-    {
-      "id": "MFP-0045",
-      "source_project": "meta-flow",
-      "title": "发布/升级流程缺真实 contract 同步门禁：1.2.3 发布后 contract 漏 skills 与 2 份新 standards，install 元数据停留 1.2.2",
-      "status": "archived",
-      "decision": "duplicate",
-      "reason": "与 MFP-0071 同题重复（2026-11-30 对账）；合并后归档，不导入为新项",
-      "target": null,
-      "resolution": {
-        "version": null,
-        "commit": null,
-        "tests": [],
-        "verified_by": null,
-        "verified_at": null,
-        "note": null
-      },
-      "archive_ref": "improvements/archive/MFP-0045.yaml",
-      "updated_at": "2026-11-30T06:26:09.588307+00:00"
-    },
-    {
       "id": "MFP-0049",
       "source_project": "meta-flow",
       "title": "manager 设计评审任务无法 start/submit（CHG-0008 角色模型与状态机不一致）",
