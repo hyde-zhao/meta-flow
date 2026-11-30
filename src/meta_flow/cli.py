@@ -637,8 +637,10 @@ def _cmd_install_claude(args: argparse.Namespace) -> int:
         init_contract=args.init_contract,
         link_mode=args.link_mode,
         force=args.force,
+        workspace_root=args.workspace_root,
+        contract_dir=args.contract_dir,
     )
-    print(f"已安装 manager 到: {result['project_dir']}")
+    print(f"已安装 {result.get('role', args.agent)} 到: {result['project_dir']}")
     print(f"agents: {', '.join(result['agents'])}")
     print(f"安装记录: {result['install_manifest']}")
     if result.get("contract"):
@@ -3103,6 +3105,8 @@ def build_parser() -> argparse.ArgumentParser:
     install_claude = install_sub.add_parser("claude", help="安装根目录 manager（可选 maintainer）")
     install_claude.add_argument("--project-dir", default=".")
     install_claude.add_argument("--agent", choices=["manager", "maintainer"], default="manager")
+    install_claude.add_argument("--workspace-root", default=None, help="maintainer 安装记录的工作区根")
+    install_claude.add_argument("--contract-dir", default=None, help="maintainer 安装记录的契约库")
     install_claude.add_argument("--init-contract", action="store_true", help="立即创建 <项目>-contract")
     install_claude.add_argument("--link-mode", choices=["auto", "symlink", "copy"], default="auto")
     install_claude.add_argument("--force", action="store_true")

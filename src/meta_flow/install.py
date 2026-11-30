@@ -489,14 +489,24 @@ def install_root(
     init_contract: bool = False,
     link_mode: str = "auto",
     force: bool = False,
+    workspace_root: str | Path | None = None,
+    contract_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """在项目根目录安装 manager（可选 maintainer）。"""
+    """在项目根目录安装 manager，或在独立目录安装 maintainer（MFP-0072 A4）。"""
     project = Path(project_dir).expanduser().resolve()
     project.mkdir(parents=True, exist_ok=True)
     global_store.bootstrap()
 
     if agent not in {"manager", "maintainer"}:
         raise InstallError("根目录只支持 --agent manager 或 --agent maintainer")
+    # MFP-0072：独立 maintainer 安装 = 显式 workspace_root 或约定目录
+    # <root>/.meta-flow/maintainer。项目根旧用法（agent=maintainer 且无
+    # workspace_root）保持 manager 根语义，仅额外安装 maintainer agents。
+    is_standalone = agent == "maintainer" and (
+        workspace_root is not None or project.parent.name == ".meta-flow"
+    )
+    if is_standalone and init_contract:
+        raise InstallError("maintainer 独立安装不支持 --init-contract")
     agents = ["manager", "maintainer", "reviewer"] if agent == "maintainer" else [
         "manager",
         "reviewer",
@@ -507,21 +517,24 @@ def install_root(
         content = _global_template(f"agents/{name}.md", getattr(templates, f"AGENT_{name.upper()}"))
         files.append(_install_file(project, Path(".claude/agents") / f"{name}.md", content, force))
 
-    manager_body = _workspace_claude_import(project) or _global_template(
-        "CLAUDE.manager.md", templates.MANAGER_CLAUDE
-    )
+    if is_standalone:
+        manager_body = _global_template("CLAUDE.maintainer.md", templates.MAINTAINER_CLAUDE)
+    else:
+        manager_body = _workspace_claude_import(project) or _global_template(
+            "CLAUDE.manager.md", templates.MANAGER_CLAUDE
+        )
     claude_path = project / CLAUDE_REL
     existed = claude_path.exists()
     current = claude_path.read_text(encoding="utf-8") if existed else ""
     claude_path.write_text(
-        _replace_managed_block(current, "manager", manager_body),
+        _replace_managed_block(current, "maintainer" if is_standalone else "manager", manager_body),
         encoding="utf-8",
     )
     files.append({"path": str(CLAUDE_REL), "digest": _digest_file(claude_path)})
 
     readme_path = project / README_REL
     readme_created = False
-    if not readme_path.exists():
+    if not is_standalone and not readme_path.exists():
         readme_path.write_text(
             _global_template("README.project.md", templates.PROJECT_README).replace(
                 "<项目名>", project.name
@@ -530,28 +543,60 @@ def install_root(
         )
         readme_created = True
 
-    settings_info, _, _ = _merge_settings(project, agents[0], force)
+    settings_info, _, _ = _merge_settings(
+        project, "maintainer" if is_standalone else "manager", force
+    )
+
+    if is_standalone:
+        from .workspace import find_workspace_root, resolve_contract
+
+        if workspace_root is not None:
+            ws = Path(workspace_root).expanduser().resolve()
+        else:
+            ws = find_workspace_root(project) or project
+        if contract_dir is not None:
+            cd: Path | None = Path(contract_dir).expanduser().resolve()
+        else:
+            try:
+                cd = resolve_contract(ws)
+            except Exception:
+                cd = None
+    else:
+        ws, cd = project, None
 
     manifest = {
         "schema": INSTALL_SCHEMA,
-        "role": "manager",
+        "role": "maintainer" if is_standalone else "manager",
         "project_dir": str(project),
-        "workspace_root": str(project),
-        "contract_dir": None,
+        "workspace_root": str(ws),
+        "contract_dir": str(cd) if cd is not None else None,
         "agents": agents,
         "tool_version": __version__,
         "template_version": global_store.load_manifest().get("template_version"),
         "installed_at": _now(),
         "files": files,
-        "claude": {"path": str(CLAUDE_REL), "managed_role": "manager"},
+        "claude": {
+            "path": str(CLAUDE_REL),
+            "managed_role": "maintainer" if is_standalone else "manager",
+        },
         "settings": settings_info,
         "readme": {"path": str(README_REL), "created": readme_created},
     }
-    manifest["gitignore"] = ensure_gitignore(project)
+    if is_standalone:
+        # 安装目录位于 <root>/.meta-flow 下，父工作区已忽略安装镜像；
+        # 不写 .gitignore，避免在元数据目录内制造额外文件（MFP-0072）。
+        manifest["gitignore"] = {
+            "path": None,
+            "updated": False,
+            "skipped": "maintainer-install",
+        }
+    else:
+        manifest["gitignore"] = ensure_gitignore(project)
     _write_manifest(project, manifest)
 
     result: dict[str, Any] = {
         "project_dir": str(project),
+        "role": "maintainer" if is_standalone else "manager",
         "agents": agents,
         "install_manifest": str(project / INSTALL_REL),
         "contract": None,

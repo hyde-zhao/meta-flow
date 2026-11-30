@@ -148,6 +148,18 @@ def detect_role(start: Path) -> tuple[str, Path | None]:
     home = global_store.global_home()
     if current == home or home in current.parents:
         return "maintainer", home
+    # MFP-0072 A4：maintainer 独立安装目录（<root>/.meta-flow/maintainer）
+    # 以自身 install.yaml role=maintainer 声明，优先于 workspace→manager 推导。
+    install = current / INSTALL_REL
+    if install.is_file():
+        try:
+            data = _load_yaml(install)
+        except WorkspaceError:
+            data = {}
+        if isinstance(data, dict) and data.get("role") == "maintainer":
+            raw_root = data.get("workspace_root")
+            root = Path(str(raw_root)).expanduser().resolve() if raw_root else current
+            return "maintainer", root
     designer = find_designer_root(current)
     if designer is not None:
         return "designer", designer
