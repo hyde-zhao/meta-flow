@@ -1,7 +1,7 @@
 id: MFP-0071
 title: 发布/升级流程缺真实 contract 同步门禁：1.2.3 发布后 contract 漏 skills 与 2 份新 standards，install
   元数据停留 1.2.2
-status: submitted
+status: accepted
 priority: must
 category: change
 classification: undecided
@@ -101,7 +101,7 @@ resolution:
   tests: []
   verified_by: null
   verified_at: null
-  note: null
+  note: R2/P4 对账：contract 已 accepted，源码 open 状态统一（2026-11-30）
 submitted_at: '2026-11-30T02:47:26.975682+00:00'
 inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0071.yaml
 digest: sha256:6698eb3d9a5f17eefafb73e430b658d39e10257ac7e1cf1fe05b9b3be3a343fc

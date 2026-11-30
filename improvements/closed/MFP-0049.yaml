@@ -1,0 +1,88 @@
+id: MFP-0049
+title: manager 设计评审任务无法 start/submit（CHG-0008 角色模型与状态机不一致）
+status: closed
+priority: must
+category: bug
+classification: bug
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-28T00:41:57.412060+00:00'
+  mf_version: 1.0.3
+  platform: linux
+  agent: manager
+problem: CHG-0008（2026-11-28 用户批准）规定设计文档/DP/SPEC 评审由 manager 执行， 实现/verify 评审才由未参与实现的独立
+  worker 执行。T048 因此由 worker 改为 owner_role=manager。但工具状态机仍把 start/submit 硬编码为仅 worker/designer：
+  manager 无法执行设计评审任务的 start/submit；`mf task accept` 又要求任务已 submitted，导致 manager-owned
+  review 任务永远停在 ready，评审产出无法进入 状态机/ledger，也无法触发 T047 的 NEEDS_REWORK 返工。MFP-0048 只覆盖
+  `mf task create` 自动 review 的角色推导与 validate，未覆盖 start/submit/accept。
+context:
+  scenario: R0-P4-T047（design，high）提交后，T048 为唯一设计评审任务。按 CHG-0008 T048 改为 owner_role=manager；manager
+    完成 review.md/review-handoff.md （verdict=NEEDS_REWORK），但无法通过 CLI 推进任务状态。
+  reproduction:
+  - '`mf task show R0-P4-T048` → status=ready, kind=review, owner_role=manager, executor_role=manager。'
+  - '`mf task start R0-P4-T048` → 错误: task start 只允许 worker/designer。'
+  - '`mf task submit R0-P4-T048` → 错误: task submit 只允许 worker/designer。'
+  - '`mf task accept R0-P4-T048 --verdict NEEDS_REWORK` → 错误: 当前状态 ready 不能 accept。'
+  - 评审文件已写入 `roadmap/R0/phases/P4/tasks/T048/review.md` 和 `review-handoff.md`，但因状态机无路径，T047
+    仍停在 submitted。
+  expected: owner_role=manager 的 review 任务支持 manager start/submit（或提供等价的 manager 设计评审执行路径）；start/submit
+    角色校验按任务 owner_role/executor_role 而非硬编码 worker/designer；`mf task accept` 能从 submitted
+    读取 review verdict 并按 NEEDS_REWORK 自动回流设计任务；全程 ledger 审计；worker-owned review 任务行为不变。MFP-0048
+    的自动建 review/validate 与 start/submit/accept 必须使用同一角色规则。
+  actual: start/submit 只允许 worker/designer；manager 无法开始/提交 owner_role=manager 的 review；accept
+    仅允许 submitted，状态无法到达；最终只能人工改 TASK.yaml 或绕过 guard，违反 CHG-0008 和审计要求。
+  evidence:
+  - 'R0-P4-T048 TASK.yaml: owner_role=manager, executor_role=manager, status=ready。'
+  - review/review-handoff 已写：verdict=NEEDS_REWORK；M1–M8。
+  - CLI 输出：task start/task submit 只允许 worker/designer；accept 要求 submitted。
+  - CHG-0008 requirements/changes/CHG-0008.md；MFP-0048 自动 review 角色。
+  affected:
+  - src/meta_flow/task.py（start_task/submit_task/accept 的角色与状态校验）
+  - src/meta_flow/cli.py（task start/submit/accept 提示与错误文案）
+  - src/meta_flow/guard.py（review 任务角色/路径提示）
+  - tests/test_task.py（manager 设计评审端到端）
+  - standards/TASK-CARD.md、ACCEPTANCE.md、ROLE-MATRIX.md、workspace CLAUDE 提示
+acceptance:
+- id: A1
+  method: automated
+  expect: owner_role=manager 的 review 任务可由 manager `mf task start` 进入 in_progress
+    并写 lease；错误角色仍拒绝。
+- id: A2
+  method: automated
+  expect: manager 可 `mf task submit` 该 review 任务到 submitted；review.md/review-handoff
+    证据校验通过。
+- id: A3
+  method: automated
+  expect: '`mf task accept` 从 submitted 读取 verdict；NEEDS_REWORK 触发被评审 design 任务的返工/next_owner，PASS/PASS_WITH_RISK
+    进入 manager 验收；不得用 CLI 参数覆盖相反 verdict。'
+- id: A4
+  method: automated
+  expect: 现有 worker-owned review（实现/verify）start/submit/accept 回归不退化；同 session/owner
+    独立性检查仍生效。
+- id: A5
+  method: artifact
+  expect: standards/agent 提示与 CHG-0008 一致：设计评审=manager，实现评审=独立 worker；MFP-0048 与本
+    MFP 的角色规则一致。
+testing_plan: 临时 workspace 创建 design 任务（high）与自动 review（owner_role=manager）： manager
+  start→submit→accept 全链路；构造 NEEDS_REWORK verdict 验证设计任务 自动返工/next_owner；负例：worker
+  以错误角色 start manager-owned review； 回归 worker-owned review 全链路与同 session/owner 拒绝。
+rollback: 仅改角色/状态校验与提示，无数据迁移；异常时回退 start/submit 角色规则并保留 人工 manager 验收，但不得要求手工改 TASK.yaml
+  或绕过 guard。
+privacy:
+  sanitized: true
+  removed: []
+source_record: BUG-0018
+resolution:
+  version: 1.2.2
+  commit: bba4e5b
+  tests:
+  - R2-P4-T002 设计评审 start/submit/accept 全链路
+  - R2-P4-T005 release 卡 manager 流转
+  verified_by: maintainer-record
+  verified_at: '2026-11-30T06:25:28.362960+00:00'
+  note: 历史回填（2026-11-30）：contract 已 resolved（1.2.2，commit bba4e5b）
+submitted_at: '2026-11-27T16:42:13.186604+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0049.yaml
+digest: sha256:503d4c2a37ce7f190f9541b1cf79fd2907e73eec11572a139b74709dd6acf33e

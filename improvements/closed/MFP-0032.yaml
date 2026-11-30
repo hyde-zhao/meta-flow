@@ -1,0 +1,69 @@
+id: MFP-0032
+title: 子项目维度的任务派发与隔离：任务卡/prompt 显式子项目与工作目录；多子项目读写/上下文隔离回归
+status: closed
+priority: should
+category: change
+classification: change
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-26T09:04:27.703485+00:00'
+  mf_version: 1.0.1
+  platform: linux
+  agent: manager
+problem: manager 派发任务时子项目维度信息不完整：`mf task create` 的 --delivery 为可选参数， 可能创建未绑定子项目的任务；任务卡、mf
+  task prompt、packet 不显示子项目名与 worker 工作目录，manager 容易只说“交付库/项目/组件”，造成路径基准歧义（2026-11-26
+  T027 启动说明 即实例）。manager agent 模板与 prompt 未要求明确“任务在哪个子项目中开展”、allowed_paths 相对哪个子项目根解析。兄弟子项目（如
+  <根>/frontend、<根>/backend）场景缺少隔离回归： 跨子项目读写、上下文预算/可读区、评审任务跨子项目等仅单子项目实证，无自动化用例。
+context:
+  scenario: 当前 workspace 仅注册一个子项目 meta-flow（worker cwd = <根>/meta-flow）；用户确认 多组件形态为兄弟子项目（<根>/frontend、<根>/backend
+    各自注册为子项目，worker 分别在各自 子项目目录工作，术语统一为“子项目”）。manager 派单与 worker 执行需要显式知道子项目与工作目录，
+    避免路径/术语歧义。
+  reproduction:
+  - 在 workspace 根执行 `mf task create --title demo --kind fix`（不传 --delivery），观察任务卡
+    是否允许无子项目绑定。
+  - 运行 `mf task show <id> --packet` 与 `mf task prompt <id>`，观察输出是否显示子项目名、 worker 工作目录与
+    allowed_paths 基准。
+  - 注册两个兄弟子项目（frontend/backend）后，验证 worker 是否可跨子项目读写、上下文预算是否 隔离、评审任务是否只读被评审子项目。
+  expected: 任务派发与执行全程显式绑定子项目：`mf task create` 强制或明确提示 delivery/子项目； 任务卡、prompt、packet
+    显示子项目名、worker 工作目录与 allowed_paths 基准；manager 模板 要求写明子项目且缺省时拒绝/警告；兄弟子项目之间读写、上下文预算/可读区、评审范围均隔离。
+  actual: 目前仅记录可选 delivery 字段；prompt/packet 无工作目录；manager 模板无子项目必填要求； 无多子项目隔离回归用例。
+  evidence:
+  - 2026-11-26 manager 回复把 worker 目录写成“交付库 meta-flow/”，用户指出应为子项目目录 （<根>/meta-flow）；术语已登记
+    TERM-003/CONV-007。
+  - '`mf task create --help` 显示 --delivery 可选；`mf task prompt R0-P4-T027` 输出不含子项目/路径。'
+  - '`mf workspace status` 子项目列表与 install.yaml project_dir 是当前唯一路径依据。'
+  affected:
+  - src/meta_flow/task.py（create/prompt/packet 渲染）
+  - src/meta_flow/cli.py（task 命令参数与帮助）
+  - src/meta_flow/guard.py（子项目作用域解析）
+  - agents/manager.md、agents/worker.md（子项目必填提示）
+  - templates/workspace 与 workspace README（术语/用法）
+acceptance:
+- 任务创建与提示显式子项目：`mf task create` 强制 delivery 或默认绑定当前子项目并提示；任务卡、 `mf task show/prompt`、packet
+  显示子项目名、worker 工作目录（project_dir）与 allowed_paths 基准；缺子项目时拒绝或显式警告。
+- manager 模板/提示词：agents/manager.md 与 `mf task prompt` 要求写明“在哪个子项目开展”； 缺子项目时拒绝派单或显式警告；文档写明兄弟子项目注册与任务卡
+  delivery 的对应关系。
+- 多子项目隔离回归：注册两个兄弟子项目测试夹具，验证 worker 跨子项目读写被拒、上下文预算/ 可读区不互相污染、评审任务只读被评审子项目、MFP/证据不跨子项目混用。
+- 术语与文档：workspace README/知识库统一“子项目”；`mf workspace add-project` 帮助说明 兄弟子项目（frontend/backend）用法与
+  worker cwd、任务卡 delivery 的关系。
+- 回归：全量 pytest、ruff、mf doctor、workspace sync --check 通过；不回归现有单子项目行为 （T017/T019/T021/T025/T027
+  已验收行为）。
+testing_plan: 单测覆盖 delivery 必填/默认、prompt/packet 渲染子项目与路径；集成测试用临时双 子项目 workspace 验证
+  guard 跨子项目拒绝、上下文隔离与评审只读范围；手测 `mf workspace add-project` 兄弟子项目注册流程。
+rollback: 参数校验/提示与文档增强，无数据迁移风险；异常时恢复 delivery 可选并保留显式警告。
+privacy:
+  sanitized: true
+  removed: []
+source_record: CHG-0007
+resolution:
+  version: 1.0.3
+  commit: null
+  tests: []
+  verified_by: maintainer-record
+  verified_at: '2026-11-30T06:25:22.196161+00:00'
+  note: 历史回填（2026-11-30）：contract 已 resolved（1.0.3，T033/T034）
+submitted_at: '2026-11-26T09:04:53.104851+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0032.yaml
+digest: sha256:8ceffc014a6c7e08f8958364231c3d810f5ef3ae2b21dfd6f4b30ca41796f575

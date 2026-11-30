@@ -1,0 +1,41 @@
+id: BUG-0020
+kind: bug
+title: 任务与状态一致性对账及自动重建
+status: open
+source_mfp: MFP-0018
+source_project: meta-flow
+acceptance:
+- id: E1
+  method: automated
+  expect: '构造不一致 state（ready 含 accepted 任务、lease 不属于 in_progress、next_owner 与 review
+    链路矛盾、source_digest 过期），`mf status`/`mf doctor`/`mf task prompt` 能列出差异并给出修复建议，不静默通过。
+
+    '
+- id: E2
+  method: automated
+  expect: '`mf state rebuild` 或 `mf task sync` 能从 TASK.yaml/ledger 重建 state；保留历史事件；重复执行幂等；ledger
+    记录重建审计；不误改 accepted/rejected 任务。
+
+    '
+- id: E3
+  method: automated
+  expect: '阶段门/批处理提交前的对账检查可执行：输出任务卡 status 与 counts/ready/submitted/rework、next_owner、lease、source_digest、ledger
+    最近事件的一致性结果；不一致时返回非零/明确 BLOCKED 提示。
+
+    '
+- id: E4
+  method: artifact
+  expect: '规范/模板明确“TASK.yaml+ledger 为真相、state 为派生快照、禁止手工编辑 state”；阶段 PLAN 含状态对账清单；guard/文档提示手工编辑风险。
+
+    '
+- id: E5
+  method: automated
+  expect: '旧任务兼容；T020 场景回归：accept 后 state 不再把任务列为 ready；全量 pytest、ruff 通过；`mf doctor`
+    无新增错误。
+
+    '
+created_at: '2026-11-30T06:25:46.775363+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

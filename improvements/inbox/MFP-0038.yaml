@@ -1,0 +1,95 @@
+id: MFP-0038
+title: 评审返工格式健壮性与自动回流触发点
+status: resolved
+priority: must
+category: bug
+classification: bug
+decision: accept
+target: R0/1.0.3
+decided_by: manager
+decided_at: '2026-11-27'
+decision_note: MFP-0037 的格式解析/自动回流触发点回归；阻塞 T035 第三轮与后续 review；并入 R0 1.0.3，维护者直接修复并临时部署；不落
+  R1。
+related_reqs:
+- REQ-0005
+- REQ-0006
+related_tasks:
+- R0-P4-T035
+- R0-P4-T036
+source:
+  project: meta-flow
+  role: worker
+  created_by: worker
+  created_at: '2026-11-27T07:41:24.332672+00:00'
+  mf_version: 1.0.2
+  platform: linux
+  agent: worker
+problem: '真实 review-handoff 的常见格式会导致返工门误判：rework_scope 使用 Markdown
+
+  粗体（`- rework_scope: **in-scope**`）时被解析为“未声明”；必须整改项用
+
+  `### R4（in-scope）...`（全角括号、标题无空格）时未被识别。此外自动回流只在
+
+  manager 执行 `mf task accept <review> --verdict NEEDS_REWORK` 时触发，manager
+
+  缺席时返工被阻塞；T035 第三轮因此只能走兼容 reject 路径。
+
+  '
+context:
+  scenario: T036 第三轮 review 结论 NEEDS_REWORK，T035 处于 submitted；review-handoff 使用 粗体
+    scope 与全角括号小节整改项；accept 后工具未自动回流，worker 无法直接 mf task rework，最后 manager 用 reject
+    兼容路径退回。
+  reproduction:
+  - 'review-handoff 写 `- rework_scope: **in-scope**` 与 `### R4（in-scope）拦截模块形式`；`mf
+    task accept R0-P4-T036 --verdict NEEDS_REWORK` 输出“整改项未声明全部在原 acceptance/scope
+    内”。'
+  - T036 缺 rework_summary（新规则前提交），accept 时按设计不自动回流。
+  - manager 未及时 accept 时，worker 无法开始返工（submitted 不允许 mf task rework）。
+  expected: "- 粗体/下划线/反引号包裹的 rework_scope、rework_requires、整改项 ID 均正确解析；\n- 小节标题支持全角括号、无空格（`###\
+    \ R4（in-scope）...`）；\n- 自动回流触发点明确：review submit 即回流，或文档化 manager accept 为机械确认，\n\
+    \  并给出 manager 缺席时的可行路径；\n- 项目 contract 模板同步 rework_summary 字段；\n- 测试覆盖真实 handoff\
+    \ 样例；旧 handoff 兼容路径保留。\n"
+  actual: '- REWORK_SCOPE_RE 枚举值不接受 **粗体**，scope=None；
+
+    - `_REWORK_HEADING_RE` 取第一个词并要求分隔符，`R4（` 全角括号不匹配；
+
+    - 触发点在 accept；T036 实例未自动回流，T035 由兼容 reject 退回；
+
+    - 项目 contract 模板同步未验证。
+
+    '
+  evidence:
+  - meta-flow-contract/roadmap/R0/phases/P4/tasks/T036/review-handoff.md（粗体 scope、全角小节）
+  - state/ledger.ndjson task.rework.decision_required（T035/T036）
+  - commit d61ab6a（MFP-0037 实现）、59456dd、977e0fd
+  - T035 当前 rejected（兼容路径退回）
+  affected:
+  - src/meta_flow/task.py（_read_rework_scope / _read_rework_summary / _rework_plan）
+  - templates/REVIEW.md、REVIEW-HANDOFF.md、standards/TASK-CARD.md、VERIFICATION.md
+  - 评审/返工 prompt 与 state next_action
+acceptance:
+- 粗体 rework_scope/rework_requires 与全角/无空格小节标题（R4/M1a/BUG-0018）被正确解析，T036 样例回归 auto=True（补齐
+  summary）。
+- 自动回流触发点明确并实现/文档化：review submit 即回流，或 manager accept 为机械确认且缺席路径可用；不把 manager 裁决藏进流程。
+- 项目 contract 模板同步 rework_summary；旧 handoff 缺字段时给出补齐提示且不自动回流。
+- 负向：PASS/PASS_WITH_RISK/BLOCKED 不触发；范围外 needs 标注不阻塞；worker 不能编辑 submitted。
+- 回归：全量 pytest、ruff、mf doctor、T035/T036 夹具。
+testing_plan: 解析单测（粗体/全角/无空格/表格/列表）；T036 handoff 夹具；review submit/accept 集成；项目模板 doctor/sync
+  检查；真实 hook smoke。
+rollback: 保留兼容 reject + worker rework 路径；解析器改动可回退；不改变评审结论语义。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: 1.0.3
+  commit: 0ca9f4a
+  tests:
+  - tests/test_task.py
+  - full pytest 268 passed/1 xfailed
+  verified_by: manager
+  verified_at: '2026-11-27'
+  note: 粗体/全角/无空格小节/表格解析；review submit NEEDS_REWORK 即回流；rework_summary 强制；MF_LEGACY_REWORK=1
+    回退。
+imported_from: /home/hyde/projects/meta-flow/meta-flow/.meta-flow/improvements/MFP-0015.yaml
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0038.yaml

@@ -1,4 +1,4 @@
-id: MFP-0042
+id: MFP-0073
 title: install_root 未记录 workspace contract_dir，mf upgrade 会覆盖 CLAUDE.md 工作区导入
 status: submitted
 priority: should
@@ -98,5 +98,6 @@ resolution:
   verified_at: null
   note: null
 submitted_at: '2026-11-30T01:19:32.409209+00:00'
-inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0042.yaml
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0073.yaml
 digest: sha256:674db306f36dc0536c939d910626d39dc14b44af83a7d8d5492329371e3d71c6
+imported_from: /home/hyde/projects/meta-flow/meta-flow/improvements/inbox/MFP-0073.yaml

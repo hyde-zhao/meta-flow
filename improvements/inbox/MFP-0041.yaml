@@ -1,0 +1,118 @@
+id: MFP-0041
+title: T035 多轮返工复盘：安全任务威胁模型、锚点 API 与负向矩阵改进
+status: resolved
+priority: must
+category: change
+classification: change
+decision: accept（拆分）
+target: R0/1.0.3（A1/A3/A4/A5/A6）；R1/1.1.x（A2 残余）
+decided_by: manager
+decided_at: '2026-11-27'
+decision_note: 复盘结论纳入当前版本作为安全任务/返工流程基线：A1 安全卡信任边界/不可防范围/风险接受人、A3 入口×变形×shell×环境负向矩阵、A4
+  一任务一 commit/语义冻结、A5 工具缺口闭环/降级、A6 连续两轮同类绕过暂停回设计——均落 R0/1.0.3。A2 的不可伪造宿主凭据/OS 隔离/威胁模型定稿落
+  R1/1.1.x；当前 R0 保留静态 guard + 会话绑定并明确不可防边界（BUG-0018 跟踪）。
+related_reqs:
+- REQ-0005
+- REQ-0006
+- REQ-0007
+- REQ-0023
+related_tasks:
+- R0-P4-T035
+- R0-P4-T036
+source:
+  project: meta-flow
+  role: worker
+  created_by: worker
+  created_at: '2026-11-27T10:05:00+00:00'
+  mf_version: 1.0.2
+  platform: linux
+  agent: worker
+problem: "R0-P4-T035（WP-F1 designer/角色锚定，XL/high）经历 1 次初始提交 + 3 轮返工， 连续 3 次 NEEDS_REWORK；功能主线（designer/DP/owner_role/executor_role）首轮基本通过，\
+  \ 返工几乎全部集中在“角色锚点 + guard fail_closed”同一安全机制： 初始（M1a 嵌套/cd session-start、M1b 锚点写入来源、M2\
+  \ 多会话覆盖）→ 第二轮（R1 write_anchor user-tty 缺 TTY、R3 负向用例、R2 真实 sid 范围外）→ 第三轮（R4 python\
+  \ -m/subprocess 列表 hook、R5 拼接函数名）。 根因不是单点代码错误，而是： 1) 设计/威胁模型未定义（静态 guard 防什么、user-tty\
+  \ 会话作用域、TTY 校验层级、\n   `fail_closed` 是否包含同用户任意代码）；任务卡 security 块承诺超出工具能力；\n2) worker\
+  \ 实现按字符串/可执行名而非能力入口设计，TTY 校验放错层，负向测试按示例\n   而非攻击面枚举，首轮即宣称 fail_closed；\n3) 工具缺口（MFP-0011\
+  \ must_read 错配、MFP-0012 读预算/expand 无分段、MFP-0013\n   workspace check 角色、MFP-0014\
+  \ review packet 预算、MFP-0037 自动回流未上线/\n   user-tty 全局锚点、mf role --json 序列化）放大返工与人工中断；\n\
+  4) 流程/仓库卫生（任务代码与他人的 MFP-0037 修复混合提交、返工门与角色锚点在任务\n   期间变化、锚点遗留导致会话被锁）造成非代码返工。"
+context:
+  scenario: R0-P4-T035 实现 designer 角色、工作区权限、DP 模板、owner_role/executor_role 与 T033
+    A1 角色锚定；review R0-P4-T036 连续三轮 NEEDS_REWORK，第四轮返工已提交待复审。
+  reproduction:
+  - 初始 review：`cd <contract> && mf hook session-start` 放行；roles.session_start/write_anchor
+    可被直接调用写锚点；单文件 session-role.yaml 被多会话互相覆盖。
+  - 第二轮：`python -c "from meta_flow import roles as r; r.write_anchor(...source=user-tty)"`
+    非 TTY 可写；缺真实 sid/变形/user-tty 非 TTY 用例；R2 真实 CLAUDE_CODE_SESSION_ID 提权。
+  - 第三轮：`python -m meta_flow.cli hook session-start`、`sh -c ...`、 subprocess.run(['mf','hook','session-start'])
+    放行；getattr(r,'session_'+'start') 放行。
+  - 工具：mf task show <review> --packet 因 17 输入 > 默认 10 失败；must_read 契约输入被 _find_input
+    错配；worker 64KB 读预算无法 Read/Edit 大文件；worker 无法执行 mf workspace sync --check；user-tty
+    锚点遗留 maintainer 覆盖会话。
+  expected: 1) 安全类任务在实现前由 manager/designer 明确信任边界与攻击者能力； `fail_closed` 只用于可证明范围，不可防范围写入
+    security/INV 并给出风险接受人。 2) 认证/锚点类写入不暴露公共 API；TTY/来源校验在最低层强制；user-tty 只影响 指定会话或下一次
+    SessionStart；SessionStart 使用不可伪造宿主凭据或独立进程/OS 隔离。 3) 负向测试按“入口 × 变形 × shell × 环境”矩阵枚举，安全任务验收给具体命令。
+    4) 任务代码原子提交，不与 MFP/其他任务混合；任务期间冻结返工门/锚点语义变更。 5) 工具缺口（MFP-0011/0012/0013/0014、自动回流、user-tty
+    作用域、role --json） 在下一安全任务前闭环或有明确降级说明。
+  actual: 前三轮 review 分别发现 M1a/M1b/M2、R1/R3/R2、R4/R5；第四轮 R4/R5 已修复， R2 作为范围外威胁模型边界保留
+    xfail + CHG/BUG 跟踪。功能 A1–A4 首轮基本通过， 返工成本集中在同一安全机制与测试补课；期间因 MFP-0037 修复混合提交、user-tty
+    锚点遗留、manager 机械退回/接受等流程节点产生额外人工中断。
+  evidence:
+  - T036 review 1/2/3：M1a/M1b/M2；R1/R3/R2；R4/R5（roadmap/R0/phases/P4/tasks/T036/review*.md）
+  - T035 dev-record/handoff：四轮整改与 238 passed/1 xfailed（R2 范围外）证据
+  - MFP-0011 must_read 错配；MFP-0012 64KB 读预算；MFP-0013 workspace check 角色； MFP-0014
+    review packet 预算；MFP-0037 auto-route
+  - d61ab6a 将 T035 未提交改动与 MFP-0037 混合提交；59456dd 修复 mf role --json 序列化
+  - user-tty 锚点（role=maintainer，2026-11-27T07:03Z）遗留覆盖 worker 会话，需人工复位
+  affected:
+  - manager：任务卡 security/A7/A5、review 任务预算、返工门与流程冻结
+  - designer：ADR-007/SPEC-T033 R1 锚点/威胁模型/会话语义
+  - worker：实现与负向测试策略、fail_closed 边界表述
+  - maintainer：guard/packet/角色工具、自动回流、user-tty 作用域、仓库提交卫生
+  - reviewer：攻击面枚举与“连续同类问题升级到设计评审”机制
+acceptance:
+- id: A1
+  method: artifact
+  expect: 安全类任务卡必须含信任边界/攻击者能力/不可防范围与风险接受人；`fail_closed` 仅用于可证明范围；manager/designer
+    在实现前确认（模板/standards 更新并提供示例）。
+- id: A2
+  method: automated
+  expect: 角色锚点写入 API 不对外暴露；TTY/session/来源校验在最低层强制；user-tty 只影响指定会话或下一次 SessionStart；SessionStart
+    使用不可伪造凭据或独立进程/OS 隔离 （或明确文档化威胁模型边界）；负向用例覆盖 module/subprocess/list/alias/importlib/
+    getattr/字符串拼接/cd/嵌套 shell/环境变量/session_id。
+- id: A3
+  method: automated
+  expect: 新增“入口 × 变形 × shell × 环境”负向矩阵测试模板/用例生成指南；安全任务 验收给出具体命令与期望，不只给 N1–N6 高层条目。
+- id: A4
+  method: automated
+  expect: 任务代码原子提交（一任务一 commit），不得与他人的 MFP/BUG 修复混合；任务 期间返工门/锚点语义变更走 CHG 并重新基线；review/submit
+    记录拆分提交证据。
+- id: A5
+  method: automated
+  expect: 工具缺口闭环或降级：MFP-0011 must_read 直接路径、MFP-0012 expand 分段/任务 预算、MFP-0013 worker
+    只读 workspace check 或 A5 命令分离、MFP-0014 review packet 预算、NEEDS_REWORK 无需 manager
+    手动 accept 的自动回流、user-tty 过期/会话绑定。
+- id: A6
+  method: artifact
+  expect: 连续两轮同类安全绕过时暂停实现，回到设计/威胁模型评审并记录决策；review handoff 的 next/rework_scope/rework_requires
+    与实际工具状态一致。
+testing_plan: 在临时 workspace 构造安全任务：验证任务卡模板缺信任边界时 validate/doctor 告警； 锚点 API 非 TTY/伪造
+  session/user-tty 作用域负向矩阵；任务提交拆分 commit 检查； review NEEDS_REWORK 自动回流无需 manager accept；packet
+  must_read 子目录直接路径； expand 分段；review packet 预算推导；workspace check 只读豁免或 A5 分角色命令。
+rollback: 回退模板/流程校验与锚点 API 收口；保留现有静态 guard 作为误操作防护层， 明确文档化“不防同用户任意代码”的边界。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: 1.0.3
+  commit: 52abe4e
+  tests:
+  - tests/test_security_card.py
+  - tests/test_designer_role.py
+  verified_by: manager
+  verified_at: '2026-11-27'
+  note: R0 子集 A1/A3/A4/A5/A6 resolved；A5 工具缺口复核 1.0.2 已实现；A2 不可伪造凭据/OS 隔离/威胁模型定稿归
+    R1/1.1.x；连续两轮同类绕过暂停与一任务一 commit 已入规范。
+imported_from: /home/hyde/projects/meta-flow/meta-flow/.meta-flow/improvements/MFP-0018.yaml
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0041.yaml

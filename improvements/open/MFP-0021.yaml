@@ -1,0 +1,60 @@
+id: MFP-0021
+title: guard 拦截 mf context expand 受控补读通道并误判 2>&1 为写入
+status: accepted
+priority: should
+category: feature
+classification: undecided
+source:
+  project: meta-flow
+  role: worker
+  created_by: worker
+  created_at: '2026-11-26T02:54:54.423906+00:00'
+  mf_version: 0.1.1
+  platform: linux
+  agent: worker
+problem: guard 的 Bash 路径策略把 `mf context expand <path> --reason packet_missing` 中的目标文件当作普通
+  read_like 检查，超过 64KB 直接 deny；同时 `2>&1` 等重定向目标被解析为写入路径，导致合法命令被拒。 worker 因此无法使用官方建议的受控补读通道读取超预算的
+  allowed_paths 文件。
+context:
+  scenario: R0-P4-T021 worker 需要读 allowed_paths 内 src/meta_flow/cli.py（约 79KB）、src/meta_flow/task.py
+    （超 64KB）与 tests/test_task.py；Read 工具按 64KB 预算拒绝并提示 mf context expand，但 expand
+    命令本身 在 Bash hook 被同一预算拦截。
+  reproduction:
+  - 在 allowed_paths 含 src/meta_flow/cli.py 的 worker 任务中 Read cli.py，被拒并提示 mf context
+    expand。
+  - 执行 mf context expand --reason packet_missing src/meta_flow/cli.py，被 Bash hook
+    以“cli.py 超过 worker 读预算 65536B”拒绝。
+  - 执行含 2>&1 的只读命令（如 mf bootstrap --help 2>&1），被判定写入路径 "2>&1" 并拒绝。
+  expected: guard 对 mf context show/expand 命令放行（由 expand 自身执行授权与 READ-LOG），或对 2>&1、>/dev/null
+    等重定向语法不解析为路径；超预算 allowed_paths 文件可通过受控通道读取。
+  actual: 两条命令均被 deny；worker 只能改用 CLI 行为探测替代源码阅读，增加返工/遗漏风险。
+  evidence:
+  - 'PreToolUse:Bash hook error: cli.py 超过 worker 读预算 65536B；请用 mf context expand
+    <path> --reason packet_missing'
+  - 'PreToolUse:Bash hook error: worker Bash 写入不在任务 allowed_paths 内: 2>&1'
+  affected:
+  - src/meta_flow/guard.py（_bash_extract/_bash_read_like/_bash_write_heuristic）
+  - 所有 allowed_paths 含超过读预算文件的 worker 任务
+acceptance:
+- 在 worker 任务内执行 mf context expand <allowed_paths 大文件> --reason packet_missing 成功，输出内容并写入
+  READ-LOG。
+- 含 2>&1 的只读命令不再被误判为写入；重定向到 /dev/null 等安全目标有明确策略与回归。
+- tests/test_guard.py 增加两条负向/正向用例（expand 放行并审计；2>&1 不误判）。
+testing_plan: 在 tests/test_guard.py 增加：expand 命令在超预算 allowed 文件上放行并审计；`git status
+  2>&1` 类命令不因 2>&1 被拒。
+rollback: 回退 guard.py 与对应测试。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+imported_from: /tmp/MFP-0021.yaml
+submitted_at: '2026-11-26T03:42:35.293938+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0021.yaml
+digest: sha256:961e7b41f2f8779d9df3b9106540a4d1eabe6455c5b90c3c7a77b1362835e913

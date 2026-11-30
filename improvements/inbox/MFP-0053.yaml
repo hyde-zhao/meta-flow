@@ -1,0 +1,58 @@
+id: MFP-0053
+title: MFP 导入/提交残余硬化：workspace project_id 校验 / symlink 拒绝原子性 / Unicode id ASCII 化
+status: submitted
+priority: should
+category: bug
+classification: bug
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-28T09:14:00+00:00'
+  mf_version: 1.0.3
+  platform: linux
+  agent: manager
+problem: T010/T011 修复与 T008 Round 2 复验关闭了 MFP 内容 id/ref 路径穿越（F1/BUG-0001），但仍有三个非阻塞残余：
+  ① `submit_improvement` 未校验 MFP 的 workspace `project_id`，生产项目可提交与来源不一致的 MFP（跨项目/伪造来源）；
+  ② symlink 目标被拒绝前，可能在 `improvements/` 内产生部分写入（失败原子性）； ③ Unicode 数字形式 id 仍可进入 `improvements/open`（路径安全但未
+  ASCII 规范化/白名单化）。 T009 验证评审将三项归为后续硬化（MFP-0053），不阻塞 R1-P1 验收。
+context:
+  scenario: T008 Round 2（PASS_WITH_RISK）与 T011 独立评审（PASS）记录：F1 路径穿越已由 T010 修复；上述三项为范围外
+    观察，建议单独立项。T009 已接受风险并登记本 MFP。
+  reproduction:
+  - '`submit_improvement` 接收 workspace `project_id` 与 MFP `source.project` 不一致的输入，未见校验/拒绝。'
+  - symlink 目标拒绝场景：目标文件未被覆盖，但拒绝前可能在 `improvements/` 内留下部分写入（T011 §4.2）。
+  - Unicode 数字 id（如全角数字）可通过 `_safe_mfp_id` 白名单并进入 `improvements/open`（路径仍在界内）。
+  expected: ① MFP 提交/导入校验 workspace `project_id` 与来源一致（或不一致显式拒绝/需授权）； ② 拒绝路径不做部分写入：先校验后写，或临时文件/原子
+    rename，失败回滚； ③ id 规范 ASCII/白名单化（或在文档明确 Unicode 允许且路径安全），负例测试覆盖。
+  actual: 三项均未实现；路径穿越主风险已关闭，残余为来源完整性/失败原子性/规范化问题。
+  evidence:
+  - T011 review.md §4.2（非阻塞观察）；T011 review-handoff。
+  - T008 handoff Round 2 / dev-record；T010 evidence/n14-postfix-probe.txt（主修复证据）。
+  - T009 review-handoff R4（本 MFP 登记）。
+  affected:
+  - src/meta_flow/improve.py（submit_improvement/source_import/source_update）
+  - tests/test_improve.py
+  - workspace project_id 元数据校验路径
+acceptance:
+- workspace/project_id 与 MFP 来源不一致时拒绝或显式授权；正例（一致）不回归。
+- symlink/非法目标拒绝路径不产生部分写入；原子性/回滚测试通过。
+- id 规范化（ASCII 白名单或明确文档化允许 Unicode 且路径安全）；负例覆盖。
+- 回归 pytest/ruff/doctor；不改变合法 MFP 提交/导入/更新行为。
+testing_plan: 单测 project_id 不一致/一致；symlink 拒绝前后目录快照（无部分写入）；Unicode/全角 id 拒绝或规范化；回归
+  test_improve 与全量 pytest；CLI 端到端。
+rollback: 仅校验/写入顺序调整，无数据迁移；异常可回退到 T010 已验收行为（路径穿越主防护保留）。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-30T05:50:11.072647+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0053.yaml
+digest: sha256:e361745cb294c6f2d1d190cb51ab2dab35c0ba916c715725809a180185f38141

@@ -1,0 +1,15 @@
+id: BUG-0021
+kind: bug
+title: task 提交快照把 gitignored 构建产物判为越界，阻塞 worker 提交
+status: open
+source_mfp: MFP-0030
+source_project: meta-flow
+acceptance:
+- task submit 的越界检查排除 .gitignore 忽略路径与 task start 前已存在的未跟踪文件；回归用例覆盖构建产物存在时提交成功。
+- worker 可用受控方式清理自己产生的构建产物（或 dev install 不污染源码树）。
+- 本地副本 .meta-flow/dev-records|handoffs 按 packet 声明可写，或 packet 移除该声明并文档说明。
+created_at: '2026-11-30T06:25:48.043732+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

@@ -1,0 +1,19 @@
+id: BUG-0016
+kind: bug
+title: manager 会话 cwd 漂移到交付库后角色误判为 worker，且无受控恢复通道
+status: done
+source_mfp: MFP-0031
+source_project: meta-flow
+acceptance:
+- 角色判定以显式会话角色/工作区根为准（install.yaml、MF_ROLE 或等价锚点）；manager 会话在交付库 cwd 下 `mf role` 仍为
+  manager，contract 读取不被误拦。
+- 提供受控恢复通道（如 `mf role --as manager`、`mf workspace cd` 或等价命令），并在 guard 拒绝提示中 给出可执行的自救命令。
+- 绝对路径 `cd <workspace>` / `cd <contract>` 在 manager 会话下不再被误判为越界写入。
+- 回归用例覆盖：manager cwd 为根/contract/交付库三处 × 显式/未显式角色；/clear 或新会话不残留交付库 cwd（或启动时重置并提示）。
+- 文档/模板更新：agent 安装说明写明会话角色锚定方式与恢复命令。
+created_at: '2026-11-30T06:25:16.476877+00:00'
+resolution:
+  version: 1.0.3
+  commit: null
+  note: 历史回填（2026-11-30）：contract 已 resolved（1.0.3，T033/T034 PASS_WITH_RISK），源码队列补录
+    closed 记录

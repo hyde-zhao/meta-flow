@@ -1,0 +1,62 @@
+id: MFP-0048
+title: review 任务自动创建/校验未按被评审对象设置角色（设计 review 误为 worker）
+status: submitted
+priority: should
+category: bug
+classification: bug
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-27T16:35:16.089738+00:00'
+  mf_version: 1.0.3
+  platform: linux
+  agent: manager
+problem: mf task create 自动创建 review 任务时默认 owner_role/executor_role=worker；即使被评审任务是
+  kind=design，也会生成 worker 设计评审任务。T048 因此被创建为 worker，manager 手工改为 manager。工具没有按被评审对象
+  kind 推导评审角色，也没有 validate 拒绝错配；agent/template 文案仍暗示 review=worker。
+context:
+  scenario: R0-P4-T047 合并设计（kind=design）用 mf task create 创建并自动生成 T048 review；T048
+    owner_role/executor_role=worker。用户 2026-11-28 澄清：设计文档/规格评审主体是 manager；实现评审才是 worker；验收与评审可同角色。
+  reproduction:
+  - 创建 kind=design 任务（risk=high），工具自动创建 review 任务。
+  - 检查 review 任务 owner_role/executor_role：为 worker，与设计评审主体 manager 不符。
+  - 手工把 T048 改为 manager 后 mf task validate OK；说明工具缺少自动推导与校验。
+  expected: 自动 review 任务按目标任务 kind 设置角色：design→manager；implement/fix/document/verify→worker；mf
+    task validate 拒绝错配；prompt/packet 显示正确责任主体；agent/template 文档说明“设计 review=manager，实现
+    review=workers；验收与评审可同角色但评审者非作者”。
+  actual: review 任务默认 worker；设计 review 需 manager 手工改卡；validate 不报错；模板/agent 提示“review
+    由 worker”。
+  evidence:
+  - T048 TASK.yaml 原 owner_role/executor_role=worker，后改为 manager。
+  - 用户 2026-11-28 澄清与 CHG-0008。
+  - mf task create --help 无 review 角色推导参数。
+  affected:
+  - src/meta_flow/task.py（自动 review 创建/validate）
+  - src/meta_flow/cli.py（task create/validate/prompt）
+  - src/meta_flow/templates.py / agents templates（review 角色文案）
+  - standards/TASK-CARD.md、ACCEPTANCE.md、ROLE-MATRIX.md
+acceptance:
+- 自动 review 任务按 target kind 设置 owner_role/executor_role：design → manager；implement/fix/document/verify
+  → worker；review → manager（或明确规则）。
+- mf task validate 拒绝设计 review 为 worker、实现 review 为 manager 等错配；错误提示说明按对象定角色。
+- mf task prompt/packet 显示正确责任主体；模板/agents 文案同步“设计 review=manager，实现 review=worker；验收与评审可同角色但评审者非作者”。
+- 测试覆盖 design review manager、implement review worker、错配拒绝、显式覆盖（如 manager 要求独立 worker
+  复核实现）路径。
+testing_plan: 构造 kind=design/implement 任务并自动创建 review，断言 owner_role/executor_role；构造错配
+  review 卡，断言 validate 失败；检查 prompt/packet/模板一致性；回归 T048 场景。
+rollback: 仅新增角色推导/校验，无数据迁移；异常时可退回手工指定角色，但 validate 仍提示错配，不默认放行。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-30T05:50:10.587515+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0048.yaml
+digest: sha256:a32e6fb4347a5284f43e78accfeba10c796558e1ad9ebb6b3f540725546ed7f7

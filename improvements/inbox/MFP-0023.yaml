@@ -1,0 +1,59 @@
+id: MFP-0023
+title: guard Bash 将子命令/测试文件/bundle 目录 mkdir 误判为越界写入
+status: submitted
+priority: should
+category: feature
+classification: undecided
+source:
+  project: meta-flow
+  role: worker
+  created_by: worker
+  created_at: '2026-11-26T03:35:20.890744+00:00'
+  mf_version: 0.1.1
+  platform: linux
+  agent: worker
+problem: guard 的 Bash 路径启发式把非路径/只读词元 判为越界写入：mf 子命令名（worker/claude）、 pytest 测试文件参数、活动任务
+  bundle 的 evidence 目录 mkdir 均被拒绝，worker 验证命令不可直接 执行。（2>&1 与 expand 通道问题已在本地 MFP-0004
+  记录，本条为其补充场景。）
+context:
+  scenario: R0-P4-T014 worker 在交付库执行 L1 验证命令（CLI 帮助、分域 pytest、bundle evidence 目录创建），被
+    guard 以写入越界为由拒绝，只能用替代手段（Write 工具、无参数全量 pytest、-k 过滤）完成。
+  reproduction:
+  - 'mf install worker --help → “worker Bash 写入不在任务 allowed_paths 内: worker”'
+  - 'mf install claude --help → “worker Bash 写入不在任务 allowed_paths 内: claude”'
+  - '.venv/bin/python -m pytest -q tests/test_cli.py tests/test_install.py → “写入不在任务
+    allowed_paths 内: tests/test_cli.py”'
+  - 'mkdir -p <contract>/roadmap/R0/phases/P4/tasks/T014/evidence → “worker Bash 只能写任务
+    bundle 流程文件: roadmap/R0/phases/P4/tasks/T014/evidence”（按提示本应放行却拒绝）'
+  expected: 帮助类命令与 mf 子命令词元 不参与路径检查；pytest 目标文件识别为读；活动任务 bundle 的 evidence/ 目录 mkdir
+    放行（与 deny 文案的合法通道一致）；或给出可执行的替代指引。
+  actual: 命令被拒；验证者需绕道（Write 工具写证据、全量 pytest、-k 过滤），增加验证成本与 漏检风险。
+  evidence:
+  - 'PreToolUse:Bash hook error: worker Bash 写入不在任务 allowed_paths 内: worker'
+  - 'PreToolUse:Bash hook error: worker Bash 写入不在任务 allowed_paths 内: tests/test_cli.py'
+  - 'PreToolUse:Bash hook error: worker Bash 只能写任务 bundle 流程文件: roadmap/R0/phases/P4/tasks/T014/evidence'
+  affected:
+  - src/meta_flow/guard.py（Bash 路径提取与写判定）
+  - 所有 worker 验证/测试/CLI smoke 操作
+acceptance:
+- 上述 4 条复现命令得到放行或明确的可执行替代提示；帮助/只读命令不因裸参数被拒。
+- 活动任务 bundle 流程目录的 mkdir/写操作与 deny 文案一致地放行。
+- tests/test_guard.py 增加子命令参数、pytest 目标、bundle mkdir 用例。
+testing_plan: 在 tests/test_guard.py 增加用例：mf 子命令帮助、pytest 文件参数、bundle evidence mkdir
+  均不触发写拒绝；越界写仍然拒绝。
+rollback: 回退 guard.py 与对应测试。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+imported_from: /tmp/MFP-0023.yaml
+submitted_at: '2026-11-26T03:42:35.524632+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0023.yaml
+digest: sha256:93cad17d5196738f222d8235101f9ccbe5614f72983ae0457d14d1a57533df34

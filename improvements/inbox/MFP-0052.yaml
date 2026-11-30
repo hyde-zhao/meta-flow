@@ -1,0 +1,70 @@
+id: MFP-0052
+title: 外部动作授权门静态解析可被 launcher 包装绕过（sudo/env/command/nohup/time/nice/stdbuf/xargs/setsid）
+status: submitted
+priority: should
+category: bug
+classification: bug
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-28T08:23:26.914803+00:00'
+  mf_version: 1.0.3
+  platform: linux
+  agent: manager
+problem: T006 外部动作授权门（guard._external_action / pretool_decision）对直接形式已能 deny：`git
+  push`、`git -C . push`、 `git -c k=v push`、`bash -c 'git push'`、`python -m pip install`、`uvx`、`pipx`、`nc`、`telnet`；但
+  launcher 包装仍返回 allow：`sudo -E git push`、`env -i git push`、`command -p git push`、`nohup
+  -- git push`、`time -p git push`、`nice -n 10 git push`、`stdbuf -oL git push`、`xargs
+  git push`、`setsid git push`（及未知 launcher 选项/值）。maintainer AI 会话因此可在无用户授权下执行 push/tag/网络/安装，违反用户决策
+  1A“外部动作提醒+ 显式授权”的预期。属设计已声明的静态 guard vs 同用户任意代码残余，但不在 T006 uncovered 枚举内；R1 由 manager
+  接受风险并跟踪硬化（T007 Round2 PASS_WITH_RISK R1）。
+context:
+  scenario: T007 Round 2 对 T006 外部动作门做函数级与 temp-workspace 端到端探针：直接向量 deny、指定绕过形式已修，但
+    launcher 包装形式端到端仍 allow。T006 验收（PASS_WITH_RISK）接受该残余，T008 V5 记录边界，MFP 跟踪后续硬化。
+  reproduction:
+  - '`guard._external_action([''sudo'',''-E'',''git'',''push''])` → 未识别/allow（预期 deny）'
+  - temp workspace `pretool_decision`：`sudo -E git push` / `env -i git push` / `command
+    -p git push` / `nohup -- git push` / `time -p git push` / `nice -n 10 git push`
+    / `stdbuf -oL git push` / `xargs git push` / `setsid git push` → allow
+  - 对照：`git push`、`git -C . push`、`git -c k=v push`、`bash -c 'git push'`、`python -m
+    pip install` → deny；授权后 allow
+  expected: 外部动作解析对常见 launcher 包装保持 deny/fail-closed：识别并跳过 launcher 及其选项/值（sudo/env/command/nohup/
+    time/nice/stdbuf/xargs/setsid/timeout 等）后解析真实命令；未知 launcher 或无法解析时 fail-closed（deny
+    或要求显式 授权），不静默 allow；覆盖 nested/`--`/`-n`/`-p`/env assignment 等变体；测试含正/负矩阵，授权后仍
+    allow。
+  actual: launcher 包装在 temp workspace 端到端 allow；maintainer 会话可绕过用户授权执行 push/tag/网络/安装。直接形式与
+    指定绕过形式（git -C/-c、bash -c、python -m pip、uvx/pipx、nc/telnet）已 deny。
+  evidence:
+  - T007 review.md §4 R1；review-handoff R1（PASS_WITH_RISK，风险接受人 manager）
+  - T006 evidence/diff.patch 中 guard._external_action 静态解析实现；探针输出（launcher allow /
+    direct deny）
+  - T006 TASK.yaml security.uncovered 已枚举该残余；T008 V5 记录边界
+  affected:
+  - src/meta_flow/guard.py（_external_action / 命令解析）
+  - tests/test_guard.py、tests/test_r1_flow.py（负向矩阵）
+  - 外部动作授权提示与 doctor/security-preflight 文档
+acceptance:
+- launcher 包装（至少 sudo/env/command/nohup/time/nice/stdbuf/xargs/setsid/timeout）解析后仍
+  deny 未授权外部动作；授权后 allow。
+- 未知/不可解析 launcher 一律 fail-closed（deny 或要求显式授权），不静默 allow。
+- 负向矩阵覆盖选项/值、`--`、嵌套、env 赋值、xargs 组合；正例（只读命令）不误杀或明确 fail-closed 口径。
+- 测试通过；T008 V5 或后续回归引用该矩阵。
+testing_plan: 单测 _external_action launcher 矩阵（选项/值/--/嵌套/env/xargs）；temp workspace
+  pretool_decision E2E；回归直接 形式 deny 与授权后 allow；只读命令（pip list/poetry --version/conda
+  info）不误杀或明确 fail-closed 口径。
+rollback: 仅改解析与测试；异常可回退到 T006 已验收的直接形式 + 已声明静态 guard 边界（风险接受记录保留）；MFP 状态与 T008 证据同步。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-30T05:50:10.954200+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0052.yaml
+digest: sha256:aa6e96c90d3d808a9a8794dc215284ea95ca6669b7d896e81bcd79307e6b3e06

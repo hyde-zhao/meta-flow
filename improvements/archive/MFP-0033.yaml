@@ -1,0 +1,74 @@
+id: MFP-0033
+title: 安全类任务的验收与自验基线：威胁模型 + 白名单豁免负向矩阵 + fail-closed
+status: archived
+priority: must
+category: change
+classification: change
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-26T09:35:51.326216+00:00'
+  mf_version: 1.0.1
+  platform: linux
+  agent: manager
+problem: BUG-0017 复盘暴露的是体系性缺口，而不只是单次实现错误： (1) 任务卡规范 standards/TASK-CARD.md 与模板 templates/artifacts/TASK.yaml
+  的 security 仅为 checklist 名称，没有安全类任务的具体验收要求（威胁模型、负面不变量、负向矩阵）； (2) 验证规范 standards/VERIFICATION.md
+  没有 L1 自验证据质量要求（正/负例表、攻击面矩阵）， 自验容易只验证实现自己的口径； (3) agent 模板（manager/worker）无“安全类任务先写负面不变量再实现”“派发时检查威胁模型”
+  要求； (4) 规格与任务包（MFP-0027/A7、T027 A5/A7）只给类别式负向清单（链式写/重定向/跨项目/越界）， 未枚举“前缀命令 + 参数伪装
+  mf context expand”，给实现留下解释空间；MFP-0016 的任务拆解/ 验证绑定未覆盖安全任务； (5) 运行中 hook 仍为 1.0.1，新
+  guard 无法在会话中 dogfood，只能靠单测，单测设计缺陷无人兜底。
+context:
+  scenario: T027 批处理实现 MFP-0027 的 review_scope 只读 expand 通道，新增 guard._readonly_expand；
+    实现按词元列表包含 mf + context expand 判断而非法定命令入口，导致任意非写命令后附加 mf context expand 可跳过 contract/越界检查。T028
+    独立评审发现 R1 并登记 BUG-0017；T027 返工修复（仅首个可执行词元 为 mf 且紧接 context expand 才豁免）后 T028 复审
+    PASS。
+  reproduction:
+  - 任务卡 A5/A7 与 MFP-0027 验收仅要求“expand 不被误判写入、只读扩展与越界拒绝回归通过”， 未规定“仅首个可执行词元 为 mf 才豁免”的安全不变式。
+  - worker 实现 _readonly_expand 为词元包含判定；L1 负向用例仅覆盖链式写/重定向。
+  - 构造 “git reset --hard src/meta_flow/task.py mf context expand”“cat <contract 非授权文件>
+    mf context expand”“git checkout -- <contract 文件> mf context expand”，命令被放行。
+  - T028 评审用工作树函数复现：_readonly_expand(...) 为 True 且 _bash_write_heuristic(...) 为 False。
+  expected: 安全类任务（guard/权限/白名单/边界）默认 fail-closed、最窄放行；任务卡必须含威胁模型 与负向矩阵（首项、前缀命令、参数伪装、操作符/替换、跨项目、越界）；L1
+    自验先写负面 不变量，证据含正/负例表与攻击面矩阵；独立评审复现负向命令；安全修复发布/重装后用真实 hook 复验；规格与任务模板给出 BUG-0017
+    示例。
+  actual: 当前 TASK-CARD/VERIFICATION/agent 模板均无上述要求；MFP-0027/A7 与 T027 A5/A7 仅有 类别式负向清单；运行中
+    hook 仍是 1.0.1。
+  evidence:
+  - T028 review.md R1 与 review-handoff.md 复审 PASS
+  - BUG-0017 记录（T027 返工修复，closed）
+  - worker 复盘：实现口径错位、自确认偏差、负向用例未按攻击面枚举
+  - standards/TASK-CARD.md、standards/VERIFICATION.md、~/.meta-flow/agents/{worker,manager}.md
+    中无 security/威胁模型/负向矩阵要求（grep 无命中）
+  affected:
+  - standards/TASK-CARD.md、standards/VERIFICATION.md
+  - templates/artifacts/TASK.yaml 与任务卡模板
+  - agents/manager.md、agents/worker.md
+  - specs/SPEC-005（M03）与 MFP-0027/A7 的验收示例
+  - 发布检查清单/重装复验流程
+acceptance:
+- TASK-CARD 规范与任务模板：security/guard/权限/白名单类任务必须含威胁模型、负面不变量、负向矩阵 （首项、前缀命令、参数伪装、操作符/替换、跨项目、越界），并给出
+  BUG-0017 示例；缺项时 validate/doctor 警告或拒绝。
+- VERIFICATION 规范：L1 自验证据标准（正/负例表、攻击面矩阵）；安全类任务的独立评审必须复现 负向命令；发布/重装后真实 hook 复验要求。
+- agent 模板：worker 安全类任务先写负面不变量再实现；manager 派发安全类任务时检查威胁模型/ 负向矩阵；模板与 standards 一致。
+- SPEC-005/M03：上下文与守卫安全不变式（只读 expand 仅首个可执行词元 豁免、fail-closed、 审计），映射 REQ-0007。
+- 回归/示例：以 BUG-0017 为模板示例与测试夹具；现有安全边界不回归；全量 pytest/ruff/doctor/sync 通过。
+- 追踪：MFP-0033 映射后续任务（T031 候选）与 M03，R0-MAPPING 同步。
+testing_plan: 模板校验（doctor/validate 检查 security 任务卡必填威胁模型/负向矩阵）；用 BUG-0017 负向命令做样例回归；评审包检查威胁模型与负向矩阵项。
+rollback: 规范/模板增强，无运行时风险；异常时保留原 checklist 并回退必填校验。
+privacy:
+  sanitized: true
+  removed: []
+source_record: CHG-0008
+resolution:
+  version: 1.0.3
+  commit: null
+  tests: []
+  verified_by: maintainer-record
+  verified_at: '2026-11-30T06:25:22.312965+00:00'
+  note: 历史回填（2026-11-30）：contract 已 resolved（1.0.3，T033/T034 安全基线）
+submitted_at: '2026-11-26T09:36:50.756395+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0033.yaml
+digest: sha256:fa9e70e0c56ec963be1ca3158dd4e90d7ea19cff383d7309e89c6a2ca749a182
+archived_at: '2026-11-30T06:26:09.203933+00:00'
+archive_ref: improvements/archive/MFP-0033.yaml

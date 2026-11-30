@@ -1,0 +1,68 @@
+id: MFP-0035
+title: 任务责任主体与角色映射：design/架构责任归 manager，任务卡默认 owner_role 不代表责任归属
+status: accepted
+priority: must
+category: change
+classification: change
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-26T11:07:01.413489+00:00'
+  mf_version: 1.0.2
+  platform: linux
+  agent: manager
+problem: 任务机制缺少“责任主体”与“执行者”的区分：mf task create 默认 owner_role=worker； design 任务即使手工把
+  owner_role 改为 manager，mf task prompt 仍推导 responsible_agent=worker。 结果是 manager 创建基础能力设计任务时被误导为
+  worker 主责（2026-11-26 T031/T032 即实例）， 而设计/架构决策本应由 manager 负责、技术设计由 maintainer、实施由
+  worker、评审独立。 任务卡规范、agent 模板与工具校验均未定义任务 kind 与责任角色的映射。
+context:
+  scenario: '2026-11-26 创建 R0-P4-T031（design）时默认 owner_role=worker；用户指出设计责任主体应是 manager。手工改为
+    owner_role: manager 后 mf task prompt 仍显示 responsible_agent: worker， 只能删除 T031/T032
+    任务卡，转为 manager 工作项 M10。'
+  reproduction:
+  - 执行 mf task create --kind design，任务卡 owner_role=worker。
+  - 手工将 TASK.yaml owner_role 改为 manager，运行 mf task prompt：responsible_agent 仍为 worker。
+  - 检查 standards/TASK-CARD.md 与 agents 模板：无任务 kind→责任角色映射或责任主体字段说明。
+  expected: 任务卡区分责任主体与执行者：design/架构决策责任主体 manager（技术设计可 maintainer）， implement/fix/document/verify
+    执行者 worker，review 独立评审者；owner_role 支持 manager/maintainer； mf task create/prompt/packet
+    显示责任主体，越权或缺省时警告；规范与 agent 模板写明责任矩阵。
+  actual: 当前 owner_role 默认 worker、prompt 固定推导 worker；design 任务无法以 manager 为主责表达； 规范/模板无责任矩阵；只能以
+    manager 工作项替代任务卡。
+  evidence:
+  - '2026-11-26 T031/T032：design 任务 owner_role 改为 manager 后 mf task prompt 仍输出 responsible_agent:
+    worker。'
+  - standards/TASK-CARD.md 与 ~/.meta-flow/agents/*.md 无责任主体/角色映射要求（grep 无命中）。
+  - T031/T032 已移除并转为 manager 工作项 M10（P4 PLAN）。
+  affected:
+  - src/meta_flow/task.py、cli.py、templates.py（创建/prompt/packet 的角色与责任字段）
+  - standards/TASK-CARD.md、templates/artifacts/TASK.yaml
+  - agents/manager.md、maintainer.md、worker.md
+  - workspace CLAUDE.md（manager 设计职责）
+acceptance:
+- 任务卡规范与模板增加任务 kind→责任角色映射：design/架构决策责任主体 manager（技术设计可 maintainer），implement/fix/document/verify
+  执行者 worker，review 独立评审者；明确“责任主体”与“执行者”字段及缺省行为。
+- 工具支持责任主体：mf task create 对 design 任务默认/提示 manager（技术设计可 maintainer）；owner_role 支持
+  manager/maintainer；mf task prompt/packet 显示责任主体与执行者，二者分开；越权（如 design 任务 worker 主责）警告或要求
+  manager 确认。
+- 校验与回归：缺责任主体或 kind/owner 不匹配时 validate/doctor 提示；manager/maintainer/worker 三种 owner
+  的创建、prompt、start/accept 流程回归通过；不破坏现有 worker 实现任务。
+- 文档：workspace CLAUDE.md 与 agent 模板写明责任矩阵；M10 基础能力设计文档引用该矩阵；R0-MAPPING 记录 MFP-0035
+  映射。
+testing_plan: 单测覆盖 kind→owner 默认与提示、prompt/packet 责任主体渲染、越权警告；三角色集成测试； 负向用例（design
+  任务 worker owner 未确认）。
+rollback: 默认映射与提示增强，无数据风险；异常时保留 owner_role 手工可改并回退警告。
+privacy:
+  sanitized: true
+  removed: []
+source_record: CHG-0019
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-26T11:07:17.472343+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0035.yaml
+digest: sha256:001731e68178ce325ba5640790822ad8be9605d4d923493c5c7521ae6e1d03b3

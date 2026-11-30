@@ -1,0 +1,95 @@
+id: MFP-0039
+title: 角色锚点运维、maintainer 会话入口与 guard 误伤
+status: closed
+priority: must
+category: change
+classification: change
+decision: accept
+target: R0/1.0.3
+decided_by: manager
+decided_at: '2026-11-27'
+decision_note: R0 1.0.3 先做运维子集（mf role --reset、guard 误伤、maintainer 稳定入口/清理文档、与 REQ-0023
+  同批）；若实施发现需角色模型重设计，再拆 R1，不在本轮扩范围。
+related_reqs:
+- REQ-0007
+- REQ-0023
+related_tasks:
+- R0-P4-T035
+- R0-P4-T036
+source:
+  project: meta-flow
+  role: worker
+  created_by: worker
+  created_at: '2026-11-27T07:43:00+00:00'
+  mf_version: 1.0.2
+  platform: linux
+  agent: worker
+problem: 'maintainer 没有稳定的会话角色入口：工作区根按目录是 manager、源码目录是 worker，
+
+  维护工具需在用户终端写 user-tty=maintainer；user-tty 按 updated_at 覆盖所有会话，
+
+  维护后遗留会把 worker/manager 会话都变成 maintainer，任务命令被拒。缺少“只清理、
+
+  不写锚点”的受控命令（如 mf role --reset）。guard 的锚点 API 启发式（解释器 +
+
+  meta_flow + anchor/session 片段）会误拦普通命令（提交信息含 anchor、uv+meta_flow
+
+  组合）；_session_hook_command 全文匹配 session-start 会拒绝只读 grep 与文档操作。
+
+  '
+context:
+  scenario: MFP-0037 维护期间在终端写 user-tty=maintainer 提权，维护完成后未清理；worker 会话被识别为 maintainer，无法执行
+    mf task prompt/rework；维护者的常规提交命令 （uv + meta_flow + anchor 字样）也被 guard 误拦。已临时修复
+    guard 允许 maintainer 删除锚点（977e0fd）与 mf role --json 序列化（59456dd），但仍无 reset 命令与启动约定，
+    误伤仍存在。
+  reproduction:
+  - 终端执行 `mf role --as maintainer` 后不清理 user-tty；worker 会话 `mf role` 显示 maintainer（来源
+    anchor），`mf task rework` 被拒。
+  - 维护者执行 `uv run pytest` 与 `git commit -m "... anchor ... meta_flow ..."` 的复合命令时，被“SessionStart
+    hook / 锚点写入 API”误拦。
+  - 只读排查 `grep "mf hook session-start"` 被 _session_hook_command 全文匹配拒绝。
+  expected: "- maintainer 有稳定、可审计的会话启动方式（固定目录/MF_ROLE/文档化），不依赖写\n  user-tty；\n- 提供\
+    \ `mf role --reset`（或等价）：仅清理 user-tty/遗留锚点、不写新锚点、写\n  ledger 审计，可由用户终端或 maintainer\
+    \ 使用；\n- guard 只在可执行位置匹配锚点 API；只读命令（grep/cat/文档检查）与普通构建/\n  提交命令不误伤；worker/manager\
+    \ 仍不能创建/改写/删除锚点；\n- 维护结束后清理流程文档化（agents/maintainer.md、workspace CLAUDE）。\n"
+  actual: '- maintainer 会话靠 user-tty 提权且全局覆盖；无 reset 命令；
+
+    - 977e0fd 仅允许 maintainer 用 rm 删除锚点；59456dd 修复 role --json 崩溃；
+
+    - guard 误伤仍在；只读 session-start 文本匹配未豁免；文档缺清理约定。
+
+    '
+  evidence:
+  - .meta-flow/session-roles/user-tty.yaml（维护期间遗留，已删除）
+  - 977e0fd（maintainer 删除锚点）、59456dd（role --json）、d61ab6a（guard maintainer 源码写权限）
+  - guard 误拦记录：commit 信息命令、grep session-start
+  affected:
+  - src/meta_flow/guard.py（_anchor_api_command/_session_hook_command/锚点路径检查）
+  - src/meta_flow/roles.py（describe/switch_role/reset）
+  - src/meta_flow/cli.py（mf role --reset）
+  - agents/maintainer.md、workspace/CLAUDE.md、USER-MANUAL
+  - tests/test_guard.py、tests/test_designer_role.py
+acceptance:
+- '`mf role --reset`（或等价）仅清理 user-tty/遗留锚点、不写入新锚点、写 role.reset ledger；非维护角色调用被拒。'
+- maintainer 会话启动约定文档化；维护结束清理步骤可执行且有测试/检查（如 doctor 提示遗留 user-tty）。
+- guard 误伤用例（提交信息含 anchor、uv+meta_flow 组合、只读 grep session-start）不再被拦；worker/manager
+  写/删锚点仍拒绝。
+- 负向：锚点创建/改写仍只能由 SessionStart/用户终端；多会话互不覆盖。
+- 回归：全量 pytest、ruff、mf doctor、真实 hook smoke。
+testing_plan: guard 单测（误伤与负向）；roles/CLI reset 单测与 TTY 行为；真实终端 smoke；文档校验。
+rollback: 保留 rm 通道与现有 guard 白名单；reset 命令可移除；文档回退。
+privacy:
+  sanitized: true
+  removed: []
+source_record: CHG-0009
+resolution:
+  version: 1.0.3
+  commit: 5359662,50fee47
+  tests:
+  - tests/test_designer_role.py
+  - tests/test_cli.py
+  verified_by: maintainer-record
+  verified_at: '2026-11-30T06:25:28.006612+00:00'
+  note: 历史回填（2026-11-30）：contract 已 resolved（1.0.3，commit 5359662,50fee47）
+imported_from: /home/hyde/projects/meta-flow/meta-flow/.meta-flow/improvements/MFP-0016.yaml
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0039.yaml

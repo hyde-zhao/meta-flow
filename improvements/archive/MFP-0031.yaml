@@ -1,0 +1,78 @@
+id: MFP-0031
+title: manager 会话 cwd 漂移到交付库后角色误判为 worker，且无受控恢复通道
+status: archived
+priority: must
+category: bug
+classification: bug
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-26T08:45:48.813404+00:00'
+  mf_version: 1.0.1
+  platform: linux
+  agent: manager
+problem: 角色推导依赖 shell 会话当前工作目录：manager 会话执行过一次进入交付库（子项目）目录的 `cd` 后，Claude Code 的 Bash
+  cwd 持久化到交付库，后续所有 Bash/Read 被 PreToolUse guard 判定为“无 lease 的 worker”，拒绝访问 contract
+  与工作区根；manager 无法读取 contract、 无法运行 mf 管理命令。尝试用绝对路径 `cd <workspace>` / `cd <contract>`
+  自救时同样被 guard 拦截（“worker 不读/写其他交付库或工作区”），只有相对路径 `cd ..` 偶然可以恢复；/clear 后 shell cwd
+  仍可能残留交付库，新会话依旧被判为 worker。角色判定与恢复通道均不可控。
+context:
+  scenario: R0-P4 会话中，manager 为查看交付库改进包状态执行 `cd /home/hyde/projects/meta-flow/meta-flow`
+    查看目录；此后主会话 cwd 停留在交付库。所有后续 Bash/Read（含读取 contract/state/current.json、 roadmap、mf
+    task list）均被 guard 拒绝为 worker 越界。用户 /clear 后新会话的系统 Primary working directory 已是
+    workspace 根，但 shell 实际 pwd 仍为交付库，角色仍为 worker。
+  reproduction:
+  - 在 workspace 根启动 manager 会话，确认 `mf role` 输出 manager。
+  - 执行 `cd /home/hyde/projects/meta-flow/meta-flow && mf role`：输出 worker，路径为交付库。
+  - 在同一会话执行任意 contract 读取（`Read ../meta-flow-contract/state/current.json` 或 `cd /home/hyde/projects/meta-flow/meta-flow-contract
+    && mf task list`）：被 guard 拒绝， 提示“worker 只能读任务包/自己的 bundle / worker 不读/写其他交付库或工作区”。
+  - 执行 `cd /home/hyde/projects/meta-flow && mf role`：被 guard 拒绝（绝对路径恢复失败）。
+  - 执行 `cd .. && mf role`：成功恢复 manager（相对路径偶然可用）。
+  - 用户 /clear 后新会话：系统提示工作目录为 workspace 根，但 `pwd` 仍为交付库，`mf role` 仍为 worker。
+  expected: 角色应由显式会话角色/工作区根（install.yaml、MF_ROLE 或会话锚点）决定，而不是由 动态 shell cwd 决定；manager
+    会话在交付库 cwd 下仍应保持 manager 权限；提供受控的角色恢复 通道并在 guard 错误提示中给出明确自救命令；/clear/新会话不应继承交付库
+    cwd 或应显式重置。
+  actual: manager 会话一旦进入交付库目录即被降级为无 lease worker，contract 只读也被拒绝； 绝对路径切回被 guard 误拦，只有
+    `cd ..` 可恢复；/clear 后仍可能残留。
+  evidence:
+  - '`pwd` = /home/hyde/projects/meta-flow/meta-flow; `mf role` 输出 worker'
+  - '`cd /home/hyde/projects/meta-flow && pwd && mf role` 被 PreToolUse guard 拒绝： “worker
+    不读/写其他交付库或工作区”'
+  - '`cd /home/hyde/projects/meta-flow/meta-flow-contract && pwd` 被拒绝：“worker Bash
+    只能访问任务包/自己的 bundle”'
+  - Read meta-flow-contract/state/current.json 被拒绝：“worker 只能读任务包/自己的 bundle”
+  - '`cd .. && pwd && mf role` 成功恢复 manager'
+  - /clear 后新会话：系统 Primary working directory 为 workspace 根，但 shell pwd 仍为交付库
+  affected:
+  - src/meta_flow/guard.py（角色推导与 PreToolUse 边界判定）
+  - src/meta_flow/cli.py（mf role/角色上下文）
+  - 安装模板与 settings（会话角色 MF_ROLE 注入/工作区根锚定）
+  - 所有 manager/worker 混合会话与 /clear 后恢复场景
+acceptance:
+- 角色判定以显式会话角色/工作区根为准（install.yaml、MF_ROLE 或等价锚点）；manager 会话在交付库 cwd 下 `mf role` 仍为
+  manager，contract 读取不被误拦。
+- 提供受控恢复通道（如 `mf role --as manager`、`mf workspace cd` 或等价命令），并在 guard 拒绝提示中 给出可执行的自救命令。
+- 绝对路径 `cd <workspace>` / `cd <contract>` 在 manager 会话下不再被误判为越界写入。
+- 回归用例覆盖：manager cwd 为根/contract/交付库三处 × 显式/未显式角色；/clear 或新会话不残留交付库 cwd（或启动时重置并提示）。
+- 文档/模板更新：agent 安装说明写明会话角色锚定方式与恢复命令。
+testing_plan: 单测覆盖角色推导矩阵（cwd × MF_ROLE × install.yaml）；hook 集成测试模拟 Bash cd 后 `mf role`/contract
+  Read；手测 /clear 重启与交付库 cwd 场景。
+rollback: 仅角色推导/guard 判定与提示文案调整，无数据迁移风险；异常时回退到按 cwd 推导并保留现有 限制。
+privacy:
+  sanitized: true
+  removed: []
+source_record: BUG-0016
+resolution:
+  version: 1.0.3
+  commit: null
+  tests: []
+  verified_by: maintainer-record
+  verified_at: '2026-11-30T06:25:16.477828+00:00'
+  note: 历史回填（2026-11-30）：contract 已 resolved（1.0.3，T033/T034 PASS_WITH_RISK），源码队列补录
+    closed 记录
+submitted_at: '2026-11-26T08:46:05.818379+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0031.yaml
+digest: sha256:ba427724609fee32f622e90d07c6628ceae09a0711ae671185afba2e5b3bdeed
+archived_at: '2026-11-30T06:26:08.971174+00:00'
+archive_ref: improvements/archive/MFP-0031.yaml

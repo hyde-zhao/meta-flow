@@ -1,0 +1,74 @@
+id: MFP-0010
+title: contract state/current.json 不应忽略，且缺失时阶段重建错误
+status: submitted
+priority: must
+category: bug
+classification: undecided
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-25T06:41:11.410307+00:00'
+  mf_version: 0.1.1
+  platform: linux
+  agent: manager
+problem: '`mf workspace init` 生成的 contract `.gitignore` 忽略 `state/current.json`；跨机/克隆后缺少该文件，`mf
+  status` 重建为 R0/P5（ledger 最近 phase.enter 为 P4），当前阶段与下一步失真，影响跨机协作。另有：即使无状态变化，`mf status`
+  也会改写 `updated_at`，纳入版本控制后每次读取都会产生无意义 dirty。'
+context:
+  scenario: 克隆或迁移 meta-flow contract 后首次运行 `mf status`。
+  reproduction:
+  - 执行 `mf workspace init --name demo --contract-dir demo-contract`。
+  - 查看 demo-contract/.gitignore，首行为 state/current.json。
+  - 删除 meta-flow-contract/state/current.json。
+  - 运行 `mf status --path <workspace>`，观察阶段变为 R0/P5；ledger 中最近 phase.enter 为 P4（2026-11-25T05:46:41Z）。
+  expected: contract state/current.json 纳入版本控制（默认不忽略）；若缺失，可从 ledger 的 phase.enter
+    完整重建且阶段一致。
+  actual: 模板生成的 .gitignore 忽略 current.json；缺失时状态重建为 P5，与 ledger 的 P4 不一致。
+  evidence:
+  - meta-flow-contract/.gitignore 原首行为 state/current.json（已在本轮移除）。
+  - 临时副本测试：删除 current.json 后 mf status 重建为 R0/P5；原 current.json 为 R0/P4。
+  - state/ledger.ndjson 存在 2026-11-25T05:46:41.161140+00:00 phase.enter R0/P4。
+  - 跟踪后实测：连续 mf status 使 git diff state/current.json 仅 updated_at 变化（source_digest
+    不变）。
+  affected:
+  - src/meta_flow/workspace.py 或模板（contract .gitignore 生成）
+  - src/meta_flow/state.py（状态重建/阶段推导）
+  - tests/test_workspace.py、tests/test_cli.py
+  - standards/IMPROVEMENTS.md §12（已记录 current.json 纳入版本控制）
+acceptance:
+- id: E1
+  method: automated
+  expect: mf workspace init 生成的 contract .gitignore 不忽略 state/current.json；current.json
+    默认入库。
+- id: E2
+  method: automated
+  expect: 删除 current.json 后，mf status 从 ledger 重建，阶段/路标与最近 phase.enter 一致（P4），不误判
+    P5。
+- id: E3
+  method: automated
+  expect: 跨机/克隆场景回归：新克隆 + mf status 输出与原机器一致。
+- id: E4
+  method: automated
+  expect: 全量 pytest 与 ruff 通过。
+- id: E5
+  method: automated
+  expect: 无状态变化时 mf status 不改写 current.json（updated_at/source_digest 稳定），跟踪后不产生无意义
+    dirty。
+testing_plan: 调整 workspace init 模板测试；新增删除 current.json 后状态重建测试、无状态变化连续 status 不产生
+  diff 的测试与跨副本一致性测试；全量 pytest 与 ruff。
+rollback: 恢复 .gitignore 模板与状态重建逻辑。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-25T06:42:47.329385+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0010.yaml
+digest: sha256:df40ffd0481f08d3fdd0aa3f271497cfa7ba7f8051c51aaf3e31b9963685980b

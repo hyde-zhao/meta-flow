@@ -1,0 +1,114 @@
+id: MFP-0017
+title: 批处理分层决策与决策日志
+status: submitted
+priority: should
+category: template
+classification: change
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-26T02:51:00.564234+00:00'
+  mf_version: 0.1.1
+  platform: linux
+  agent: manager
+problem: '当前“决策前置/人工节点最小化”只有原则，没有可执行的决策分级、判定标准、模板和升级规则：
+
+  - 没有区分“用户必决（需求语义/用户可见/重大影响）”“用户确认影响”“技术决策”“自动决策”，批处理中容易把产品决策当技术决策，或小问题频繁打断用户；
+
+  - 没有决策门模板（问题、选项、默认值、影响、建议、确认人、日期），决策散落在对话和 PLAN 叙述中，事后不可审计；
+
+  - 小问题自主决策没有边界和日志，涉及需求语义、安全/合规、跨模块接口时可能越权；
+
+  - “实施完成后收集不满足点再统一决策”可能把设计阶段已知的未决项拖到实施后，造成返工。
+
+  '
+context:
+  scenario: 'R0-P4 的 H1 决策门集中确认了 D1-A、D2–D6 等实现范围，H2 批处理启动/返工一次，H3 批量验收/试用一次；但决策分级、记录和升级规则未写入规范/模板。
+
+    2026-11-26 用户明确：需求、客户交互方式等用户能感受到的内容必须用户确认；影响重大的方案决策需要及时决策并分析影响；小问题由 manager/worker
+    根据技术文档或类似方案解决；尽量在设计阶段完成决策，实施完成后收集不满足点再统一决策，影响重大/用户关注的问题才发起用户决策。
+
+    外部实践：Kiro 逐任务确认到 run-all 的演进；cc-sdd 人在 phase gate 批准契约；这些说明人工门应集中在决策/契约点，而不是每个任务。
+
+    '
+  reproduction:
+  - 阅读 workspace/CLAUDE.md：只有“决策前置/实施批量化/人工节点最小化/粒度按人工决策或验证划分/批处理写清”五条原则，没有 D0–D3
+    分级、判定标准、模板和升级规则。
+  - 阅读 roadmap/R0/phases/P4/PLAN.md：H1–H4 有人工节点，但决策项（D1–D7）没有统一模板和决策日志，结论分散在 PLAN
+    叙述。
+  - 检查任务卡与 handoff：没有“决策记录/未决项”字段；小问题自主决策没有可审计记录。
+  - 检查实施后流程：没有“收集不满足点→统一决策→只升级重大/用户关注项”的规则。
+  expected: "1. 定义 D0–D3 决策分级与判定标准：\n   D0 用户必决：需求语义、用户可见交互、重大方案/影响面、安全/合规边界；\n  \
+    \ D1 用户确认影响：跨模块接口、数据模型、发布范围、成本/进度重大影响；\n   D2 技术决策：实现细节、局部重构、测试策略、无用户可见影响的库选择；由\
+    \ manager/worker 决策并记录；\n   D3 自动决策：格式化、lint、小依赖升级；自动执行并留审计。\n2. 提供决策门模板：问题、背景、选项、默认值、影响分析、建议、确认人、日期、结论；结论写入阶段\
+    \ PLAN/CHG/决策日志，不留在对话。\n3. 定义升级规则：出现需求变化、用户可见行为、安全/合规、跨模块接口、成本超阈值、争议时，必须升级到用户/manager\
+    \ 门，不得由 worker 自行决定。\n4. 阶段 PLAN 增加“决策清单/未决项”：设计阶段尽量关闭；实施阶段只处理新出现的影响重大项；实施完成后收集不满足点统一决策，不得把已知未决项拖后。\n\
+    5. 决策日志：一行一条（日期/问题/级别/选项/结论/影响/确认人），放阶段 PLAN 附录、CHG 或 ADR；可审计但不过度文档化。\n6. manager/worker\
+    \ agent 模板与 `mf task prompt` 提示包含决策分级/升级规则；小问题自主决策只记录结论，不频繁打断用户。\n"
+  actual: '现行规范/模板没有决策分级、决策门模板、升级规则和决策日志；决策依赖 manager 个人判断，批处理中的自主决策边界不清晰。
+
+    '
+  evidence:
+  - workspace/CLAUDE.md：任务规划原则五条，无分级/模板/日志。
+  - roadmap/R0/phases/P4/PLAN.md：H1–H4 与 D1–D7 决策结论分散，无统一模板。
+  - knowledge/SDD-PRACTICES.md：cc-sdd phase gate 批准契约、Kiro run-all 前的人工确认演进、Fowler
+    关于“审 Markdown 比审代码累”的批评。
+  - 用户 2026-11-26 回复：用户可感知/重大影响必须用户决策；小问题技术决策；设计阶段完成决策；实施后统一收集不满足点。
+  affected:
+  - workspace/CLAUDE.md（manager/worker agent 模板）
+  - standards/PHASE.md
+  - templates/PHASE-PLAN.md
+  - standards/TASK-CARD.md
+  - mf task prompt/阶段 PLAN 模板（maintainer，如涉及提示渲染）
+acceptance:
+- id: E1
+  method: artifact
+  expect: '规范中定义 D0–D3 决策分级、判定标准和例子；明确用户可感知/重大影响/安全合规/跨模块接口必须升级，技术细节和小问题由 manager/worker
+    决策并记录。
+
+    '
+- id: E2
+  method: artifact
+  expect: '提供可复制的决策门模板，含问题、背景、选项、默认值、影响分析、建议、确认人、日期、结论；阶段 PLAN/CHG/ADR 中有至少一个完整示例。
+
+    '
+- id: E3
+  method: artifact
+  expect: '定义升级规则与决策日志格式；小问题自主决策有记录（任务卡备注/ADR/LESSONS），涉及需求语义/用户可见/安全合规/跨模块接口/成本超阈值的决策必须升级。
+
+    '
+- id: E4
+  method: artifact
+  expect: '阶段 PLAN 模板含“决策清单/未决项”；规则明确设计阶段尽量关闭、实施阶段只处理新出现重大项、实施完成后收集不满足点统一决策，不得拖后已知未决项。
+
+    '
+- id: E5
+  method: artifact
+  expect: 'manager/worker agent 模板和 `mf task prompt` 提示包含决策分级/升级规则；不新增每任务用户确认，不增加人工门数量。
+
+    '
+testing_plan: '- 模板演练：用 2–3 个决策样例（D0 需求交互、D1 跨模块接口、D2 技术选型、D3 格式化）验证分级、模板、日志和升级。
+
+  - 阶段 PLAN 示例：H1/H2/H3 类决策按新模板记录；检查结论可追溯、未决项清单完整。
+
+  - agent 模板审查：manager/worker 提示包含分级与升级；`mf task prompt` 输出不矛盾。
+
+  '
+rollback: '恢复旧版 agent/PLAN/TASK-CARD 模板；决策分级保留为可选指南，不强制新流程。
+
+  '
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-26T02:52:41.379237+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0017.yaml
+digest: sha256:c399020a23ab3cdac091792ebc85f86dfcfe54949895ad7a3ee6f44b00f0e6b8

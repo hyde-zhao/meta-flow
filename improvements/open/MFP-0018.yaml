@@ -1,0 +1,130 @@
+id: MFP-0018
+title: 任务与状态一致性对账及自动重建
+status: accepted
+priority: must
+category: cli
+classification: bug
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-26T02:51:00.659315+00:00'
+  mf_version: 0.1.1
+  platform: linux
+  agent: manager
+problem: 'TASK.yaml、state/current.json、ledger 和 lease 是多份任务状态来源，当前缺少一致性校验和自动重建：
+
+  - 任务卡状态与 state 的 counts/ready/submitted/rework 可能不一致；manager 依据 state 派单/验收会用到过期快照；
+
+  - next_owner 与 review/rework 链路、lease 与 in_progress 状态、source_digest 与文件内容可能矛盾；
+
+  - 手工编辑 state 或任务卡可绕过命令，缺少 guard/审计提示；
+
+  - 阶段门/批处理提交前没有“状态对账”检查，孤儿/过期项可能进入下一阶段。
+
+  2026-11-26 实例：T020/TASK.yaml 为 accepted（next_owner manager，accepted_at 00:57:16），但
+  state/current.json 的 ready_tasks 仍含 T020（updated_at 00:57:21），counts 为 accepted
+  6 / rejected 1；需要工具能检测并解释这种不一致。
+
+  '
+context:
+  scenario: 'R0-P4 任务链路：T017 批处理后 T018 评审，T019/T020 返工与复审；T020 于 2026-11-26 00:57
+    被接受。manager 依赖 state/current.json 的 ready_tasks、next_action、counts 做下一步安排。
+
+    外部实践：Anthropic 长任务 harness 用 feature_list.json + progress 文件 + git 作为跨会话状态，强调“状态文件是真相、每次会话先核对”；meta-flow
+    已有更结构化的 state/ledger/lease，但缺对账和重建保障。
+
+    '
+  reproduction:
+  - 执行 `mf task accept R0-P4-T020`（或等价接受操作），确认 TASK.yaml 的 status=accepted、next_owner=manager。
+  - 读取 state/current.json，确认 ready_tasks 仍包含 R0-P4-T020，counts 与任务卡状态不一致。
+  - 执行 `mf status` / `mf doctor` / `mf task prompt R0-P4-T020`，确认没有一致性告警/对账输出。
+  - 手工编辑 state/current.json 或 TASK.yaml（模拟漂移），确认没有 guard 提示或重建命令。
+  expected: '1. 明确单一真相：TASK.yaml + ledger 为任务真相，state/current.json 为派生快照；禁止手工编辑 state。
+
+    2. `mf status`/`mf doctor`/`mf task prompt` 增加一致性检查：任务卡 status 与 counts/ready/submitted/rework、next_owner、lease、source_digest、ledger
+    最近事件一致；不一致时输出差异并给出修复建议。
+
+    3. 提供 `mf state rebuild` 或 `mf task sync`：从 TASK.yaml/ledger 重建 state，保留历史事件，幂等、可审计（ledger
+    记录重建）。
+
+    4. 阶段门/批处理提交前执行对账；不一致时 BLOCKED/提示，不静默继续。
+
+    5. 旧任务兼容；全量 pytest/ruff 通过；T020 场景回归为对账用例。
+
+    '
+  actual: '当前没有一致性校验/重建命令；state 可能滞后于任务卡；T020 已出现 ready_tasks 含 accepted 任务的现象；缺少阶段门对账清单和手工编辑防护。
+
+    '
+  evidence:
+  - state/current.json：ready_tasks 含 R0-P4-T020；counts accepted 6 / rejected 1；updated_at
+    2026-11-26T00:57:21。
+  - roadmap/R0/phases/P4/tasks/T020/TASK.yaml：status accepted；next_owner manager；accepted_at
+    2026-11-26T00:57:16。
+  - state/ledger.ndjson 与 state/current.json 的状态来源关系（需工具对账确认）。
+  - knowledge/SDD-PRACTICES.md：Anthropic harness 的 feature_list/progress/git 状态化经验。
+  affected:
+  - src/meta_flow/state.py（派生状态、重建、source_digest）
+  - src/meta_flow/task.py（accept/reject/start/rework、next_owner）
+  - src/meta_flow/cli.py（mf status/doctor/task prompt/state rebuild）
+  - src/meta_flow/doctor.py（一致性检查）
+  - src/meta_flow/templates.py（提示/对账输出）
+  - tests/test_state.py、tests/test_task.py、tests/test_cli.py、tests/test_doctor.py
+  - standards/PHASE.md、templates/PHASE-PLAN.md（阶段门对账清单）
+acceptance:
+- id: E1
+  method: automated
+  expect: '构造不一致 state（ready 含 accepted 任务、lease 不属于 in_progress、next_owner 与 review
+    链路矛盾、source_digest 过期），`mf status`/`mf doctor`/`mf task prompt` 能列出差异并给出修复建议，不静默通过。
+
+    '
+- id: E2
+  method: automated
+  expect: '`mf state rebuild` 或 `mf task sync` 能从 TASK.yaml/ledger 重建 state；保留历史事件；重复执行幂等；ledger
+    记录重建审计；不误改 accepted/rejected 任务。
+
+    '
+- id: E3
+  method: automated
+  expect: '阶段门/批处理提交前的对账检查可执行：输出任务卡 status 与 counts/ready/submitted/rework、next_owner、lease、source_digest、ledger
+    最近事件的一致性结果；不一致时返回非零/明确 BLOCKED 提示。
+
+    '
+- id: E4
+  method: artifact
+  expect: '规范/模板明确“TASK.yaml+ledger 为真相、state 为派生快照、禁止手工编辑 state”；阶段 PLAN 含状态对账清单；guard/文档提示手工编辑风险。
+
+    '
+- id: E5
+  method: automated
+  expect: '旧任务兼容；T020 场景回归：accept 后 state 不再把任务列为 ready；全量 pytest、ruff 通过；`mf doctor`
+    无新增错误。
+
+    '
+testing_plan: '- 单元测试：state 派生/重建、source_digest、counts、lease、next_owner 一致性。
+
+  - CLI E2E：`mf status`、`mf doctor`、`mf task prompt`、`mf state rebuild`/`mf task sync`；构造
+  T020 场景和多种不一致组合。
+
+  - 回归：T001–T020 任务读取；旧 state 重建；全量 pytest/ruff。
+
+  - 审计：ledger 记录重建/对账事件；手工编辑 state 的提示/拒绝。
+
+  '
+rollback: '移除重建命令和强制对账，仅保留只读诊断；恢复旧 state 读取逻辑；已有 state 文件不迁移。
+
+  '
+privacy:
+  sanitized: true
+  removed: []
+source_record: BUG-0020
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-26T02:52:41.491954+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0018.yaml
+digest: sha256:33a37076f6b51c069f3baaf4a2c983638e2e7b69531badfc197f5418198d1263

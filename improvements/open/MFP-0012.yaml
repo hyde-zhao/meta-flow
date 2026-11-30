@@ -1,0 +1,64 @@
+id: MFP-0012
+title: 显式 MF_ROLE 无交付根绑定时 worker 任务作用域不按交付过滤
+status: accepted
+priority: should
+category: bug
+classification: undecided
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-25T07:51:31.430752+00:00'
+  mf_version: 0.1.1
+  platform: linux
+  agent: manager
+problem: 显式 `MF_ROLE=worker` 且 cwd 为 workspace 根（无交付根绑定）时，`_effective_role` 返回 `(worker,
+  None)`；`_ensure_worker_scope` 与 `task list/show/start` 不按交付过滤，worker 可跨交付库操作任务。guard
+  对 in_progress 任务包同样不按交付过滤。T002 复审记为 F3（low）；D6 已决策：无交付 root 时要求 `--project-dir`，否则拒绝跨交付操作。
+context:
+  scenario: 用户/自动化在 workspace 根显式设置 MF_ROLE=worker，然后执行任务操作；当前行为不限制交付库。
+  reproduction:
+  - 在临时工作区创建交付库 alpha、beta 及各自任务。
+  - cwd 为 workspace 根，显式 MF_ROLE=worker。
+  - 执行 mf task list：显示全部交付库任务；mf task start <beta任务> 返回 0。
+  - guard 对 in_progress 任务包同样不按交付过滤。
+  expected: 无交付 root 的 worker 任务操作要求 --project-dir；未提供则 rc=3；提供则作用域限制到该交付库；guard 同规则。
+  actual: 当前无过滤，可跨交付库 list/show/start/submit。
+  evidence:
+  - R0-P4-T002 二轮复审 review.md / review-handoff.md F3。
+  - 2026-11-25 临时工作区 alpha/beta 复现（未改动仓库实现）。
+  affected:
+  - src/meta_flow/cli.py（_effective_role/_ensure_worker_scope/task list/show/start）
+  - src/meta_flow/guard.py（in_progress 任务包边界）
+  - src/meta_flow/task.py（任务操作交付归属，如采用）
+  - tests/test_boundaries.py、tests/test_cli.py、tests/test_guard.py
+acceptance:
+- id: E1
+  method: automated
+  expect: 无交付 root 且未提供 --project-dir 的 worker 任务操作返回 rc=3，并提示要求 --project-dir。
+- id: E2
+  method: automated
+  expect: 提供 --project-dir 指向某交付库后，list/show/start/submit 只作用于该交付库。
+- id: E3
+  method: automated
+  expect: guard 对 in_progress 任务包按同一规则过滤，无交付 root 时要求显式交付绑定。
+- id: E4
+  method: automated
+  expect: 回归覆盖上述场景；全量 pytest 与 ruff 通过。
+testing_plan: tests/test_boundaries.py、test_cli.py、test_guard.py 增加无交付 root、--project-dir
+  绑定、guard 边界用例；全量 pytest 与 ruff。
+rollback: 恢复 _effective_role/guard 的无根放行逻辑。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-25T07:51:45.834045+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0012.yaml
+digest: sha256:bc907e17ffecd41ba733277724089dc05c98da8514e65128df16da8334c7587b

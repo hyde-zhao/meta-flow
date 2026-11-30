@@ -1,0 +1,57 @@
+id: MFP-0066
+title: 返工任务无法读取 verifier 任务（verifies 本任务）的验证报告
+status: accepted
+priority: should
+category: feature
+classification: undecided
+source:
+  project: meta-flow
+  role: worker
+  created_by: worker
+  created_at: '2026-11-29T08:06:51.325555+00:00'
+  mf_version: 1.1.0
+  platform: linux
+  agent: worker
+problem: 'T004 第 2 次返工（R2-P3-T005 NEEDS_REWORK）的任务卡 rejection_reason 明确要求合并 R2-P3-T009
+  独立验证的 F1–F3 结论，但 worker 返工会话无法读取 T009 的 handoff.md / T009-VERIFICATION-REPORT.md：guard
+  的 `_review_output_match` 只放行 `reviewed_by_task`（T005）的 review.md/review-handoff.md，不识别
+  `verifies: R2-P3-T004` 的 verify 任务 bundle。返工只能依赖 manager 摘要，存在 遗漏验证发现的风险。'
+context:
+  scenario: worker 根据 manager rejection_reason 返工 high-risk 安全任务；验收输入包含另一 verify 任务的报告。
+  reproduction:
+  - 任务：R2-P3-T004（status=rejected→rework，reviewed_by_task=R2-P3-T005）
+  - mf context expand roadmap/R2/phases/P3/tasks/T009/handoff.md --reason packet_missing
+  - Read /home/hyde/workspace/meta-flow/meta-flow-contract/roadmap/R2/phases/P3/tasks/T009/handoff.md
+  expected: 返工任务可只读访问 `verifies` 指向自己的 verify 任务 bundle（或 manager 在 rejection_reason/评审输出中提供等价完整证据并声明授权）。
+  actual: 两条通道均被 guard 拒绝：“worker 只能展开自己的任务 bundle、评审任务的目标 bundle、 返工任务的评审输出或任务包 must_read
+    契约基线”；Read 返回“worker 只能读任务包/ 自己的 bundle、评审目标或返工评审输出”。本轮只能使用 rejection_reason 的
+    “T009 F1-F3 持久 alias/remote.push/wrapper”摘要 + T005 R5/R6 表格整改。
+  evidence:
+  - guard 拒绝输出（2026-11-29，T004 rework lease 内）
+  - T004 TASK.yaml rejection_reason 引用 T009 F1-F3
+  affected:
+  - worker 返工会话
+  - high-risk 安全任务的验证发现合并
+acceptance:
+- 返工任务可只读 verifies 指向自己的 verify 任务 handoff.md/dev-record.md/evidence/**（写仍拒绝）
+- 或 rejection_reason 校验：引用其他任务证据时必须同时提供可读路径或完整摘要
+- 回归：worker 仍不能读无关任务、兄弟子项目、archive
+testing_plan: 用两个临时任务复现（impl 任务 + verifies 它的 verify 任务 + review 返工），断言 verify bundle
+  只读放行、写入拒绝、无关任务仍拒绝；并跑 guard 全量回归。
+rollback: 回滚 guard 的 `_review_output_match`/新 `_verifies_match` 分支即可，不影响已有 review
+  输出通道。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+imported_from: /home/hyde/workspace/meta-flow/meta-flow/.meta-flow/improvements/MFP-meta-flow-0003.yaml
+submitted_at: '2026-11-30T05:50:11.442163+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0066.yaml
+digest: sha256:3d28c40fe8fe4272e46f63534764e5041ff0738b1b39f0eab175925e7682379e

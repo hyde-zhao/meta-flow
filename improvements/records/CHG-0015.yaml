@@ -1,0 +1,38 @@
+id: CHG-0015
+kind: change
+title: 批处理分层决策与决策日志
+status: open
+source_mfp: MFP-0017
+source_project: meta-flow
+acceptance:
+- id: E1
+  method: artifact
+  expect: '规范中定义 D0–D3 决策分级、判定标准和例子；明确用户可感知/重大影响/安全合规/跨模块接口必须升级，技术细节和小问题由 manager/worker
+    决策并记录。
+
+    '
+- id: E2
+  method: artifact
+  expect: '提供可复制的决策门模板，含问题、背景、选项、默认值、影响分析、建议、确认人、日期、结论；阶段 PLAN/CHG/ADR 中有至少一个完整示例。
+
+    '
+- id: E3
+  method: artifact
+  expect: '定义升级规则与决策日志格式；小问题自主决策有记录（任务卡备注/ADR/LESSONS），涉及需求语义/用户可见/安全合规/跨模块接口/成本超阈值的决策必须升级。
+
+    '
+- id: E4
+  method: artifact
+  expect: '阶段 PLAN 模板含“决策清单/未决项”；规则明确设计阶段尽量关闭、实施阶段只处理新出现重大项、实施完成后收集不满足点统一决策，不得拖后已知未决项。
+
+    '
+- id: E5
+  method: artifact
+  expect: 'manager/worker agent 模板和 `mf task prompt` 提示包含决策分级/升级规则；不新增每任务用户确认，不增加人工门数量。
+
+    '
+created_at: '2026-11-30T06:25:46.639114+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

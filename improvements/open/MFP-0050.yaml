@@ -1,0 +1,55 @@
+id: MFP-0050
+title: roadmap close 误报未冻结发布清单（release freeze 成功后仍拒绝）
+status: accepted
+priority: should
+category: bug
+classification: bug
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-28T02:18:01.540128+00:00'
+  mf_version: 1.0.3
+  platform: linux
+  agent: manager
+problem: mf release freeze --version 1.0.3 成功生成 release/RELEASE-1.0.3.yaml（status=frozen），随后
+  mf roadmap close R0 仍报“还未冻结发布清单；先运行 mf release freeze”，只能 --force 关闭。疑似 close 检查读取的
+  release 状态/manifest 路径或阶段字段与 freeze 写入不一致（freeze 记录 stage.phase=P4/exited，close
+  时阶段为 P5/done）。
+context:
+  scenario: R0 收口中：P4 exit → P5 enter/exit → release freeze 1.0.3 → roadmap close
+    R0。
+  reproduction:
+  - mf release freeze --version 1.0.3 --note ... --source-dir <delivery> → 已冻结，release
+    show 显示 status=frozen。
+  - mf state rebuild → mf roadmap close R0 → 错误“还未冻结发布清单”。
+  - 仅加 --force 才关闭成功。
+  expected: freeze 成功后 roadmap close 识别同一 release 清单（按 roadmap/version 匹配），不需 --force；错误信息区分“未冻结/已冻结但已发布/版本不匹配”。
+  actual: freeze 成功但 close 仍报未冻结；只能 --force，审计上无法区分真实缺失与工具误判。
+  evidence:
+  - release/RELEASE-1.0.3.yaml status=frozen；release show project_version=1.0.3。
+  - '2026-11-28 02:16 mf roadmap close R0 报错；加 --force 后“已关闭: R0”。'
+  - close_note 记录 --force 原因（R0 关闭记录）。
+  affected:
+  - src/meta_flow/roadmap.py / release.py（close 的 release 检查）
+  - 阶段切换（P4 exit/P5 done）与 release manifest stage 字段一致性
+acceptance:
+- freeze 成功且版本/roadmap 匹配时，roadmap close 不再报未冻结；不需要 --force。
+- 错误信息区分：无清单 / 清单非 frozen / 版本不匹配 / 已发布；给出具体修复命令。
+- 测试覆盖 P4/P5 阶段切换后 close 识别 frozen manifest；--force 仍保留为审计例外。
+testing_plan: 构造 R0/P4→P5 流程，freeze 后 close 断言成功；构造未 freeze/版本不匹配断言失败与准确错误；回归 R0 关闭记录。
+rollback: 仅修正检查逻辑，无数据迁移；异常时可保留 --force 并提示工具缺口。
+privacy:
+  sanitized: true
+  removed: []
+source_record: BUG-0023
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-30T05:50:10.713220+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0050.yaml
+digest: sha256:7d261ef9e3852d18d2bf4c8639d94e872e20eddd58a4220626c01bc82f3f2182

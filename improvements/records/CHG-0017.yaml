@@ -1,0 +1,41 @@
+id: CHG-0017
+kind: change
+title: 需求/规格追踪闭环与任务卡最小化
+status: open
+source_mfp: MFP-0020
+source_project: meta-flow
+acceptance:
+- id: E1
+  method: automated
+  expect: '`mf req trace` 输出 REQ→SPEC→TASK→证据→VR→RELEASE 链路，并包含 BUG/MFP/CHG 关联；能检测孤儿（无
+    SPEC/TASK/证据/VR 的 REQ，无 REQ/SPEC 的 TASK，未关闭的 BUG/MFP）并返回非零或明确告警。
+
+    '
+- id: E2
+  method: automated
+  expect: '任务卡最小字段模板可用；module、spec_ids、evidence 进入任务卡/校验；长描述/风险移出任务卡；旧任务卡仍可读取；`mf
+    task show` 自动生成人读摘要。
+
+    '
+- id: E3
+  method: automated
+  expect: '`mf status`/`mf req show` 提供活跃需求/规格/BUG/MFP 状态与证据摘要；默认查询只含活跃项，`--all`/`--history`
+    才查冷区/全量；不要求手工维护第二份状态。
+
+    '
+- id: E4
+  method: automated
+  expect: '阶段门/发布门提供一次性全量对账（REQ/SPEC/TASK/证据/VR/BUG/MFP/CHG），输出孤儿/未关闭/未链接项；对账结果可审计。
+
+    '
+- id: E5
+  method: automated
+  expect: '文件数量控制生效：一任务一 TASK.yaml + 可选证据目录；handoff 仅跨会话/未决；REVIEW 单文件；不强制 dev-record；模板/示例与全量
+    pytest、ruff 通过。
+
+    '
+created_at: '2026-11-30T06:25:47.040908+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

@@ -1,0 +1,147 @@
+id: MFP-0016
+title: 五阶段流程细化与任务粒度/验证绑定
+status: submitted
+priority: should
+category: template
+classification: change
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-26T02:51:00.469406+00:00'
+  mf_version: 0.1.1
+  platform: linux
+  agent: manager
+problem: '当前 PHASE.md 只定义 P1–P5 的目标与退出条件，没有给出各阶段的任务拆解规则和验证绑定：
+
+  - P1 缺“需求基线 + 版本 E2E 计划 + Roadmap 刷新”的明确产物与用户确认点；
+
+  - P2 缺“需求→SPEC→模块/接口→规格-模块矩阵”的规则，规格是否落入模块、是否跨模块没有判定标准；
+
+  - P3 缺“按模块编排任务”和“跨模块规格单设验证任务”的规则，任务粒度仍靠“一次 worker 会话可完成”这一主观标准；
+
+  - P4 缺“按需求聚类验收 + 单条需求状态双轨”的规则，容易逐条验收或漏验；
+
+  - P5 缺发布固定工作清单（freeze、发布说明、用户手册、安装/升级 smoke、归档、门禁），当前只强调 bug 修复。
+
+  结果是任务粒度、规格归属、验证方式和阶段验收策略依赖 manager 个人判断，跨任务/跨阶段不一致。
+
+  '
+context:
+  scenario: '2026-11-26 用户与 manager 对齐五阶段模型：P1 对齐需求与版本 E2E；P2 完成规格、预研预验证、模块/接口设计与规格-模块映射；P3
+    按模块实施、按规格验证、跨模块规格单设验证任务；P4 按需求聚类验收；P5 处理 bug 与发布固定工作。
+
+    当前 R0-P4 已存在 T017 高风险批处理、T014/T015 验证任务和 T019/T020 评审链路，但阶段 PLAN 的任务表按原任务/BUG
+    合并组织，没有模块/规格维度。
+
+    外部 SDD 实践（Spec Kit 按 user story 分 phase + checkpoint；Kiro requirements/design/tasks
+    逐任务；cc-sdd boundary-first + 每任务独立 reviewer；Anthropic harness 一次一个 feature）提供了拆解参照，但
+    meta-flow 需要自己的治理化落地。
+
+    '
+  reproduction:
+  - 阅读 standards/PHASE.md，确认只有阶段目标/退出条件，没有阶段输入、拆解规则、验证规则和阶段产物清单。
+  - 阅读 standards/TASK-CARD.md，确认 DoR 第 8 条只写“规模一次 worker 会话可完成；过大拆分”，没有“可独立验证增量”标准，也没有
+    acceptance 与验证命令/证据的绑定要求。
+  - 阅读 roadmap/R0/phases/P4/PLAN.md，确认任务表按原任务/BUG 合并（T017）和 verify 任务组织，没有 module/spec_ids/规格-模块矩阵字段。
+  - 检查 P4 退出条件与 P5 计划，确认 P4 没有聚类验收规则，P5 没有发布固定工作清单。
+  expected: '1. PHASE.md 每个阶段增加：输入、输出/过程交付件、任务拆解规则、验证规则、退出条件；明确 P1 需求基线/版本 E2E、P2
+    规格-模块矩阵、P3 按模块编排与跨模块验证、P4 聚类验收、P5 发布固定工作。
+
+    2. 新增“规格-模块矩阵”模板：spec_id、规格摘要、主责模块、参与模块、模块间接口/契约、验证任务、状态；支持一个规格落多个模块、一个模块承载多个规格；跨模块规格必须生成独立验证任务。
+
+    3. TASK-CARD.md 的 DoR 增加：任务必须是“可独立验证的增量”；每个 acceptance 绑定验证方式（automated/manual/e2e）、命令或证据路径；每个
+    BUG/MFP 至少一个自动化用例（含负向/安全）。
+
+    4. P3 任务卡支持 module、spec_ids、verification/evidence 字段；若现行 CLI schema 不支持，先在模板和阶段
+    PLAN 中落地并同步记录工具缺口。
+
+    5. P4 验收模板增加“需求聚类验收（用户旅程/功能域/风险）+ 单条 REQ 状态表”双轨；聚类不替代逐条需求状态。
+
+    6. P5 模板增加发布固定工作清单：release freeze、发布说明、用户手册、安装/升级 smoke、归档、P5 门禁。
+
+    7. manager/worker agent 模板同步阶段职责与粒度规则；新规则只对新建任务/新阶段生效，不追溯已验收任务。
+
+    '
+  actual: '现行 PHASE.md、TASK-CARD.md、PHASE-PLAN 模板、TASK.yaml 模板和 agent 模板均未定义上述内容；任务卡没有
+    module/spec_ids，阶段 PLAN 没有规格-模块矩阵，P4/P5 验收策略不完整。
+
+    '
+  evidence:
+  - standards/PHASE.md：仅阶段目标/退出条件，缺阶段输入、拆解规则、验证规则。
+  - standards/TASK-CARD.md：DoR 第 8 条为主观粒度标准；acceptance 无 verification/evidence 绑定。
+  - roadmap/R0/phases/P4/PLAN.md：T017 批处理与 T014/T015 验证任务；无 module/spec_ids/规格-模块矩阵。
+  - knowledge/SDD-PRACTICES.md：外部工具按 user story/文件边界/feature 拆解，checkpoint/独立评审/一次一个
+    feature 的经验。
+  - 外部来源：github/spec-kit tasks-template.md；Anthropic《Effective harnesses for long-running
+    agents》；martinfowler.com sdd-3-tools；Marmelab SDD 批评。
+  affected:
+  - standards/PHASE.md
+  - standards/TASK-CARD.md
+  - standards/ACCEPTANCE.md
+  - standards/VERIFICATION.md
+  - templates/PHASE-PLAN.md
+  - templates/TASK.yaml
+  - workspace/CLAUDE.md（manager/worker agent 模板）
+  - meta-flow 模板渲染与阶段 PLAN/TASK 生成逻辑（maintainer）
+acceptance:
+- id: E1
+  method: artifact
+  expect: 'PHASE.md 的 P1–P5 每阶段均包含输入、输出/过程交付件、任务拆解规则、验证规则、退出条件；P2 明确规格-模块矩阵，P3 明确按模块编排与跨模块规格验证任务，P4
+    明确聚类验收+单条需求状态双轨，P5 明确发布固定工作清单。
+
+    '
+- id: E2
+  method: artifact
+  expect: '新增规格-模块矩阵模板，含 spec_id、主责模块、参与模块、接口/契约、验证任务、状态字段；示例覆盖一个规格落多模块、一个模块承载多规格、跨模块验证任务三种情况。
+
+    '
+- id: E3
+  method: artifact
+  expect: 'TASK-CARD.md 与 TASK.yaml 模板增加 module、spec_ids、verification/evidence（或等价字段）；DoR
+    增加“可独立验证增量”“acceptance 绑定验证方式/证据”“每个 BUG/MFP 至少一个自动化用例（含负向/安全）”；旧任务不追溯。
+
+    '
+- id: E4
+  method: artifact
+  expect: 'P4 验收模板含需求聚类标准（用户旅程/功能域/风险）、聚类覆盖矩阵和单条 REQ 状态表；P5 模板含 freeze、发布说明、用户手册、安装/升级
+    smoke、归档、门禁清单。
+
+    '
+- id: E5
+  method: artifact
+  expect: 'manager/worker agent 模板与 `mf task prompt` 提示同步阶段职责、任务粒度、跨模块验证规则；不新增用户人工门（除既有
+    P1/P4/P5 门）。
+
+    '
+- id: E6
+  method: automated
+  expect: '模板渲染/示例阶段 PLAN/TASK 卡通过仓库校验；`mf doctor` 无新增错误；在 meta-flow 自身和至少一个试点项目可按新模板生成阶段
+    PLAN 与任务卡；全量 pytest/ruff 通过（若涉及 CLI/模板逻辑）。
+
+    '
+testing_plan: '- 模板仓库校验：渲染 PHASE-PLAN、TASK.yaml、规格-模块矩阵示例；检查必填字段和引用。
+
+  - 样例演练：用一个需求（含跨模块）走 P2→P3→P4，验证规格-模块矩阵、模块任务、跨模块验证任务、聚类验收和单条 REQ 状态双轨。
+
+  - 回归：旧任务卡/旧阶段 PLAN 仍可读取；mf doctor；模板单元测试（如涉及）。
+
+  '
+rollback: '恢复旧版 PHASE.md、TASK-CARD.md、ACCEPTANCE.md、VERIFICATION.md、PHASE-PLAN/TASK
+  模板和 agent 模板；新模板保留为可选，不影响已验收任务。
+
+  '
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-26T02:52:41.256673+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0016.yaml
+digest: sha256:3d4af7d66df57a62b09fd322fd51483e6b350b2a266c6ecaf085b21d580f9017

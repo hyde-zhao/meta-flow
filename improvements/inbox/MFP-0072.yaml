@@ -1,0 +1,135 @@
+id: MFP-0072
+title: claude --agent maintainer 启动的会话被角色推导判定为 manager（manager/maintainer 共工作目录）
+status: submitted
+priority: must
+category: cli
+classification: bug
+source:
+  project: meta-flow
+  role: user
+  created_by: manager
+  created_at: '2026-11-30T06:23:00.943424+00:00'
+  mf_version: 1.2.3
+  platform: linux
+  agent: manager
+problem: '使用 `claude --agent maintainer` 启动的 Claude Code 会话，`mf role` 仍判定为 manager
+
+  （source=anchor、anchor.source=session-start），导致该会话内所有 maintainer 命令被拒绝：
+
+  `mf dev status` → “dev 命令只允许 maintainer”；`mf improve sync` → “MFP 同步只允许
+
+  meta-flow maintainer”；`mf dev improve import/archive` 同样不可用。PreToolUse hook 也按
+
+  manager 边界拦截交付库源码读取。会话内执行 `mf role --as maintainer` 被拒：“非 TTY
+
+  环境不能切换角色；AI 会话不得自升级”。
+
+
+  根因：会话启动的 SessionStart/hook 角色推导只看工作区根目录
+
+  （/home/hyde/projects/meta-flow → manager），未消费 `claude --agent maintainer` 的
+
+  agent 身份；manager 与 maintainer 共用同一工作区根，anchor 键只含 session_id，无法区分
+
+  同一根目录下的不同 agent 会话。结果是 maintainer 只有“用户终端手动切角色/手改 anchor”
+
+  这一条非标准通道，维护 vs 项目管理的工作流在工具层不可用。
+
+  '
+context:
+  scenario: '2026-11-30，用户以 `claude --agent maintainer` 打开本会话
+
+    （session 28c12878-e99f-441e-9e37-c753c5312712，cwd=/home/hyde/projects/meta-flow），
+
+    要求在 maintainer 会话处理 MFP 对账。`mf role --json` 返回 role=manager、
+
+    source=anchor、anchor.source=session-start；anchor 文件
+
+    `.meta-flow/session-roles/bf9cb962f9bf2d9ee3b127499aa4e728.yaml` 为 role: manager。
+
+    manager 与 maintainer 共用工作区根，同时存在 manager 会话与 worker 子项目会话。
+
+    '
+  reproduction:
+  - 用户终端：`claude --agent maintainer`（cwd=/home/hyde/projects/meta-flow）
+  - 会话内：`mf role --json` → role=manager, source=anchor, anchor.source=session-start
+  - '会话内：`mf dev status` → 错误: dev 命令只允许 maintainer'
+  - '会话内：`mf improve sync --project-dir /home/hyde/projects/meta-flow` → 错误: MFP 同步只允许
+    meta-flow maintainer'
+  - '会话内：`mf role --as maintainer --reason ...` → 错误: 非 TTY 环境不能切换角色；AI 会话不得自升级'
+  - 对照：`.meta-flow/session-roles/<hash>.yaml` 的 role=manager，root/workspace_root 均为工作区根
+  expected: 'A. 会话启动时识别 agent 身份（`--agent maintainer`、agent 配置或等价启动参数），
+
+    将会话 anchor 写成 maintainer；manager/maintainer 共用工作区根时按 agent 区分 anchor，
+
+    使 maintainer 会话可直接使用 `mf dev`/`mf improve sync`/`mf dev improve`，manager
+
+    会话仍按 manager 隔离。
+
+    B. 若共目录方案无法可靠区分，则支持将 maintainer 安装到 `<根>/.meta-flow`（独立
+
+    agent 安装目录/启动入口）：`mf install maintainer --project-dir <根>`（或等价命令）
+
+    生成 maintainer 专用启动配置与 anchor 推导规则；manager 不受影响；安装/卸载/升级幂等。
+
+    C. 不允许 AI 会话自行伪造 agent 提权；显式 agent 声明仅接受启动参数/用户 TTY/安装器
+
+    写入的可信来源。
+
+    '
+  actual: '会话 anchor 固定为 manager；`--agent maintainer` 被忽略；maintainer 命令与源码边界
+
+    全部拒绝；只能由用户在终端手改 anchor 或删除 anchor 回退 user-tty 角色。
+
+    '
+  evidence:
+  - '`mf role --json`：role=manager, source=anchor, session_id=28c12878-e99f-441e-9e37-c753c5312712'
+  - '.meta-flow/session-roles/bf9cb962f9bf2d9ee3b127499aa4e728.yaml：role: manager,
+    source: session-start'
+  - '`mf dev status` / `mf improve sync` 的 maintainer-only 拒绝输出'
+  - '`mf role --as maintainer` 的非 TTY 拒绝输出'
+  affected:
+  - 会话启动与角色推导（SessionStart/hook、anchor 写入）
+  - '`mf role` 解析、anchor 键与优先级'
+  - '`mf install`/`mf upgrade` 对 maintainer agent 的安装位置与启动入口'
+  - docs：maintainer 会话启动、角色隔离与并发说明
+acceptance:
+- 'A1: 以 `claude --agent maintainer` 启动的会话，`mf role` 返回 maintainer（source 可为 anchor/session-start），无需用户手改
+  anchor 或 TTY 切换。'
+- 'A2: 该会话内 `mf dev status`、`mf dev improve list`、`mf improve sync` 可用；manager 会话仍拒绝相同命令（角色隔离不回归）。'
+- 'A3: manager 与 maintainer 共用工作区根时可并发，两个会话 anchor 互不覆盖；anchor 记录 agent 身份或等价区分字段。'
+- 'A4: 备选方案：若采用 `<根>/.meta-flow` 独立安装，`mf install maintainer --project-dir <根>`（或等价入口）生成可识别的
+  maintainer 启动配置；安装/卸载/升级幂等；文档给出两种方案的选择条件。'
+- 'A5: 负向：AI 会话内伪造 `MF_ROLE`/agent 参数不得提权；非 TTY 仍不能 `mf role --as`；遗留/冲突 anchor 有显式清理路径。'
+- 'A6: 回归：worker 子项目、manager 项目根、reviewer 会话的角色推导不变；`mf doctor --global/--path` 无新增
+  warning。'
+testing_plan: '单测：会话启动角色推导（--agent maintainer/manager/worker、无 agent 回退目录推导）；
+
+  anchor 键含 session_id+agent；并发会话不互相覆盖；负向：伪造 agent/环境变量、非 TTY 切换。
+
+  集成：真实 `claude --agent maintainer` 或钩子输入模拟启动后 `mf role --json`、
+
+  `mf dev status`；manager 会话对照拒绝。
+
+  安装：`mf install maintainer` 到 `<根>/.meta-flow` 的幂等/卸载/升级；doctor 检查。
+
+  '
+rollback: '保留现有按目录推导为回退；agent 识别失败时回退 manager 并给出显式提示；
+
+  anchor 文件可删除重建，不迁移历史格式（仅增字段）；独立安装方案可整体卸载，不影响 manager 会话。
+
+  '
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-30T06:23:26.441352+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0072.yaml
+digest: sha256:119d2312fc123022914c305e60f3a896d7e02b1c4fb827e8787677c6741c532e

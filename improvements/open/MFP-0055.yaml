@@ -1,0 +1,63 @@
+id: MFP-0055
+title: roadmap close 后 release check 与 req trace 看不到归档 manifest/任务/VR（R1 实证）
+status: accepted
+priority: should
+category: bug
+classification: bug
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-28T11:10:00+00:00'
+  mf_version: 1.1.0
+  platform: linux
+  agent: manager
+problem: '`mf roadmap close R1` 成功后，release/RELEASE-1.1.0.yaml 被移入 archive/R1/release：
+  ① `mf release check --version 1.1.0 --require-tag` 报 release_manifest 不存在（即使发布已推送、
+  release show 仍显示 published=true）；② `mf req trace --check`（含 --archive/--all/--roadmap
+  R1） 对已 released 的 REQ-0024–0027 报“无 TASK 关联/无 VR”，尽管 P5 REPORT 与 archive/R1 内有任务/VR；
+  ③ 归档查询需 `mf archive show --reason`，而 release/trace 不回退归档。导致 close 后无法用标准命令 复核已发布版本与需求追踪。'
+context:
+  scenario: R1 1.1.0 发布后：maintainer commit bbbafff、tag v1.1.0/v1.0.3 push、全局 mf 1.1.0；
+    manager release show published=true、P5 exit、roadmap close R1 → archive/R1。随即 release
+    check/trace 失败（doctor OK）。
+  reproduction:
+  - '`mf release check --version 1.1.0 --project-dir <contract> --source-dir <delivery>
+    --require-tag` → FAIL release_manifest 缺失（manifest 已在 archive/R1/release）。'
+  - '`mf req trace --check --archive` / `--all --archive` → REQ-0025/26/27 无 TASK
+    关联、状态 released 但无 VR。'
+  - '`mf release show` 仍可显示 manifest（published=true），说明读取路径与 release check 不一致。'
+  expected: close 后 release check/trace 能解析归档（或 close 保留发布索引/指针）；查询命令语义一致； 归档读取遵守
+    reason/READ-LOG，不要求用户手工拼接 archive 路径。
+  actual: close 后 release check/trace 失明；release show 与 check 路径不一致；需求追踪出现假孤儿。
+  evidence:
+  - R1 close：archive/R1/release/RELEASE-1.1.0.yaml；ROADMAP R1 close_note。
+  - release check FAIL 输出；release show published=true；req trace --check --archive
+    输出。
+  - P5 REPORT（archive/R1/phases/P5/REPORT.md）含任务/VR；doctor OK。
+  affected:
+  - src/meta_flow/release.py（release check manifest 查找；show 路径）
+  - src/meta_flow/req.py / trace.py（归档任务/VR 扫描）
+  - roadmap close/archive 移动逻辑（发布索引保留）
+acceptance:
+- close 后 `mf release check --version <v>` 能识别归档 manifest（或提供归档索引路径），与 release show
+  一致。
+- req trace 对 archived released REQ 能解析归档任务/VR，或明确排除并给出原因，不报假孤儿。
+- 归档读取仍遵守 reason/READ-LOG 与权限；测试覆盖 close 前后 release/trace。
+testing_plan: 构造 R close → archive 后 release check/show 与 trace 断言；回归未 close 项目行为；负向：无权限/无
+  reason 归档读取拒绝。
+rollback: 仅查询/索引逻辑；异常可回退为“close 保留 release manifest 副本/指针”的过渡方案。
+privacy:
+  sanitized: true
+  removed: []
+source_record: BUG-0028
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-30T05:50:11.318464+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0055.yaml
+digest: sha256:cf3faebe059f1a65500b8f4dbe36176730bac83e4cfd0e348427ce47e70f8cb7

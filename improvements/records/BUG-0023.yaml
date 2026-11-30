@@ -1,0 +1,15 @@
+id: BUG-0023
+kind: bug
+title: roadmap close 误报未冻结发布清单（release freeze 成功后仍拒绝）
+status: open
+source_mfp: MFP-0050
+source_project: meta-flow
+acceptance:
+- freeze 成功且版本/roadmap 匹配时，roadmap close 不再报未冻结；不需要 --force。
+- 错误信息区分：无清单 / 清单非 frozen / 版本不匹配 / 已发布；给出具体修复命令。
+- 测试覆盖 P4/P5 阶段切换后 close 识别 frozen manifest；--force 仍保留为审计例外。
+created_at: '2026-11-30T06:25:48.666415+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

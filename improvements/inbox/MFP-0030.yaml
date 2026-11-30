@@ -1,0 +1,69 @@
+id: MFP-0030
+title: task 提交快照把 gitignored 构建产物判为越界，阻塞 worker 提交
+status: submitted
+priority: must
+category: bug
+classification: bug
+source:
+  project: meta-flow
+  role: worker
+  created_by: worker
+  created_at: '2026-11-26T07:39:31.221151+00:00'
+  mf_version: 1.0.1
+  platform: linux
+  agent: worker
+problem: mf task submit 的越界检查基于 task start 生成的 evidence/worktree-start.json 快照， 会把任务开始前已存在、且被
+  .gitignore 忽略的构建产物（src/meta_flow.egg-info/*）列为 “变更超出 allowed_paths”并拒绝提交；删除（git
+  clean）或重建后仍报同样的 6 个文件， 说明检查使用基线列表而非当前工作区，且未排除 gitignored 路径。worker 无法通过任何合法通道 清理（rm
+  被 guard 拒绝；git clean 放行但无法改变基线），任务永久无法提交。
+context:
+  scenario: R0-P4-T025 按任务提示用 UV_NO_CACHE=1 mf dev install --yes 验证安装与 MFP-0029， 源码树生成
+    src/meta_flow.egg-info（.gitignore 已含 *.egg-info/）；随后 mf task submit 连续失败。
+  reproduction:
+  - 在交付仓执行 UV_NO_CACHE=1 mf dev install --yes（或任何从源码构建），确认 src/meta_flow.egg-info/*
+    生成。
+  - 确保该目录在 task start 前已存在（本仓 pyproject 的 editable 安装也会生成）。
+  - worker 执行 mf task submit <id> --handoff ... --dev-record ...。
+  - 观察：拒绝提交，列出 src/meta_flow.egg-info/{PKG-INFO,SOURCES.txt,dependency_links.txt,entry_points.txt,requires.txt,top_level.txt}
+    outside allowed_paths。
+  - 执行 git clean -fdx -- src/meta_flow.egg-info 删除后重新提交，仍报相同 6 个文件（基线快照残留）。
+  - 重新构建（UV_NO_CACHE=1 mf dev install --yes）后提交，仍报相同列表。
+  expected: 提交越界检查应只比较任务活动窗口内的变更，并排除 .gitignore 忽略的路径（或至少排除 task start 时已存在的未跟踪构建产物）；任务
+    allowed_paths 外的构建产物不应阻塞提交。 同时 worker 本地副本（.meta-flow/dev-records|handoffs）应可写（当前
+    guard 拒绝，与 packet “本地副本可用”不一致）。
+  actual: 任务无法提交：基线快照含 gitignored egg-info，任何状态（存在/删除/重建）都判越界； worker 清理通道被 guard
+    拒绝。
+  evidence:
+  - worktree-start.json 含 src/meta_flow.egg-info/* 6 项（任务开始前 mtime）
+  - submit 报错：变更超出 allowed_paths/forbidden，拒绝提交：src/meta_flow.egg-info/PKG-INFO 等
+    6 文件
+  - git clean -fdx -- src/meta_flow.egg-info 后 submit 仍报同一列表
+  - UV_NO_CACHE=1 mf dev install --yes 重建后 submit 仍报同一列表
+  - rm -rf src/meta_flow.egg-info 被 guard 拒绝：worker Bash 写入不在任务 allowed_paths 内
+  - Write .meta-flow/dev-records/R0-P4-T025.md / .meta-flow/handoffs/R0-P4-T025.md
+    被 guard 拒绝
+  affected:
+  - src/meta_flow/task.py（submit 越界检查 / worktree-start 快照）
+  - src/meta_flow/guard.py（worker 清理构建产物与本地副本写通道）
+  - 所有运行 dev install / 源码构建后提交任务的 worker
+acceptance:
+- task submit 的越界检查排除 .gitignore 忽略路径与 task start 前已存在的未跟踪文件；回归用例覆盖构建产物存在时提交成功。
+- worker 可用受控方式清理自己产生的构建产物（或 dev install 不污染源码树）。
+- 本地副本 .meta-flow/dev-records|handoffs 按 packet 声明可写，或 packet 移除该声明并文档说明。
+testing_plan: 单测：构造 worktree-start 快照含 ignored egg-info，提交时允许；修改 allowed 外源码仍拒绝。
+rollback: 仅检查逻辑/通道调整，无数据风险。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+imported_from: /tmp/MFP-0030.yaml
+submitted_at: '2026-11-26T07:44:26.006040+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0030.yaml
+digest: sha256:dea4de584b3efcdf73b897557a2ad5c717ac93c850c2dd7c4fe647c1bd6c3420

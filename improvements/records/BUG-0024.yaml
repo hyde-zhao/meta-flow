@@ -1,0 +1,21 @@
+id: BUG-0024
+kind: bug
+title: archive 内容无法按 reason 导出：manager 复制归档原文被 guard 阻断，designer 无法读取 R0 设计输入（C-1）
+status: open
+source_mfp: MFP-0051
+source_project: meta-flow
+acceptance:
+- 新增受控导出：`mf archive show <R> --reason <r> --file <path>` 或 `--export <dest>` 可导出指定文件内容，写
+  READ-LOG 与 sha256；目标目录白名单（如 roadmap/R{current}/phases/P{current}/inputs/）。
+- manager 可执行 `mf archive export <R> --reason <r> --to <inputs-dir>`，生成来源清单（archive
+  路径/digest）；不放开 archive 写。
+- '`mf context expand <archive path> --reason` 与导出通道语义一致（允许或明确提示改用 export），不再被 guard
+  无条件拦截。'
+- designer 仍 deny archive/**，只能读当前 R inputs 副本；用户显式授权时可记录授权依据（如 CHG/任务卡）。
+- 负向：无 reason、伪造 reason、目标越界、路径穿越、非 manager 导出 → deny + 审计。
+- 测试覆盖 manager Read/Bash/context expand/export 四类通道与负向矩阵。
+created_at: '2026-11-30T06:25:48.781138+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

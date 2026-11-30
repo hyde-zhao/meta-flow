@@ -1,0 +1,21 @@
+id: BUG-0030
+kind: bug
+title: claude --agent maintainer 启动的会话被角色推导判定为 manager（manager/maintainer 共工作目录）
+status: open
+source_mfp: MFP-0072
+source_project: meta-flow
+acceptance:
+- 'A1: 以 `claude --agent maintainer` 启动的会话，`mf role` 返回 maintainer（source 可为 anchor/session-start），无需用户手改
+  anchor 或 TTY 切换。'
+- 'A2: 该会话内 `mf dev status`、`mf dev improve list`、`mf improve sync` 可用；manager 会话仍拒绝相同命令（角色隔离不回归）。'
+- 'A3: manager 与 maintainer 共用工作区根时可并发，两个会话 anchor 互不覆盖；anchor 记录 agent 身份或等价区分字段。'
+- 'A4: 备选方案：若采用 `<根>/.meta-flow` 独立安装，`mf install maintainer --project-dir <根>`（或等价入口）生成可识别的
+  maintainer 启动配置；安装/卸载/升级幂等；文档给出两种方案的选择条件。'
+- 'A5: 负向：AI 会话内伪造 `MF_ROLE`/agent 参数不得提权；非 TTY 仍不能 `mf role --as`；遗留/冲突 anchor 有显式清理路径。'
+- 'A6: 回归：worker 子项目、manager 项目根、reviewer 会话的角色推导不变；`mf doctor --global/--path` 无新增
+  warning。'
+created_at: '2026-11-30T06:26:35.366282+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

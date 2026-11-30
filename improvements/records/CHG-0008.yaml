@@ -1,0 +1,19 @@
+id: CHG-0008
+kind: change
+title: 安全类任务的验收与自验基线：威胁模型 + 白名单豁免负向矩阵 + fail-closed
+status: done
+source_mfp: MFP-0033
+source_project: meta-flow
+acceptance:
+- TASK-CARD 规范与任务模板：security/guard/权限/白名单类任务必须含威胁模型、负面不变量、负向矩阵 （首项、前缀命令、参数伪装、操作符/替换、跨项目、越界），并给出
+  BUG-0017 示例；缺项时 validate/doctor 警告或拒绝。
+- VERIFICATION 规范：L1 自验证据标准（正/负例表、攻击面矩阵）；安全类任务的独立评审必须复现 负向命令；发布/重装后真实 hook 复验要求。
+- agent 模板：worker 安全类任务先写负面不变量再实现；manager 派发安全类任务时检查威胁模型/ 负向矩阵；模板与 standards 一致。
+- SPEC-005/M03：上下文与守卫安全不变式（只读 expand 仅首个可执行词元 豁免、fail-closed、 审计），映射 REQ-0007。
+- 回归/示例：以 BUG-0017 为模板示例与测试夹具；现有安全边界不回归；全量 pytest/ruff/doctor/sync 通过。
+- 追踪：MFP-0033 映射后续任务（T031 候选）与 M03，R0-MAPPING 同步。
+created_at: '2026-11-30T06:25:22.312008+00:00'
+resolution:
+  version: 1.0.3
+  commit: null
+  note: 历史回填（2026-11-30）：contract 已 resolved（1.0.3，T033/T034 安全基线）

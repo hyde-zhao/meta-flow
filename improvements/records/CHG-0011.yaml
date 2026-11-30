@@ -1,0 +1,37 @@
+id: CHG-0011
+kind: change
+title: T035 多轮返工复盘：安全任务威胁模型、锚点 API 与负向矩阵改进
+status: done
+source_mfp: MFP-0041
+source_project: meta-flow
+acceptance:
+- id: A1
+  method: artifact
+  expect: 安全类任务卡必须含信任边界/攻击者能力/不可防范围与风险接受人；`fail_closed` 仅用于可证明范围；manager/designer
+    在实现前确认（模板/standards 更新并提供示例）。
+- id: A2
+  method: automated
+  expect: 角色锚点写入 API 不对外暴露；TTY/session/来源校验在最低层强制；user-tty 只影响指定会话或下一次 SessionStart；SessionStart
+    使用不可伪造凭据或独立进程/OS 隔离 （或明确文档化威胁模型边界）；负向用例覆盖 module/subprocess/list/alias/importlib/
+    getattr/字符串拼接/cd/嵌套 shell/环境变量/session_id。
+- id: A3
+  method: automated
+  expect: 新增“入口 × 变形 × shell × 环境”负向矩阵测试模板/用例生成指南；安全任务 验收给出具体命令与期望，不只给 N1–N6 高层条目。
+- id: A4
+  method: automated
+  expect: 任务代码原子提交（一任务一 commit），不得与他人的 MFP/BUG 修复混合；任务 期间返工门/锚点语义变更走 CHG 并重新基线；review/submit
+    记录拆分提交证据。
+- id: A5
+  method: automated
+  expect: 工具缺口闭环或降级：MFP-0011 must_read 直接路径、MFP-0012 expand 分段/任务 预算、MFP-0013 worker
+    只读 workspace check 或 A5 命令分离、MFP-0014 review packet 预算、NEEDS_REWORK 无需 manager
+    手动 accept 的自动回流、user-tty 过期/会话绑定。
+- id: A6
+  method: artifact
+  expect: 连续两轮同类安全绕过时暂停实现，回到设计/威胁模型评审并记录决策；review handoff 的 next/rework_scope/rework_requires
+    与实际工具状态一致。
+created_at: '2026-11-30T06:25:28.240334+00:00'
+resolution:
+  version: 1.0.3
+  commit: 52abe4e
+  note: 历史回填（2026-11-30）：contract 已 resolved（1.0.3，commit 52abe4e）

@@ -1,0 +1,16 @@
+id: BUG-0027
+kind: bug
+title: maintainer-owned task 的 next_owner 校验自相矛盾（ready 要求 maintainer，枚举却拒绝）
+status: open
+source_mfp: MFP-0054
+source_project: meta-flow
+acceptance:
+- next_owner 枚举与状态期望一致：maintainer 合法或明确禁止并统一错误；task validate/doctor/task prompt 一致。
+- maintainer-owned release 任务可 ready/start/submit/accept（或文档明确由 manager 执行、状态机不要求
+  maintainer）。
+- 回归 task 状态机/doctor/state reconcile 测试；worker/manager/designer 任务行为不变。
+created_at: '2026-11-30T06:25:49.140188+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

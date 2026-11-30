@@ -1,0 +1,68 @@
+id: MFP-0009
+title: MFP 契约层只存契约：字段拆分与实施层导入
+status: accepted
+priority: should
+category: change
+classification: undecided
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-25T06:41:11.312951+00:00'
+  mf_version: 0.1.1
+  platform: linux
+  agent: manager
+problem: meta-flow 自托管时，契约库 `meta-flow-contract/improvements/` 与实施层 `meta-flow/improvements/`
+  都保存完整 MFP；复现、证据、影响面、testing_plan、rollback 等实施细节在两层重复，契约库事实上承担实施队列职责，与“contract 只存契约”的治理约定冲突。
+context:
+  scenario: manager 在 R0-P4 创建 MFP-0008 并在 contract 校验、提交；同一份实施细节还需 maintainer 再导入
+    meta-flow/improvements。
+  reproduction:
+  - 执行 `mf improve new --title ...`（contract 契约层）。
+  - 填写 problem/context/evidence/affected/testing_plan/rollback 等完整字段。
+  - 执行 `mf improve validate` 与 `mf improve submit`。
+  - 观察 contract 与 meta-flow/improvements 均出现完整实施细节。
+  expected: 契约层只保存 MFP 契约（id/title/source/priority/acceptance/inbox_ref/映射）；完整实施包只存在于全局
+    inbox 传输快照与 meta-flow/improvements；实施后回填 source_record/resolution。
+  actual: '`mf improve validate` 要求在 contract 中提供完整实施字段；实施层另行保存完整包，形成两份实施真相。'
+  evidence:
+  - MFP-0008 契约文件包含 problem/context.reproduction/evidence/affected/testing_plan/rollback
+    全部实施字段。
+  - standards/IMPROVEMENTS.md 原 §2 将契约层定义为“MFP 提案与治理真相”，未区分契约字段与实施字段。
+  - meta-flow/improvements/inbox 与 open 已保存 MFP-0001..0005 完整包。
+  affected:
+  - src/meta_flow/improve.py（MFP 模型、校验、提交）
+  - src/meta_flow/cli.py（improve 命令）
+  - src/meta_flow/templates.py（standards/README 模板）
+  - standards/IMPROVEMENTS.md（已在本轮修订，见 §12）
+  - tests/test_improve.py
+acceptance:
+- id: E1
+  method: artifact
+  expect: 契约层只保存契约字段（id/title/source/priority/acceptance/inbox_ref/映射），实施细节不在契约层校验或保存。
+- id: E2
+  method: automated
+  expect: 完整实施包由 maintainer 导入时写入实施层；全局 inbox 保留完整传输快照，source_record/inbox_ref 正确关联。
+- id: E3
+  method: automated
+  expect: 已提交 MFP 快照兼容读取；拆分前后历史 MFP 均可追溯。
+- id: E4
+  method: automated
+  expect: 回归覆盖契约校验、实施层导入、旧快照兼容；全量 pytest 与 ruff 通过。
+testing_plan: 新增/调整 tests/test_improve.py：契约字段校验、实施字段拒绝或剥离、实施层导入与 source_record 关联、旧快照兼容；全量
+  pytest 与 ruff。
+rollback: 还原 improve 校验与模型字段拆分，恢复契约层完整字段校验。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-25T06:41:30.814915+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0009.yaml
+digest: sha256:59f2eef9fbe8557edcf6ada2c31e1fc5e0237753d7619afc9e8dde9152e4b7a9

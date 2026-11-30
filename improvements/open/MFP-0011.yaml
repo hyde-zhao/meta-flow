@@ -1,0 +1,64 @@
+id: MFP-0011
+title: 同一交付工作区的并行任务提交快照互相污染
+status: accepted
+priority: should
+category: bug
+classification: undecided
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-25T07:07:35.487099+00:00'
+  mf_version: 0.1.1
+  platform: linux
+  agent: manager
+problem: '`mf task submit` 用整个交付工作区相对任务启动快照比较变更；同一工作区内的并行任务、或任务期间出现的其他任务改动，会被计入本任务
+  diff 并判为 outside allowed_paths。结果是路径完全不相交的两个任务也无法在同一工作区并行提交，任务只能全串行。'
+context:
+  scenario: P4 计划让 T001（src/tests）与 T009（交付仓文档）并行；两者 allowed_paths 不相交，但同一 meta-flow
+    工作区只能有一个任务提交。
+  reproduction:
+  - 在同一交付工作区创建任务 A（allowed_paths=src/**）与任务 B（allowed_paths=docs/**）。
+  - 分别 `mf task start A`、`mf task start B`。
+  - 同时修改 A 的源码文件与 B 的文档文件。
+  - 执行 `mf task submit A`，观察 B 的文件被列为 outside allowed_paths；反向提交 B 同理。
+  expected: 任务提交只校验本任务 allowed_paths 内的变更；其他活动任务的文件不计入本任务 diff（或由任务级归属过滤）；单任务场景仍能检出越界改动。
+  actual: 快照比较整个工作区，任何并行任务/外部改动都会进入本任务 diff，导致提交被拒或越界误报。
+  evidence:
+  - R0-P4-T013 dev-record：`.pytest_cache`/`.ruff_cache` 被列为 outside allowed_paths；删除文件也被计为变更，证明快照是整工作区粒度。
+  - '`mf task plan` 只检查同一 wave 内写冲突，不检查跨 wave 或快照归属。'
+  - 2026-11-25 复核：T001（in_progress）与 T009 路径不相交，但按当前提交逻辑不能并行。
+  affected:
+  - src/meta_flow/task.py（_worktree_snapshot/_snapshot_changes/submit 越界校验）
+  - src/meta_flow/cli.py（task submit）
+  - src/meta_flow/state.py（active task/allowed_paths 归属，如采用）
+  - tests/test_task.py（并行任务与越界用例）
+acceptance:
+- id: E1
+  method: automated
+  expect: 同一工作区两个活动任务（allowed_paths 不相交）可各自 submit，不把对方文件计入本任务 diff。
+- id: E2
+  method: automated
+  expect: 单任务场景仍能检出并拒绝 allowed_paths 外的改动；越界检测不被弱化。
+- id: E3
+  method: automated
+  expect: 任务期间出现的非本任务、非活动任务的改动有明确处理策略（拒绝或提示），不得静默计入。
+- id: E4
+  method: automated
+  expect: 全量 pytest 与 ruff 通过；旧任务快照兼容。
+testing_plan: tests/test_task.py 新增并行任务提交、活动任务归属过滤、单任务越界、非活动改动四类用例；全量 pytest 与 ruff。
+rollback: 恢复整工作区快照比较与越界校验逻辑。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-25T07:07:48.736461+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0011.yaml
+digest: sha256:ab583d94f15c50d3aea1bb54aac4f3f3f26a7c0af713d599e3adba1ccd849af1

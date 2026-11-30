@@ -1,0 +1,135 @@
+id: MFP-0020
+title: 需求/规格追踪闭环与任务卡最小化
+status: submitted
+priority: should
+category: cli
+classification: change
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-26T02:51:00.881962+00:00'
+  mf_version: 0.1.1
+  platform: linux
+  agent: manager
+problem: '当前追踪以 REQ/TRACE 为主，但需求/规格到实施与发布的闭环仍靠人工维护：
+
+  - BUG/MFP/CHG → TASK → 证据 → VR → RELEASE 的关联没有强制/自动检查，容易出现“任务 accepted 但 BUG 未关闭”或“MFP
+  无证据”；
+
+  - 任务卡字段多、为人阅读优化，过程文件过多；用户明确任务卡只是过程文件，应按机器需要设计，人不需要阅读复杂任务卡；
+
+  - 缺少“活跃视图”：默认查询可能扫描全量历史，冷/热区未区分；
+
+  - 规格-模块矩阵（MFP-0016）尚未与任务卡/追踪链路打通，规格落在哪个模块、由哪个任务/证据验证不清晰；
+
+  - 人读视图（需求/规格/BUG/MFP 状态）与机器状态（TASK.yaml/state/ledger）未分离，容易出现第二份手工状态。
+
+  '
+context:
+  scenario: '2026-11-26 用户明确：追踪闭环主要是需求和规格的闭环；任务卡是过程文件，按机器需要设计，人不需要；文件不要过多、流程不要复杂冗余；需求/MFP/BUG
+    状态是人需要的；控制热/冷区，非必要不查全量，查活跃即可，除非用户特别指定才查历史。
+
+    当前 R0-P4：requirements/TRACE.md、P4 PLAN 的 BUG/MFP 映射表、TASK.yaml 的 inputs/fixes/acceptance
+    分别维护；`mf req trace` 主要覆盖 REQ/SPEC/TASK/VR，BUG/MFP/CHG 关联靠人工。
+
+    外部实践：Spec Kit 任务追溯 user story/需求编号；cc-sdd `_Boundary_/_Depends_`；Task Master 任务依赖树；Anthropic
+    feature_list.json 的 passes 状态；这些说明“最小机器状态 + 人读视图”可行。
+
+    '
+  reproduction:
+  - 执行 `mf req trace`，查看当前输出链路与孤儿/未映射项；确认 BUG/MFP/CHG 是否自动关联 TASK/VR/RELEASE。
+  - 检查一个任务卡（如 T020）字段数量，确认哪些字段是机器必需、哪些是人工叙述；确认是否存在独立的人读摘要。
+  - 检查 `mf status`/`mf task list`/`mf bug list`/`mf improve list` 默认输出是否只含活跃项，是否有
+    --all/--history。
+  - 检查阶段门/发布门是否有一次性的全量对账输出（REQ/SPEC/TASK/证据/VR/BUG/MFP）。
+  expected: '1. 定义最小追踪链路：REQ → SPEC → 规格-模块矩阵 → TASK（module/spec_ids）→ 证据 → VR → RELEASE；BUG/MFP/CHG
+    关联 REQ/SPEC/TASK，关闭需证据。
+
+    2. 任务卡最小字段（机器）：id、kind、status、delivery、module、spec_ids、depends_on、acceptance（短）、evidence、lease、next_owner；长描述/风险/方案移到
+    SPEC/设计或自动摘要；旧任务兼容。
+
+    3. 人读视图自动生成：`mf status`/`mf req show` 展示活跃 REQ/SPEC/BUG/MFP 状态与证据摘要；任务卡人读摘要由 `mf
+    task show` 生成，不手工维护第二份。
+
+    4. 查询默认活跃：`mf status`/`mf task list`/`mf bug list`/`mf improve list` 默认活跃；`--all`/`--history`
+    才查冷区/全量；阶段门/发布门提供一次性全量对账。
+
+    5. 文件数量控制：一任务一 TASK.yaml + 一证据目录（可选）；handoff 仅跨会话/未决时生成；REVIEW 单文件；不强制 dev-record（长任务/批处理才用任务记录）。
+
+    6. 若 `mf req trace` 不覆盖 BUG/MFP/CHG→TASK→VR→RELEASE，扩展 trace 或提供阶段门对账命令；契约层文档（TRACE/R0-MAPPING）只保留活跃/索引，不复制全量。
+
+    '
+  actual: '当前 `mf req trace` 主要覆盖 REQ/SPEC/TASK/VR；BUG/MFP/CHG 关联靠人工表；任务卡字段多且无自动人读摘要；默认查询/阶段门对账未固化；文件数量偏多。
+
+    '
+  evidence:
+  - requirements/TRACE.md：REQ/SPEC/TASK/VR 映射；BUG/MFP/CHG 关联需人工核对。
+  - roadmap/R0/phases/P4/PLAN.md：BUG/MFP 映射表与任务状态分散。
+  - roadmap/R0/phases/P4/tasks/T020/TASK.yaml：字段较多，含 review/acceptance/deliverables
+    等；人读需 `mf task show`。
+  - state/current.json：next_action/counts/ready_tasks 供 manager 使用；默认未区分活跃/历史。
+  - knowledge/SDD-PRACTICES.md：Spec Kit 按 user story 追溯、cc-sdd boundary、Task Master
+    依赖、Anthropic feature_list 状态化。
+  affected:
+  - src/meta_flow/req.py（trace/show/validate）
+  - src/meta_flow/task.py（show/最小字段/摘要）
+  - src/meta_flow/state.py（活跃视图/对账）
+  - src/meta_flow/cli.py（status/task list/bug list/improve list/--all/--history）
+  - templates/TASK.yaml（最小字段）
+  - requirements/TRACE.md、R0-MAPPING.md（活跃/索引）
+  - tests/test_req.py、test_task.py、test_cli.py、test_state.py
+acceptance:
+- id: E1
+  method: automated
+  expect: '`mf req trace` 输出 REQ→SPEC→TASK→证据→VR→RELEASE 链路，并包含 BUG/MFP/CHG 关联；能检测孤儿（无
+    SPEC/TASK/证据/VR 的 REQ，无 REQ/SPEC 的 TASK，未关闭的 BUG/MFP）并返回非零或明确告警。
+
+    '
+- id: E2
+  method: automated
+  expect: '任务卡最小字段模板可用；module、spec_ids、evidence 进入任务卡/校验；长描述/风险移出任务卡；旧任务卡仍可读取；`mf
+    task show` 自动生成人读摘要。
+
+    '
+- id: E3
+  method: automated
+  expect: '`mf status`/`mf req show` 提供活跃需求/规格/BUG/MFP 状态与证据摘要；默认查询只含活跃项，`--all`/`--history`
+    才查冷区/全量；不要求手工维护第二份状态。
+
+    '
+- id: E4
+  method: automated
+  expect: '阶段门/发布门提供一次性全量对账（REQ/SPEC/TASK/证据/VR/BUG/MFP/CHG），输出孤儿/未关闭/未链接项；对账结果可审计。
+
+    '
+- id: E5
+  method: automated
+  expect: '文件数量控制生效：一任务一 TASK.yaml + 可选证据目录；handoff 仅跨会话/未决；REVIEW 单文件；不强制 dev-record；模板/示例与全量
+    pytest、ruff 通过。
+
+    '
+testing_plan: '- 单测/CLI E2E：trace 有孤儿/无孤儿、BUG/MFP/CHG 关联、活跃/历史查询、任务卡最小字段/摘要。
+
+  - 场景演练：P4 现有任务迁移（不追溯）后的 trace/status 输出；阶段门全量对账；发布门对账。
+
+  - 回归：旧任务卡读取；mf doctor；全量 pytest/ruff。
+
+  '
+rollback: '恢复旧 trace/任务卡字段和默认查询；最小字段模板保留可选；旧 TRACE/R0-MAPPING 保留。
+
+  '
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-26T02:52:41.720945+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0020.yaml
+digest: sha256:1f98d7592ce9aeae1bfbbd7de1465710ad4cd6613ad6d6bd22ed8473abe5ad0a

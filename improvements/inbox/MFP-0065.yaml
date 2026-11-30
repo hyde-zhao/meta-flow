@@ -1,0 +1,117 @@
+id: MFP-0065
+title: meta-flow 支持 R 版本发布列车 P1–P6、branch-aware 发布与关闭门
+status: resolved
+priority: must
+category: cli
+classification: change
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-29T02:45:16.325500+00:00'
+  mf_version: 1.1.0
+  platform: linux
+  agent: manager
+problem: '当前 mf 把 R 版本生命周期固定为 P1–P5，并用 flow_profile（large/small/bugfix/patch/program）
+
+  决定 required/merged/skipped；无法表达“P3 首发 x.y.0 → P4 小需求/MFP → P5 仅 bug + 可选分支 →
+
+  P6 关闭/可选合并/main 交接”的发布列车。`mf release freeze` 默认 R{n}=MAJOR n 校验会拒绝 R2/1.2.0；
+
+  `mf status`/`mf task prompt`/`mf task create` 不记录当前 branch；`mf roadmap close` 不做
+
+  open REQ/BUG、可选合并证据和 main 交接检查。
+
+  '
+context:
+  scenario: 'R2 = V1/R2 = 1.2.0，只做 REQ-0028 流程变更。R1 已 closed，R2 在 R1 P6 后启动；P5 默认不拉分支，
+
+    用户要求才拉；P6 关闭后 main 交给下一 R；不做并行 R、不做 per-branch hot/cold、不做自动合并。
+
+    '
+  reproduction:
+  - '`mf phase show` 只显示 P1–P5，没有 P6'
+  - '`mf roadmap classify --help` 仍要求 large/small/bugfix/patch/program'
+  - '`mf release freeze` 对 R2/1.2.0 按 R{n}=MAJOR n 校验会拒绝'
+  - '`mf status` / `mf task prompt` / `mf task create` 没有 branch 字段'
+  - '`mf roadmap close` 不检查 open REQ/BUG、合并证据和 main 交接'
+  expected: 'P1–P6 可流转；flow_profile 不再作为阶段门禁；空阶段允许；P4/P5 可多次发布 x.y.z；
+
+    `mf release freeze` 按 x.y.z=V.R.patch 校验；工具/任务/发布显示当前 roadmap/version/branch；
+
+    只向当前分支推送；P6 关闭门检查 open REQ/BUG、可选合并证据、归档和 main 交接。
+
+    '
+  actual: 'P1–P5 + flow_profile；release freeze 版本校验与 V.R.patch 冲突；无 branch 感知；无 P6
+    关闭门。
+
+    '
+  evidence:
+  - standards/VERSION.md §6（P4/P5 补丁发布）
+  - standards/PHASE.md（P1–P5）
+  - architecture/adr/ADR-009-r1-process-refactor.md D2（flow_profile）
+  - requirements/REQ-0028.md
+  - requirements/changes/CHG-0012.md
+  - roadmap/R2/PLAN.md
+  affected:
+  - src/meta_flow/roadmap.py
+  - src/meta_flow/cli.py（phase/roadmap/release/task/status）
+  - src/meta_flow/release.py
+  - src/meta_flow/task.py
+  - src/meta_flow/workspace.py
+  - templates/、standards/VERSION.md、standards/PHASE.md、standards/ROADMAP.md
+  - tests/（phase/release/task/roadmap/workspace）
+acceptance:
+- id: A1
+  expect: '`mf phase` 支持 P1–P6：enter/exit/show/plan；P6 关闭门可执行；规范/模板同步'
+- id: A2
+  expect: flow_profile 不再是阶段门禁；R2+ 使用固定 P1–P6 阶段职责；空阶段允许；R0/R1 历史字段只读兼容
+- id: A3
+  expect: '`mf release freeze` 按 x.y.z=V.R.patch 校验；R2/1.2.0 通过且不要求 --force；R0/R1
+    历史发布回归通过'
+- id: A4
+  expect: P4/P5 同一 R 内可多次发布 x.y.z；release 记录包含 roadmap/version/branch；每版本一个 release
+    task
+- id: A5
+  expect: '`mf status` / `mf task prompt` / task packet 显示当前 roadmap/version/branch；task
+    记录 branch'
+- id: A6
+  expect: 只允许向当前分支推送；合并不自动执行，必须人工命令；不管理其他分支
+- id: A7
+  expect: '`mf roadmap close` / P6 关闭门检查 open REQ/BUG、可选合并证据、归档和 main 交接'
+- id: A8
+  expect: '`mf roadmap show` / `mf phase show` 正确显示 R2=1.2.0、P1–P6；无全局 hot 冲突'
+- id: A9
+  expect: 单测/CLI/E2E 覆盖 P6、flow_profile 退场、release 校验、branch、关闭门；`mf doctor` 通过；文档更新
+testing_plan: '1) 单测：phase P1–P6、空阶段、flow_profile 兼容读取、release 版本校验、branch 字段、close
+  检查。
+
+  2) CLI/E2E：R2 1.2.0 的 phase/release/task/status/close 全链路；R0/R1 历史回归。
+
+  3) 负向：非法阶段跳转、分支不匹配推送、缺合并证据关闭、错误版本 target。
+
+  4) `mf doctor`、`mf docs check`、现有测试全量。
+
+  '
+rollback: '保留 flow_profile 字段只读兼容；P6/关闭门可通过项目版本策略回退到 P5 + close gate；
+
+  不做数据迁移，不重写历史记录；release 校验修正只对新版本生效。
+
+  '
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: 1.2.0
+  commit: 06cca09
+  tests:
+  - R2 P3 T001–T010 验收
+  - RELEASE-1.2.0 smoke 通过
+  verified_by: manager
+  verified_at: '2026-11-30'
+  note: REQ-0028 released；P1–P6 生命周期/flow_profile 退场/空阶段/branch-aware/关闭门落地；1.2.0
+    已发布（tag v1.2.0，RELEASE-1.2.0 published）。
+submitted_at: '2026-11-29T02:47:32.467919+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0065.yaml
+digest: sha256:d2368d8e0ab72ab0201ef8af2db63155471c8fcc17545cf55bfb63c5e6968574

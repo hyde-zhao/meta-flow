@@ -1,0 +1,68 @@
+id: MFP-0054
+title: maintainer-owned task 的 next_owner 校验自相矛盾（ready 要求 maintainer，枚举却拒绝）
+status: accepted
+priority: should
+category: bug
+classification: bug
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-28T09:40:00+00:00'
+  mf_version: 1.0.3
+  platform: linux
+  agent: manager
+problem: 'P5 发布任务（release/install smoke/tag-push）以 owner_role=maintainer、executor_role=maintainer
+  创建后： ① next_owner=maintainer 时 `mf doctor` 报“任务 R1-P5-T002 next_owner 非法: maintainer”；
+  ② 改为 next_owner=manager 后 `mf doctor` 报“任务 R1-P5-T002 status=ready 但 next_owner=manager（应为
+  maintainer）”。 两个检查互相矛盾，maintainer-owned task 无法同时通过 doctor/状态机；`mf task prompt`
+  可输出 responsible_agent=maintainer， 但状态校验不认可 maintainer，导致 P5 发布任务（manager/maintainer
+  责任）无法正常 ready/start/accept。'
+context:
+  scenario: R1/P5 发布准备：创建 R1-P5-T002（release version bump/freeze）、T004（install/upgrade
+    hook smoke）、 T006（tag/push）均为 maintainer owner（manager 显式确认）。doctor 在 maintainer
+    next_owner 上报矛盾； 最终 T002 改为 worker-owned（version bump 可由 worker），smoke/tag 任务仍受影响。
+  reproduction:
+  - '`mf task create ... --owner-role maintainer --executor-role maintainer --next?`（TASK.yaml
+    next_owner: maintainer）→ `mf doctor`：任务 next_owner 非法: maintainer'
+  - '将 TASK.yaml next_owner: manager（owner/executor 仍 maintainer）→ `mf doctor`：status=ready
+    但 next_owner=manager（应为 maintainer）'
+  - '`mf task prompt R1-P5-T002` 输出 responsible_agent: maintainer；但状态对账/doctor 不通过。'
+  expected: maintainer 是合法 next_owner/责任主体（与 architecture/ROLE-MATRIX “发布 → manager/maintainer”
+    一致）； 或状态机明确禁止 maintainer-owned task 并给出一致的替代路径；task validate/doctor/task prompt
+    使用同一枚举。
+  actual: 两个 doctor 检查互相矛盾，maintainer-owned task 无法 ready 通过 doctor；发布任务需降级为 worker/manager
+    或接受 doctor FAIL。
+  evidence:
+  - 'mf doctor 输出两版矛盾错误（next_owner 非法: maintainer / 应为 maintainer）。'
+  - TASK.yaml R1-P5-T002 初始创建 owner_role=maintainer、next_owner=maintainer；` `mf task
+    prompt` 输出 maintainer。
+  - architecture/ROLE-MATRIX.md §8：发布 next_owner manager/maintainer；SKILLS.md 列 next_owner
+    用户/manager/designer/worker。
+  affected:
+  - src/meta_flow/task.py（next_owner 枚举/状态期望）
+  - src/meta_flow/doctor.py / state reconcile（next_owner 校验）
+  - src/meta_flow/cli.py（task prompt / validate 文案）
+  - P5 release 任务（maintainer owner）
+acceptance:
+- next_owner 枚举与状态期望一致：maintainer 合法或明确禁止并统一错误；task validate/doctor/task prompt 一致。
+- maintainer-owned release 任务可 ready/start/submit/accept（或文档明确由 manager 执行、状态机不要求
+  maintainer）。
+- 回归 task 状态机/doctor/state reconcile 测试；worker/manager/designer 任务行为不变。
+testing_plan: 构造 owner_role=maintainer、next_owner=maintainer 的 ready 任务，断言 doctor
+  OK、prompt maintainer、start 可用； 构造 next_owner=manager 断言一致错误或允许；回归现有任务状态机测试。
+rollback: 仅校验/枚举调整；异常可回退为“maintainer-owned 任务不建卡、由 manager/maintainer checklist 执行”的过渡方案。
+privacy:
+  sanitized: true
+  removed: []
+source_record: BUG-0027
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-30T05:50:11.195360+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0054.yaml
+digest: sha256:f4ef4938fd984fabac3ee0070003572c8215bd072df8bcc79a515f24afbac41b

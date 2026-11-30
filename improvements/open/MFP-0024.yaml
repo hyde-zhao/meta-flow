@@ -1,0 +1,60 @@
+id: MFP-0024
+title: worker 无法读取任务关联 BUG 内容（bug show manager-only，任务包不含详情）
+status: accepted
+priority: should
+category: feature
+classification: undecided
+source:
+  project: meta-flow
+  role: worker
+  created_by: worker
+  created_at: '2026-11-26T06:12:00+00:00'
+  mf_version: 0.1.1
+  platform: linux
+  agent: worker
+problem: worker 的 fix 任务通过 inputs.bugs/fixes 关联 BUG（如 R0-P4-T023 → BUG-0016）， 但任务包只给
+  BUG id，不含 BUG 详情；`mf bug show` 是 manager-only，worker 执行被拒； Bash/Read 访问 contract
+  bugs 又被 guard 边界拦截，worker 只能依赖 `mf context expand` 或 manager 手工复制 BUG 内容，任务输入授权不合理。
+context:
+  scenario: R0-P4-T023（fix release freeze 阶段策略）在 TASK.yaml 中 fixes BUG-0016； worker
+    启动后 `mf bug show BUG-0016` 被拒绝，任务包 packet 未嵌入 BUG 详情； worker 用 Bash find/Read
+    读取 contract bugs 被 guard 拦截，最后以 `mf context expand` 读取 BUG-0016，属于绕行通道。
+  reproduction:
+  - worker 任务 fixes BUG-0016；执行 mf bug show BUG-0016 → 被拒（manager-only）。
+  - mf task show R0-P4-T023 --packet → inputs.bugs 只有 BUG-0016，无 expected/actual/evidence。
+  - Read/Bash 访问 contract/bugs/BUG-0016.yaml → guard 拒绝（contract 读边界）。
+  - mf context expand contract/bugs/BUG-0016.yaml → 可读，但不是任务输入的标准通道。
+  expected: 任务包自动嵌入 fixes/inputs.bugs 引用的 BUG 只读摘要（title/expected/actual/evidence/acceptance），
+    或 `mf bug show` 对活动任务 fixes/inputs 中的 BUG 提供 worker 只读权限并写 READ-LOG； 不需要 Bash
+    绕行或 manager 手工复制。
+  actual: worker 无法通过标准命令/任务包读取 BUG；只能 mf context expand 或 manager 复制到 bundle， 增加阻塞与越界风险。
+  evidence:
+  - '错误: bug 命令只允许 manager'
+  - T023 worker：Bash find 被 guard 拦截，改用 mf context expand 读取 BUG-0016
+  - T023/evidence/BUG-0016.md 为 manager 手工复制副本（临时绕行）
+  affected:
+  - 任务包生成（inputs.bugs/fixes 未嵌入 BUG 详情）
+  - src/meta_flow/cli.py（mf bug show 角色门）
+  - src/meta_flow/context.py（contract 只读扩展）
+  - 所有 fix 任务及引用 BUG 的 verify/review 任务
+acceptance:
+- fix 任务 packet 包含关联 BUG 的只读摘要，或 mf bug show 对活动任务 fixes/inputs 中的 BUG 允许 worker 只读并审计。
+- worker 无需 Bash/find 或 manager 手工复制即可获取 BUG 输入；越界 BUG 仍拒绝。
+- tests 增加 worker 读取任务关联 BUG 的正向/负向用例。
+testing_plan: 构造 fix 任务 fixes=BUG-0016，断言 packet 含 BUG 摘要或 bug show 放行并写 READ-LOG；
+  断言非任务关联 BUG 仍拒绝。
+rollback: 回退任务包生成、bug CLI 角色门与 context 授权改动。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-26T06:12:33.570561+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0024.yaml
+digest: sha256:8fc7165db828a28eac21600e0ffd0e2c6c160b451476025381ca8161e09766f5

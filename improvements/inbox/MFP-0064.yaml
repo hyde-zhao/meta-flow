@@ -1,0 +1,86 @@
+id: MFP-0064
+title: MFP 跨项目导入编号冲突：源码导入覆盖同名包 / 契约导入对含连字符的项目限定 ID 仍重编号
+status: submitted
+priority: should
+category: cli
+classification: bug
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-28T12:58:13.595732+00:00'
+  mf_version: 1.1.0
+  platform: linux
+  agent: manager
+problem: '`mf dev improve import <project>/<MFP>`（improve.source_import）把包直接写到源码 `improvements/inbox/<MFP-ID>.yaml`，不检查目标同名文件是否已存在；archive
+  也按 MFP ID 键控。MFP 编号是项目局部递增（生产项目同样从 MFP-0001 起），跨项目必然重号：meta-flow 源码 improvements/{inbox,open}
+  已有 MFP-0001..0005/0028/0029，导入 quant-contract 的 MFP-0001..0005 会覆盖源码在库包，并生成指向错误来源的
+  record/归档状态。manager 侧 `mf improve import` 在 target contract 已有同号文件时会重编号（本次 8 个包导入为
+  MFP-0056..0063），但 maintainer 的 `mf dev improve import` 没有同等保护。② 契约侧 `import_improvement`
+  只用 `MFP-(?:[A-Za-z0-9]+-)?\d{4}` 校验 ID，项目名含连字符（如 `quant-contract`）的合法项目限定 ID 会被判非法并重编号（本次
+  `MFP-quant-contract-0001..0008` 被重导入为 MFP-0065..0072），与 `_safe_mfp_id` 的 `MFP-(?:[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*-)?\d{4}`
+  不一致。'
+context:
+  scenario: 2026-11-28 quant-lab 基线重构提交 8 个 MFP（inbox/quant-contract/MFP-0001..0008）；
+    meta-flow 源码 improvements/{inbox,open} 已有 MFP-0001..0005 等。maintainer 按 improvements/README
+    流程执行 `mf dev improve import quant-contract/MFP-0001` 时， 目标 improvements/inbox/MFP-0001.yaml
+    已存在；按用户建议把源包改名为 MFP-quant-contract-0001..0008 后，mf improve import 仍重编号为 MFP-0065..0072。
+  reproduction:
+  - ls ~/.meta-flow/improvements/inbox/quant-contract/ → MFP-0001..0008；ls <source>/improvements/inbox/
+    → MFP-0001..0005,0028,0029,0037
+  - 执行 `mf dev improve import quant-contract/MFP-0001 --kind bug`（或 change）
+  - 观察 <source>/improvements/inbox/MFP-0001.yaml 被 quant-contract 包覆盖；原 meta-flow
+    MFP-0001（workspace 角色推导）丢失；records 新增 source_mfp=MFP-0001 记录，指向错误来源
+  - archive/index 与生产项目 `mf improve sync` 后，同名 ID 的 accepted/rejected/resolution 会串到另一项目
+  - 将源包改名为 MFP-quant-contract-0001..0008 并重新提交 inbox 后，执行 `mf improve import --from
+    .../MFP-quant-contract-0001.yaml`
+  - 观察 contract 目标为 MFP-0065.yaml 而非 MFP-quant-contract-0001.yaml；`_safe_mfp_id` 本可接受该
+    ID，但 import_improvement 的正则拒绝连字符
+  expected: source_import 在目标 ID 已存在时：① 拒绝并提示改用项目限定 ID；或 ② 按 `MFP-<project>-<seq>`/全局序号重编号，写入
+    original_id/source_project 映射；不覆盖已有包； archive/index/sync 使用新 ID 与映射；重复导入幂等；负向用例覆盖跨项目同号、重复导入、部分失败。③
+    契约导入与 `_safe_mfp_id` 使用同一 ID 正则，`MFP-<project>-<seq>`（项目名可含连字符）原样保留，不重编号。
+  actual: source_import 对 MFP 包直接 `_dump(_mfp_file(dirs["inbox"], f"{mfp_id}.yaml"),
+    data)`， 无存在性检查；`_next_id` 只用于 BUG/REQ/CHG record，不用于 MFP 包；archive/sync 均以 MFP
+    ID 为键；import_improvement 的正则 `MFP-(?:[A-Za-z0-9]+-)?\d{4}` 不接受项目名中的连字符，合法项目限定
+    ID 被重编号（improve.py:395-415）。
+  evidence:
+  - src/meta_flow/improve.py:448-481（source_import 写 inbox 无冲突检查）、506-518（closed 写）、646-700（archive
+    按 ID）
+  - <source>/improvements/inbox/MFP-0001..0005（meta-flow 既有包）
+  - ~/.meta-flow/improvements/inbox/quant-contract/MFP-0001..0008（本次提交）
+  - 本次 manager 侧 `mf improve import` 已重编号为 contract MFP-0056..0063（improve.py:395-415
+    有同名检查），说明 contract 侧已有保护、source 侧缺失
+  - 本次实测：源包改名 MFP-quant-contract-0001..0008 后 re-import 仍得到 MFP-0065..0072；improve.py:404
+    的正则仅允许单个字母数字项目段，与 _safe_mfp_id（improve.py:21）不一致
+  affected:
+  - src/meta_flow/improve.py（source_import/source_update/archive_improvement/sync）
+  - tests/test_improve.py
+  - CLI mf dev improve import/update/archive
+  - standards/IMPROVEMENTS.md、improvements/README.md（ID 命名空间说明）
+acceptance:
+- 'A1: source_import 在目标 ID 已存在且来源不同时拒绝（含提示）或按项目限定 ID 重编号；不得覆盖已有包'
+- 'A2: 重编号时写 original_id/source_project 映射，record/source_record 正确关联；archive/index/sync
+  使用映射'
+- 'A3: 同项目重复导入幂等（同内容 no-op 或显式覆盖授权）；负向用例覆盖跨项目同号、部分失败、并发、symlink'
+- 'A4: 存量已冲突包可检测并给迁移步骤；不破坏现有 MFP-0001..0055 与 source inbox/open/closed'
+- 'A5: 文档说明 MFP ID 命名空间与跨项目导入规则'
+- 'A6: `MFP-<project>-<seq>`（项目名含连字符）在 contract import 与 source import 中均原样保留；负向用例覆盖
+  `MFP-quant-contract-0001` 与非法 ID'
+testing_plan: 临时 source fixture：预置 MFP-0001，导入另一项目 MFP-0001，断言拒绝或重编号且原包未变；重复导入； records/archive/index/sync
+  映射；symlink/部分失败；含连字符项目限定 ID 在 contract import/source import 均保持原名；回归现有 test_improve
+  与全量 pytest。
+rollback: 仅导入/归档逻辑增强；默认拒绝覆盖，可用显式授权保留旧行为；不改写已有包；失败不产生部分写入。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-30T05:50:04.710217+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0064.yaml
+digest: sha256:648387a4904f90cffb96a5c5e66b1555f5bff97a5bff18a89c32d634bea61f87

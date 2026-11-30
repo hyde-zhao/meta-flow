@@ -1,0 +1,76 @@
+id: MFP-0051
+title: archive 内容无法按 reason 导出：manager 复制归档原文被 guard 阻断，designer 无法读取 R0 设计输入（C-1）
+status: accepted
+priority: should
+category: bug
+classification: bug
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-28T02:57:08.808110+00:00'
+  mf_version: 1.0.3
+  platform: linux
+  agent: manager
+problem: 按 policies/CONTEXT-POLICY.yaml 与 standards/CONTEXT.md，archive 读取应由 manager
+  带 reason 执行并写 READ-LOG；但实际 ① manager 的 Bash/Read 被 guard 直接拒绝（“archive 只允许通过 mf
+  archive show --reason 读取”）；② `mf archive show --reason` 只返回文件清单，不导出内容，且无 --file/--export
+  参数；③ `mf context expand <archive path> --reason` 因命令含 archive 路径也被 guard 拒绝；④ designer/worker
+  策略 deny archive/**，无法读取归档设计输入。结果：R1-P1-T002 的 A5（逐项处置 T047 M1–M8）无法取得 archive/R0
+  中的 T047/T048 与 DP-R0-P2-* 原文，manager 也无法按政策把副本复制到 roadmap/R1/phases/P1/inputs/（C-1
+  硬阻塞）。
+context:
+  scenario: R1-P1-T002（design，high）启动后，A5 要求对 R0 T047 M1–M8 逐项给出处置；T002 packet 中 `roadmap/R0/phases/P2/design/*`
+    与 T047/T048 输入标记“未找到”（R0 关闭后已归档到 archive/R0）；designer 上报 C-1 硬阻塞。R1 范围收窄（CHG-0010）后仍需
+    T047/T048 原文完成 M1–M8 处置，因此需要受控的归档原文供给通道。
+  reproduction:
+  - '`cd meta-flow-contract && head -5 archive/R0/phases/P4/tasks/T048/review.md`
+    → PreToolUse:Bash hook error: manager Bash 不能直接访问 archive/R0/phases/P4/tasks/T048/review.md；[role=manager]'
+  - 'Read 工具读取 archive/R0/phases/P2/design/DP-R0-P2-SEC-01-security-card-v2.md → PreToolUse:Read
+    hook error: archive 只允许通过 mf archive show --reason 读取；[role=manager]'
+  - '`mf archive show R0 --reason summary_insufficient --json` → 仅返回 {roadmap,path,reason,files[]}，无内容、无
+    digest；`mf archive show --help` 无 file/export 参数。'
+  - '`mf context expand archive/R0/phases/P2/design/INDEX.md --reason packet_missing`
+    → 同样被 guard 拒绝（meta-flow 边界：manager Bash 不能直接访问 archive/…）。'
+  expected: 提供受控归档内容读取/导出通道：manager 可按 reason 读取或导出指定归档文件（写 READ-LOG、记录 digest），或将
+    归档输入复制到当前 R 的 inputs 目录（带来源与 sha256）；designer 通过 inputs 副本只读使用，无需访问 archive。
+  actual: 没有任何归档内容导出能力；manager 与 designer 都无法读取归档原文；只能由用户手工复制到 inputs/，或绕过 guard（明确禁止）。
+  evidence:
+  - guard 错误文本：manager Bash/Read 均拒绝 archive/R0 路径。
+  - '`mf archive show --help`：仅 {list,show} + roadmap_id；`--json` 输出只有 files 清单。'
+  - T002 packet 的“未找到”记录与 C-1：roadmap/R1/phases/P1/tasks/T002/evidence/manager-scope-change-prompt.md。
+  - 策略文本：policies/CONTEXT-POLICY.yaml notes “archive 读取必须带 reason、由 manager 执行，并写
+    READ-LOG”；standards/CONTEXT.md manager 行同样表述。
+  affected:
+  - src/meta_flow/archive.py（show 无内容导出）
+  - guard/hook（archive 路径拦截与 mf context expand 语义冲突）
+  - policies/CONTEXT-POLICY.yaml 与 guard 实现一致性
+  - designer/worker 的 archive deny 与任务 inputs 供给衔接
+acceptance:
+- 新增受控导出：`mf archive show <R> --reason <r> --file <path>` 或 `--export <dest>` 可导出指定文件内容，写
+  READ-LOG 与 sha256；目标目录白名单（如 roadmap/R{current}/phases/P{current}/inputs/）。
+- manager 可执行 `mf archive export <R> --reason <r> --to <inputs-dir>`，生成来源清单（archive
+  路径/digest）；不放开 archive 写。
+- '`mf context expand <archive path> --reason` 与导出通道语义一致（允许或明确提示改用 export），不再被 guard
+  无条件拦截。'
+- designer 仍 deny archive/**，只能读当前 R inputs 副本；用户显式授权时可记录授权依据（如 CHG/任务卡）。
+- 负向：无 reason、伪造 reason、目标越界、路径穿越、非 manager 导出 → deny + 审计。
+- 测试覆盖 manager Read/Bash/context expand/export 四类通道与负向矩阵。
+testing_plan: 单测 archive show/export（reason、file、dest、digest、READ-LOG）；guard 负向矩阵（无
+  reason/越界/路径穿越/非 manager）；集成：R0 归档 → export 到 R1 inputs → designer packet 读取副本 →
+  digest 校验；回归 mf archive show 既有清单行为。
+rollback: 仅新增只读导出/复制能力，不改归档存储格式；异常时可禁用 export 子命令，保留 `mf archive show` 清单能力； 用户手工复制路径作为过渡。
+privacy:
+  sanitized: true
+  removed: []
+source_record: BUG-0024
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-30T05:50:10.830071+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0051.yaml
+digest: sha256:326e36468070a18b78df269d28454d2a20e459e92ac28987e82646de672b7ca6

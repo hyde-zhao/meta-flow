@@ -1,0 +1,18 @@
+id: BUG-0017
+kind: bug
+title: 评审返工格式健壮性与自动回流触发点
+status: done
+source_mfp: MFP-0038
+source_project: meta-flow
+acceptance:
+- 粗体 rework_scope/rework_requires 与全角/无空格小节标题（R4/M1a/BUG-0018）被正确解析，T036 样例回归 auto=True（补齐
+  summary）。
+- 自动回流触发点明确并实现/文档化：review submit 即回流，或 manager accept 为机械确认且缺席路径可用；不把 manager 裁决藏进流程。
+- 项目 contract 模板同步 rework_summary；旧 handoff 缺字段时给出补齐提示且不自动回流。
+- 负向：PASS/PASS_WITH_RISK/BLOCKED 不触发；范围外 needs 标注不阻塞；worker 不能编辑 submitted。
+- 回归：全量 pytest、ruff、mf doctor、T035/T036 夹具。
+created_at: '2026-11-30T06:25:27.886667+00:00'
+resolution:
+  version: 1.0.3
+  commit: 0ca9f4a
+  note: 历史回填（2026-11-30）：contract 已 resolved（1.0.3，commit 0ca9f4a）

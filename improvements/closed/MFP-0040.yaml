@@ -1,0 +1,100 @@
+id: MFP-0040
+title: MFP-0037 后续部署、版本升级与真实回归
+status: closed
+priority: must
+category: change
+classification: change
+decision: accept
+target: R0/1.0.3
+decided_by: manager
+decided_at: '2026-11-27'
+decision_note: R0 1.0.3 部署/版本/真实回归门；不落 R1；依赖 T035 完成 + MFP-0038/0039；版本 1.0.3 patch，部署后真实
+  hook/T035/T036 回归。
+related_reqs:
+- REQ-0006
+- REQ-0023
+related_tasks:
+- R0-P4-T035
+- R0-P4-T036
+source:
+  project: meta-flow
+  role: worker
+  created_by: worker
+  created_at: '2026-11-27T07:42:01.838159+00:00'
+  mf_version: 1.0.2
+  platform: linux
+  agent: worker
+problem: 'MFP-0037 与 T033/designer 改动已合并（main 977e0fd），但全局 mf 仍是临时部署的
+
+  1.0.2（版本号未升，包含未发布功能）；worker 正在进行的 T035 R4/R5 修复尚未提交/
+
+  部署；部署后未在真实项目完成 T035/T036 与新 review 自动回流的回归；ruff format
+
+  仍有 24 个既有文件不符合（CI 是否强制未定）。
+
+  '
+context:
+  scenario: T035 返工进行中（R0-P4-T035 in_progress，worker lease），guard.py/tests 有未提交 改动；全局
+    mf 为 977e0fd 构建的 1.0.2；main 已推送 59456dd/977e0fd；临时备份 ~/.local/share/uv/tools/meta-flow.bak-1.0.2-20261127。
+  reproduction:
+  - mf dev status 显示 tool 1.0.2、templates 2026-11-23.1，与已合并功能不对应。
+  - worker 的 R4/R5 修复只在源码，真实 hook 仍为旧 guard，评审/返工 smoke 不能代表最终版本。
+  - uv run ruff format --check src tests 报 24 files would be reformatted（既有技术债）。
+  expected: '- worker T035 提交并通过 manager 评审后，由 maintainer 构建部署新版本；
+
+    - 版本升级（建议 1.0.3 或 1.1.0）并更新 CHANGELOG/RELEASE-NOTES/模板版本；
+
+    - 部署前备份、部署后校验源码与安装包 sha256 一致；
+
+    - 真实回归：新 review NEEDS_REWORK 自动回流、mf role --json、锚点清理、真实 hook；
+
+    - 明确 ruff format 策略（统一格式化或 CI 豁免）；
+
+    - 保留回滚路径（备份目录、--legacy-rework）。
+
+    '
+  actual: '- 全局 mf 1.0.2（977e0fd）为临时部署，未升版本；
+
+    - worker R4/R5 未提交、未部署；
+
+    - 真实 hook 对 T035/T036 新流程的回归未在部署后完成；
+
+    - ruff format 检查失败（既有文件，非本次引入）。
+
+    '
+  evidence:
+  - mf dev status（tool 1.0.2，templates 2026-11-23.1）
+  - main 977e0fd；部署备份 meta-flow.bak-1.0.2-20261127
+  - T035 in_progress（worker 返工）；T036 accepted
+  - ruff format --check 输出（24 files）
+  affected:
+  - pyproject.toml/__init__.py 版本与 CHANGELOG/RELEASE-NOTES
+  - release/ 发布流程与模板版本
+  - 部署脚本/文档（构建、备份、sha256 校验、回滚）
+  - tests（部署后 smoke 与真实 hook 回归）
+acceptance:
+- worker T035 修复合并后，全局 mf 从同一 commit 构建部署；安装包与源码 sha256 一致。
+- 版本号升级并更新 CHANGELOG/RELEASE-NOTES；发布门通过（manager/用户）。
+- 部署后真实回归：新 review NEEDS_REWORK 自动回流、role --json、锚点清理、hook smoke；T035/T036 链路复测。
+- ruff format 策略落地（统一或明确豁免），CI 结果可解释。
+- 回滚步骤文档化（备份恢复、--legacy-rework）。
+testing_plan: 全量 pytest/ruff/doctor；构建-安装哈希校验；真实项目 CLI+hook smoke；T035 返工夹具与新 review
+  自动回流夹具。
+rollback: 恢复备份目录；重装旧版本；--legacy-rework；保留旧 wheel。
+privacy:
+  sanitized: true
+  removed: []
+source_record: CHG-0010
+resolution:
+  version: 1.0.3
+  commit: 70c882c,4fa95e8,24a4e16,50fee47
+  tests:
+  - pytest 268 passed/1 xfailed
+  - ruff check clean
+  - mf doctor --global/project OK
+  - real hook/T035/T036 regression
+  verified_by: maintainer-record
+  verified_at: '2026-11-30T06:25:28.121567+00:00'
+  note: 历史回填（2026-11-30）：contract 已 resolved（1.0.3，commit 70c882c,4fa95e8,24a4e16,50fee47）
+imported_from: /home/hyde/projects/meta-flow/meta-flow/.meta-flow/improvements/MFP-0017.yaml
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0040.yaml

@@ -1,0 +1,108 @@
+id: MFP-0045
+title: 发布/升级流程缺真实 contract 同步门禁：1.2.3 发布后 contract 漏 skills 与 2 份新 standards，install
+  元数据停留 1.2.2
+status: archived
+priority: must
+category: change
+classification: undecided
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-30T02:41:58.268893+00:00'
+  mf_version: 1.2.3
+  platform: linux
+  agent: manager
+problem: '1.2.3 发布时全局模板库已刷新，但维护者未对真实的 meta-flow 自身 workspace 执行项目侧 `mf upgrade`， 导致真实
+  contract 欠升级： - meta-flow-contract 缺 `skills/` 全部 20 个文件（`git ls-tree origin/main
+  skills/` 计数为 0，历史提交从未出现）； - 缺 `standards/SECURITY-CARD.md`、`standards/NEGATIVE-MATRIX.md`（1.2.3
+  新增）； - 14 份定制 standards（ACCEPTANCE/BUGS/CONTEXT/DESIGN/DEVELOPMENT/DOCUMENTATION/IMPROVEMENTS/PHASE/PROJECT/
+  REQUIREMENTS/ROADMAP/TASK-CARD/VERIFICATION/VERSION）仍为 1.0.3 时代内容，upgrade 判定 `custom_skipped`，
+  跑 upgrade 也不会自动升级，需要人工合并决策； - 项目 `.meta-flow/install.yaml` 停在 `tool_version: 1.2.2`
+  / `template_version: 2026-11-23.1`，早于全局 1.2.3（template_version 2026-11-29.1）；`mf
+  upgrade --dry-run` 计划 22 个 mutation（skills 20 + standards 2）， 工具自身证明“欠升级”。
+
+  流程根因：1.2.3 的 upgrade smoke 只在 /tmp 隔离 fixture 执行（T004 的 MANAGER-UPGRADE-SMOKE.md
+  / SMOKE-GLOBAL.md），未触碰真实 workspace/contract；T004 后来 rejected，T005 重开并发布，但其 scope
+  绑定 `meta-flow` 源码交付库，验收项不含 contract 同步与推送。发布验收通过，但真实 contract 的分发漏在门禁之外。
+
+  '
+context:
+  scenario: 单机维护会话自检（自检机器路径 /home/hyde/workspace/meta-flow；另一台项目机路径 /home/hyde/projects/meta-flow）：全局
+    ~/.meta-flow 已为 1.2.3（tool_version 1.2.3、 template_version 2026-11-29.1、mf doctor
+    --global OK），但 contract HEAD=origin/main=dbaa065 中 skills/ 为 0、缺 2 份新 standards、14
+    份定制 standards 内容不同；项目 install.yaml 为 1.2.2； mf upgrade --project-dir /home/hyde/workspace/meta-flow
+    --dry-run → create 20（skills）+ create 2（standards）+ 14 custom_skipped + templates/artifacts
+    0 mutation；dry-run 零写入。 另一台机器快照（origin/main=854137a）核心结论一致：最新 main 仍缺 skills 与
+    2 份新 standards，差异仅在 当前 main 已补 RP/DTP/RELEASE 三份模板。
+  reproduction:
+  - '`git ls-tree -r origin/main --name-only | grep -c "^skills/"` → 0'
+  - '`mf upgrade --project-dir <真实 workspace> --dry-run` → 22 mutation（skills 20 +
+    standards 2）， templates/artifacts unchanged'
+  - '`cat <contract>/.meta-flow/install.yaml` → tool_version 1.2.2、template_version
+    2026-11-23.1； `cat ~/.meta-flow/manifest.yaml` → tool_version 1.2.3、template_version
+    2026-11-29.1'
+  - 对比 14 份 standards 与全局模板内容不同 → upgrade 判定 custom_skipped
+  actual: 1.2.3 发布验收通过，但真实 contract 未同步：skills 缺失、2 份新 standards 缺失、14 份定制 standards
+    未合并、install.yaml 仍为 1.2.2；发布 smoke 仅 /tmp fixture，未覆盖真实 workspace/contract。
+  expected: '- 发布/升级流程（P5 发布清单、发布 smoke、发布任务验收）必须包含真实 contract 同步门禁： 对真实 workspace
+    执行 `mf upgrade`（非 force）→ 处理 `.new`/custom_skipped 合并决策 → `mf doctor`、 `mf skill
+    validate` → contract commit/push → 他机 `git pull` 后 `mf upgrade --dry-run` 幂等验证。
+
+    - 发布验收证据必须至少包含一个真实 workspace/contract 的 upgrade 证据（install.yaml 版本、origin/main
+    的 skills/standards 内容、dry-run 幂等输出），不得仅以 /tmp 隔离 fixture 替代。
+
+    - 工具侧增强：`mf doctor` 或 `mf upgrade --dry-run` 对 install.yaml 与全局 template_version
+    不一致 给出明确提示/非零判定（如 “project install 1.2.2 vs global 1.2.3 — run mf upgrade”），供发布门禁自动判定。
+
+    - 文档/模板：P5 发布清单、RELEASE-NOTES 升级步骤、handoff/发布模板补充“真实 contract 同步 → commit → push
+    → 他机 pull 幂等”条目。
+
+    '
+  evidence:
+  - 自检机器：~/.meta-flow/manifest.yaml tool_version 1.2.3 / template_version 2026-11-29.1；
+    contract origin/main=dbaa065，skills 计数 0；mf upgrade --dry-run → 22 mutation（20
+    skills + 2 standards）， 14 custom_skipped，artifacts 0；项目 install.yaml tool_version
+    1.2.2 / template_version 2026-11-23.1。
+  - 流程证据：T004 MANAGER-UPGRADE-SMOKE.md / SMOKE-GLOBAL.md 仅 /tmp fixture；T004 rejected，T005
+    重开； T005 scope 绑定 meta-flow 源码交付库，验收项不含真实 contract 同步与推送。
+  - 另一台机器快照（origin/main=854137a，2026-11-30）：同样缺 skills/ 与新 standards，核心结论一致。
+  affected:
+  - 所有使用 meta-flow 自托管 contract 的项目与机器（他机/新克隆 pull 拿不到 1.2.3 项目级 skills 与安全标准）
+  - P5 发布流程与发布验收（发布任务 scope/验收项、发布清单、RELEASE-NOTES 升级步骤）
+  - 多机共享 contract 的版本一致性与 install 元数据准确性
+acceptance:
+- P5 发布清单与发布任务模板包含真实 contract 同步门禁（upgrade → 合并/决策 → doctor/skill validate → commit/push
+  → 他机 pull 后 dry-run 幂等）
+- 发布验收证据必须包含真实 workspace/contract 的 upgrade 证据（install.yaml 版本、origin/main skills/
+  standards 内容、dry-run 幂等输出），不接受仅 /tmp fixture；缺失时发布验收拒绝或记录风险并由用户接受
+- 工具提示：mf doctor 或 mf upgrade --dry-run 对 install.yaml 与全局 template_version 不一致输出明确
+  warning/非零判定；回归测试覆盖一致/不一致两种情形
+- 回归：以 1.2.3 缺口为夹具（旧 install.yaml + 新全局模板 + contract 缺 skills/standards），doctor/upgrade
+  提示正确；修复后对真实 contract 执行 upgrade 幂等（第二次 dry-run 0 mutation）
+- 文档：USER-MANUAL/RELEASE-NOTES 升级步骤补充多机同步顺序（升级 → 合并 .new/custom_skipped → commit →
+  push → 他机 pull 后 dry-run 幂等）
+testing_plan: 单测/集成：workspace fixture 模拟旧 install.yaml + 新全局模板 + 缺 skills/standards，
+  断言 doctor/upgrade dry-run 输出提示与 mutation 计划；执行 upgrade 后第二次 dry-run 幂等。 真实回归：对 meta-flow
+  自身 contract 执行 upgrade（非 force），校验 22 mutation、14 custom_skipped 的 合并/接受决策记录、doctor/skill
+  validate、commit 后他机 pull + dry-run 0 mutation。 发布流程演练：按新 P5 清单走下一版本发布 smoke，确认门禁可执行。
+rollback: 回滚发布流程文档/清单改动与 doctor 提示；已同步到 contract 的内容可按批次 revert commit； 不影响已发布 1.2.3
+  的代码与全局模板；custom_skipped 的合并决策记录在 contract 提交说明/决策日志中。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-30T02:42:14.164479+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0045.yaml
+digest: sha256:b8caf8c5d23928aafcc914d3ba8e7a6c481d7a714ff73199dec8aec209ad8945
+decision: duplicate
+decision_note: 与 MFP-0071 同题重复（2026-11-30 对账）；合并后归档，不导入为新项
+archived_at: '2026-11-30T06:26:09.584074+00:00'
+archive_ref: improvements/archive/MFP-0045.yaml

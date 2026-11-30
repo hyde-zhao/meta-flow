@@ -1,0 +1,74 @@
+id: MFP-0015
+title: 评审 NEEDS_REWORK 的自动重开与 mf task rework 链路
+status: accepted
+priority: should
+category: change
+classification: undecided
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-25T09:57:49.323028+00:00'
+  mf_version: 0.1.1
+  platform: linux
+  agent: manager
+problem: 评审 NEEDS_REWORK 后，当前流程固定要求 manager 先 accept review、再 reject 实现任务，worker 才能
+  start 返工；每轮都是机械动作，且没有 review→rework 的结构化链路与审计。若允许 worker 直接从 submitted 自行返工，又可能绕过评审结论与范围控制。
+context:
+  scenario: T017 三轮评审（R1–R5 + F6、R8、R13）；部分整改项在原验收内（R13/A20），部分超出原验收需要 CHG-0001/0002/MFP-0013/0014。
+  reproduction:
+  - 评审 T018 submit NEEDS_REWORK。
+  - manager accept T018（verdict NEEDS_REWORK）。
+  - manager reject T017，worker 才能 mf task start 返工。
+  - 没有 `mf task rework` 命令，也没有 review→rework 的 state 链接；manager 需人工判断范围与重开。
+  expected: 范围内整改项可自动/一键重开（rejected→rework），记录 review_task、整改项、allowed_paths 与 lease，worker
+    用 `mf task rework` 开始；范围外/新 acceptance/BUG/MFP/CHG 或争议由 manager 裁决后再重开；高风险保留 manager
+    门。
+  actual: 每轮 manager 手动 accept+reject；无结构化重开命令/链接；worker 不能从 submitted 开始；存在绕过评审或范围膨胀风险。
+  evidence:
+  - T017/T018 三轮评审与 CHG-0001/0002、MFP-0013/0014。
+  - 当前 state/ledger 只有 task.accept/task.reject/task.start，无 review→rework 关联。
+  affected:
+  - src/meta_flow/task.py（accept/reject/start/rework、state 链接）
+  - src/meta_flow/cli.py（mf task rework）
+  - src/meta_flow/state.py（next_owner/审计）
+  - src/meta_flow/templates.py（返工提示）
+  - tests/test_task.py、tests/test_cli.py、tests/test_planning.py
+acceptance:
+- id: E1
+  method: automated
+  expect: 评审 NEEDS_REWORK 且整改项全部在原 acceptance/scope 内时，可自动/一键将实现任务置为 rejected→rework，记录
+    review_task、整改项、allowed_paths、lease，并生成 worker 返工提示；manager 收审计通知。
+- id: E2
+  method: automated
+  expect: 任一项需要新 acceptance、新 BUG/MFP/CHG 或评审结论有争议时，不自动重开；manager 先裁决/开 CHG/新卡；高风险任务保留
+    manager 裁决。
+- id: E3
+  method: automated
+  expect: '`mf task rework <id>` 仅允许从 NEEDS_REWORK 触发；记录 review id、整改项、allowed_paths、lease；worker
+    不得直接从 submitted 编辑/开始。'
+- id: E4
+  method: automated
+  expect: state/next_owner/ledger/审计正确记录 review→rework 链路；全量 pytest 与 ruff 通过；旧任务兼容。
+- id: E5
+  method: automated
+  expect: 评审结论输出（review handoff / mf task prompt / state）明确下一环节：manager 裁决 或 worker
+    直接重做；范围内自动重开为 worker，范围外/高风险/争议为 manager；不得留空。
+testing_plan: tests/test_task.py（自动重开、范围门、rework 命令、审计）、test_cli.py（CLI）、test_planning.py（state/next_owner）；全量
+  pytest 与 ruff。
+rollback: 恢复 manager 手动 accept+reject 的返工流程，移除自动重开命令。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-25T09:58:36.647455+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0015.yaml
+digest: sha256:fd833c21fa8fb40d74b4b1053af61bd3786f1dba9f754a58160950a673f7c815
+updated_at: '2026-11-25T09:58:36.398352+00:00'

@@ -1,0 +1,70 @@
+id: MFP-0026
+title: BLOCKED 任务提交后仍自动推进独立评审，缺 manager 裁决流转
+status: submitted
+priority: should
+category: feature
+classification: undecided
+source:
+  project: meta-flow
+  role: worker
+  created_by: worker
+  created_at: '2026-11-26T06:14:05.411294+00:00'
+  mf_version: 0.1.1
+  platform: linux
+  agent: worker
+problem: worker 因任务卡缺陷（allowed_paths 与实际修复点不一致）提交 BLOCKED 交接后， `mf task submit` 仍按普通提交把任务置
+  submitted，`mf task prompt` 直接把独立评审 任务（reviewed_by_task）置 ready 并指向 worker 评审者；缺少“BLOCKED
+  → manager 裁决” 的状态/流转，导致无实现可审、评审轮次浪费、BLOCKED 信息可能被评审流程淹没。
+context:
+  scenario: R0-P4-T023（fix / high risk）BLOCKED 提交（2026-11-26）。
+  reproduction:
+  - 写 handoff.md 结论 BLOCKED（实际修复文件 src/meta_flow/verify.py 不在 allowed_paths）。
+  - 执行 mf task submit R0-P4-T023 --handoff ... --dev-record ...
+  - 输出：R0-P4-T023 -> submitted (next=worker)。
+  - '再执行 mf task prompt R0-P4-T023 → responsible_agent: worker / task: R0-P4-T024（kind:
+    review, status: ready），提示评审 diff；但本任务没有实现 diff。'
+  expected: handoff 结论为 BLOCKED（或任务显式标记 blocked 为 true）时，submit 应流转到 manager 裁决 （下一责任
+    manager），review 任务保持 draft/ready 不派给评审者； state.next_action 指向 manager（扩 allowed_paths
+    / 改卡 / CHG / 新卡）； 或 worker 可用显式命令（如 mf task block）标记 BLOCKED 并释放 lease。
+  actual: submit 按普通完成流程置 submitted 并推进 reviewed_by_task 评审； mf task prompt 返回 R0-P4-T024
+    review-ready 与评审提示；无 BLOCKED 专用流转。
+  evidence:
+  - 'mf task submit R0-P4-T023 输出: R0-P4-T023 -> submitted (next=worker)'
+  - 'mf task prompt R0-P4-T023 输出: parent_task: R0-P4-T023 / review_task: R0-P4-T024
+    / kind: review / status: ready / responsible_agent: worker'
+  - T023 handoff.md 第 3 节 A1–A5 均为 BLOCKED，无实现 diff
+  affected:
+  - task submit/prompt 状态机
+  - review 任务派发与评审门
+  - state.next_action 与 task summary
+acceptance:
+- id: A1
+  method: automated
+  expect: handoff 结论 BLOCKED（或任务字段 blocked 为 true）时 submit 后任务 status 为 blocked/submitted
+    blocked，next_owner=manager；reviewed_by_task 不再被推进为 ready。
+- id: A2
+  method: automated
+  expect: mf task prompt 对该任务返回 manager 裁决提示（扩展 allowed_paths/改卡/CHG）， state.next_action.type
+    为 manager 裁决类。
+- id: A3
+  method: artifact
+  expect: 文档/模板说明 BLOCKED 提交与恢复路径（manager 修复任务卡后 worker 重新 start/rework）。
+testing_plan: fixture 中模拟 worker BLOCKED 提交（handoff 含 BLOCKED 结论）；断言任务状态、 next_owner、review
+  任务状态与 prompt 输出；恢复流程：manager 更新 allowed_paths 后 worker 重新 start/rework，断言 lease
+  与 allowed_paths 生效。
+rollback: 回退状态机分支，BLOCKED 仍按普通 submitted 处理（原行为）。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+imported_from: /tmp/MFP-0026.yaml
+submitted_at: '2026-11-26T06:23:12.500864+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0026.yaml
+digest: sha256:aa19bbb6d8d0c7cce88876c89484717d41bef22b111001a458454b2a51362024

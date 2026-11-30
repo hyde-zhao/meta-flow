@@ -2,7 +2,7 @@ id: BUG-0015
 kind: bug
 title: install_root 未记录 workspace contract_dir，mf upgrade 会覆盖 CLAUDE.md 工作区导入
 status: open
-source_mfp: MFP-0042
+source_mfp: MFP-0073
 source_project: meta-flow
 acceptance:
 - workspace 项目（存在 .meta-flow/workspace.yaml 且配置 contract_dir）执行 mf install claude

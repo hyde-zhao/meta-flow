@@ -1,0 +1,125 @@
+id: MFP-0007
+title: 任务包与角色上下文边界未落实冷热分区与最小授权
+status: submitted
+priority: should
+category: cli
+classification: undecided
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-25T06:28:39.738785+00:00'
+  mf_version: 0.1.1
+  platform: linux
+  agent: manager
+problem: 任务包与角色上下文边界在冷热分区/最小授权上存在 7 处执行缺口。 worker 侧：(1) 任务包知识注入未按相关性过滤——R0-P4-T013（.gitignore
+  实现）的 Project knowledge 混入 ptm-team 的同名 T013 知识 CONV-004，既增加上下文开销，又可能与当前任务语义冲突； (2)
+  handoff/dev-record/evidence 未显式纳入 allowed_paths——Handoff 段要求写 ../meta-flow-contract/roadmap/R0/phases/P4/tasks/T013/handoff.md，但
+  TASK.yaml forbidden 含 ../**，授权自相矛盾；dev-record 仅靠 DEVELOPMENT.md 默认，无显式路径； (3) dev-record
+  规范路径写成 .metaflow/dev-records/<task>.md，与实际安装目录 .meta-flow/dev-records/ 不一致，worker
+  容易写错位置； (4) M 级任务沿用固定 10 文件/64KB 预算，未按源码规模校准，也未预置代码入口指引——本次相关源码树 16 个 py 文件共 351,642B，单
+  workspace.py 46,397B + install.py 22,550B 已接近/超过总预算， worker 只能靠探索或频繁 expand，反而增加上下文读取成本。
+  manager 侧：(5) 角色边界输出宣称“contract 仓全部内容可读”，未带 CONTEXT-POLICY 的 12 文件/128KB 预算、热/暖/冷分层与
+  expand --reason 约束，且清单包含空遗留目录 contract/tasks/； (6) mf status 的 next_action 在存在 in_progress
+  任务与租约时仍指向 fix_bug， 未优先反映在途任务/评审门（T013 提交后才切为 accept）； (7) 角色边界未固化评审门与责任链——高风险派未参与实现的
+  review worker、实现者不自验收、 结论枚举 PASS/PASS_WITH_RISK/NEEDS_REWORK/BLOCKED、PASS_WITH_RISK
+  需风险与接受人、 每任务后明确 next_owner，这些只存在于 agent 记忆/CLAUDE.md，未进入状态输出与边界提示。
+context:
+  scenario: R0/P4 的 R0-P4-T013（REQ-0013：将 meta-flow 安装镜像加入根与交付仓库 .gitignore）使用 mf
+    task show --packet 下发给 worker；同时 manager 需要按冷热分区控制自身读取并推进评审门。
+  reproduction:
+  - 在 R0/P4 生成 T013 任务包（inputs: REQ-0013），执行 mf task show --packet，检查 Project knowledge
+      是否包含与任务无关的 CONV-004（ptm-team 的 T013 验证任务）。
+  - 对比 packet.md 的 Handoff 路径（../meta-flow-contract/.../tasks/T013/handoff.md）与 TASK.yaml
+    的 forbidden（../**），确认字面冲突；确认 dev-record 无显式路径。
+  - 对比 standards/DEVELOPMENT.md 的 .metaflow/dev-records/<task>.md 与实际存在的 <sub>/.meta-flow/dev-records/
+    目录。
+  - 统计任务相关源码面：src/meta_flow 16 个 py 文件共 351,642B（cli.py 69,982B、workspace.py 46,397B、install.py
+    22,550B、templates.py 49,303B），对照 packet budget 10 文件/65,536B。
+  - 在 T013 处于 in_progress 且租约有效（08:19Z）时执行 mf status，观察 next_action 为 fix_bug BUG-0001；提交后再次执行，next_action
+    才变为 accept R0-P4-T013。
+  - '检查 manager 状态/边界输出：宣称 contract 仓全部内容可读，未提 12 文件/128KB 预算、热/暖/冷分层、mf context expand
+    --reason；CONTEXT-POLICY.yaml 中 manager budget 为 {files: 12, bytes: 131072}。'
+  expected: 任务包只注入与当前任务直接相关的知识；allowed_paths/forbidden/Handoff 三者自洽且可直接执行； 流程写入路径（handoff/dev-record/evidence）有显式授权；dev-record
+    路径规范与实际目录一致； M 级任务有匹配的预算档位或预置代码入口指引，超预算时给出 expand 提示； manager 边界输出包含预算、分层读取与 expand
+    理由；next_action 优先反映在途任务与评审门； 状态/边界输出固化评审门与责任链规则。
+  actual: packet 注入跨项目同名任务知识 CONV-004；Handoff 路径落在 forbidden ../** 内，dev-record 无显式授权；
+    .metaflow 与 .meta-flow 命名不一致；M 级任务沿用 64KB 固定预算且无入口指引； manager 边界只写“全部可读”，无预算/分层/expand；in_progress
+    任务存在时 next_action 指向 fix_bug； 评审门与责任链未出现在状态/边界输出中。
+  evidence:
+  - packet.md（T013）Project knowledge 含 [CONV-004]：“ptm-team 内部任务由 ptm-team manager
+    管理；本 contract 只记录验证任务 T013……”，与 .gitignore 任务无关且任务 ID 同名。
+  - knowledge/KNOWLEDGE.md 第 19 行：CONV-004 来源为 ptm-team ptm-tde 验证，不属于 meta-flow T013。
+  - 'TASK.yaml（R0-P4-T013）forbidden: [contracts/**, ../**]；packet.md Handoff 写入路径为
+    ../meta-flow-contract/roadmap/R0/phases/P4/tasks/T013/handoff.md。'
+  - standards/DEVELOPMENT.md 第 18 行：写 .metaflow/dev-records/<task>.md；实际安装目录为 meta-flow/.meta-flow/dev-records/。
+  - 源码规模：src/meta_flow 16 个 py 共 351,642B，tests 8 个 py 共 55,290B；cli.py 69,982B、workspace.py
+    46,397B、install.py 22,550B、templates.py 49,303B；packet_budget 为 files=10、bytes=65536。
+  - 'policies/CONTEXT-POLICY.yaml：roles.manager.budget {files: 12, bytes: 131072}，may_read
+    为 roadmap/current/**、requirements/** 等通配；standards/CONTEXT.md 要求热区/当前阶段/按需/冷区分层与
+    mf context expand --reason。'
+  - manager 状态快照（2026-11-25）：15 ready、1 in_progress（T013，租约至 08:19Z）、2 draft；next_action=fix_bug
+    BUG-0001。提交后 mf status 显示 submitted:1，next_action=accept R0-P4-T013。
+  - manager 边界快照写“contract 仓全部内容可读”，未提预算/分层/expand；可读清单包含空的 contract/tasks/（仅有 .gitkeep），而
+    work_areas 规定任务在 roadmap/R{n}/phases/P{m}/tasks/。
+  affected:
+  - src/meta_flow/task.py（任务包生成、知识注入、allowed/forbidden、budget）
+  - src/meta_flow/knowledge.py（知识匹配与相关性过滤）
+  - src/meta_flow/context.py（预算、热/暖/冷分层、expand 理由）
+  - src/meta_flow/cli.py 或 state.py（mf status next_action 优先级）
+  - src/meta_flow/templates.py（角色/CLAUDE 模板、dev-record 路径）
+  - policies/CONTEXT-POLICY.yaml（manager/worker 预算与 may_read 分层）
+  - standards/DEVELOPMENT.md（dev-record 路径命名）
+  - tests/test_task.py、test_guard.py、test_cli.py、test_workspace.py、test_install.py（回归）
+acceptance:
+- id: A1
+  method: artifact
+  expect: 任务包知识注入按项目和相关性过滤；同名任务 ID（如 ptm-team 的 T013 与 meta-flow 的 R0-P4-T013）不得跨项目匹配；T013
+    类任务的 packet 不再出现 CONV-004，且相关 TERM/CONV 条目保留。
+- id: A2
+  method: artifact
+  expect: handoff、dev-record、evidence 等流程写入路径显式列入 allowed_paths（或独立白名单）；TASK.yaml
+    的 forbidden 与 packet 的 Handoff 段不得矛盾；mf task show --packet 输出的授权可直接执行、无歧义。
+- id: A3
+  method: artifact
+  expect: dev-record 规范路径与实际安装目录统一（.metaflow 与 .meta-flow 二选一），DEVELOPMENT.md、templates、mf
+    task submit 固化路径一致，并有回归测试防止再次漂移。
+- id: A4
+  method: artifact
+  expect: M/复杂任务提供预算档位或 packet 预置代码入口指引（相关文件清单与预计字节）；预算不足时 packet 给出 mf context expand
+    提示，而非迫使 worker 无指导探索。
+- id: A5
+  method: artifact
+  expect: manager 状态/边界输出必须包含预算（12 文件/128KB）、热/暖/冷分层、expand 理由约束；不得以“contract 全部可读”替代；可读清单按
+    work_areas 生成，不列出空遗留目录（如 contract/tasks/）。
+- id: A6
+  method: artifact
+  expect: 存在 in_progress 任务与有效租约时，mf status 的 next_action 优先反映在途任务/评审门（跟进、等待提交、提交后评审），而不是直接指向
+    fix_bug；多信号场景下给出明确优先级。
+- id: A7
+  method: artifact
+  expect: 状态/角色边界输出固化评审门与责任链——高风险任务派未参与实现的 review worker、实现者不自验收、结论仅 PASS/PASS_WITH_RISK/NEEDS_REWORK/BLOCKED、PASS_WITH_RISK
+    记录风险与接受人、每任务后明确 next_owner。
+testing_plan: uv run pytest tests/test_task.py tests/test_guard.py tests/test_cli.py
+  tests/test_workspace.py tests/test_install.py； 构造 T013 类任务回归：packet 知识注入不含 CONV-004、allowed/forbidden/Handoff
+  一致、dev-record 路径可写且命名统一、预算档位与入口指引生效； 构造 in_progress + 有效租约状态验证 next_action 优先级；检查
+  manager 边界输出含预算/分层/expand 与评审门规则。
+rollback: 知识过滤可回退为全量注入；预算默认回退 10 文件/65,536B；allowed/forbidden 兼容旧 TASK.yaml 字段； next_action
+  回退现有逻辑。均为配置/行为开关，不动契约基线。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+references:
+- R0-P4-T013
+- REQ-0013
+submitted_at: '2026-11-25T06:29:24.544750+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0007.yaml
+digest: sha256:61930019ceae441a04529900b7753b993c54ff2ac3da75eccbba79eeb86f8314

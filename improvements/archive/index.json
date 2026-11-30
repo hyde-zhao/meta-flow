@@ -1,0 +1,273 @@
+{
+  "schema": 1,
+  "updated_at": "2026-11-30T06:26:18.362695+00:00",
+  "mfps": [
+    {
+      "id": "MFP-0031",
+      "source_project": "meta-flow",
+      "title": "manager 会话 cwd 漂移到交付库后角色误判为 worker，且无受控恢复通道",
+      "status": "archived",
+      "decision": "bug",
+      "reason": null,
+      "target": null,
+      "resolution": {
+        "version": "1.0.3",
+        "commit": null,
+        "tests": [],
+        "verified_by": "maintainer-record",
+        "verified_at": "2026-11-30T06:25:16.477828+00:00",
+        "note": "历史回填（2026-11-30）：contract 已 resolved（1.0.3，T033/T034 PASS_WITH_RISK），源码队列补录 closed 记录"
+      },
+      "archive_ref": "improvements/archive/MFP-0031.yaml",
+      "updated_at": "2026-11-30T06:26:08.974496+00:00"
+    },
+    {
+      "id": "MFP-0032",
+      "source_project": "meta-flow",
+      "title": "子项目维度的任务派发与隔离：任务卡/prompt 显式子项目与工作目录；多子项目读写/上下文隔离回归",
+      "status": "archived",
+      "decision": "change",
+      "reason": null,
+      "target": null,
+      "resolution": {
+        "version": "1.0.3",
+        "commit": null,
+        "tests": [],
+        "verified_by": "maintainer-record",
+        "verified_at": "2026-11-30T06:25:22.196161+00:00",
+        "note": "历史回填（2026-11-30）：contract 已 resolved（1.0.3，T033/T034）"
+      },
+      "archive_ref": "improvements/archive/MFP-0032.yaml",
+      "updated_at": "2026-11-30T06:26:09.088478+00:00"
+    },
+    {
+      "id": "MFP-0033",
+      "source_project": "meta-flow",
+      "title": "安全类任务的验收与自验基线：威胁模型 + 白名单豁免负向矩阵 + fail-closed",
+      "status": "archived",
+      "decision": "change",
+      "reason": null,
+      "target": null,
+      "resolution": {
+        "version": "1.0.3",
+        "commit": null,
+        "tests": [],
+        "verified_by": "maintainer-record",
+        "verified_at": "2026-11-30T06:25:22.312965+00:00",
+        "note": "历史回填（2026-11-30）：contract 已 resolved（1.0.3，T033/T034 安全基线）"
+      },
+      "archive_ref": "improvements/archive/MFP-0033.yaml",
+      "updated_at": "2026-11-30T06:26:09.206939+00:00"
+    },
+    {
+      "id": "MFP-0037",
+      "source_project": "meta-flow",
+      "title": "评审 NEEDS_REWORK 直接回流实现 worker（免 manager 门）+ 评审人话返工说明",
+      "status": "archived",
+      "decision": "change",
+      "reason": null,
+      "target": null,
+      "resolution": {
+        "version": "1.0.3",
+        "commit": "4fa95e8",
+        "tests": [],
+        "verified_by": null,
+        "verified_at": "2026-11-27T09:27:45.744830+00:00",
+        "note": "1.0.3 维护批次收尾：240 passed（1 xfailed）；全局 mf 与项目/子项目安装升级 1.0.3；mf doctor OK；会话锚点/返工链路 smoke 通过"
+      },
+      "archive_ref": "improvements/archive/MFP-0037.yaml",
+      "updated_at": "2026-11-30T06:26:09.337450+00:00"
+    },
+    {
+      "id": "MFP-0038",
+      "source_project": "meta-flow",
+      "title": "评审返工格式健壮性与自动回流触发点",
+      "status": "archived",
+      "decision": "accept",
+      "reason": "MFP-0037 的格式解析/自动回流触发点回归；阻塞 T035 第三轮与后续 review；并入 R0 1.0.3，维护者直接修复并临时部署；不落 R1。",
+      "target": "R0/1.0.3",
+      "resolution": {
+        "version": "1.0.3",
+        "commit": "0ca9f4a",
+        "tests": [
+          "tests/test_task.py",
+          "full pytest 268 passed/1 xfailed"
+        ],
+        "verified_by": "maintainer-record",
+        "verified_at": "2026-11-30T06:25:27.887546+00:00",
+        "note": "历史回填（2026-11-30）：contract 已 resolved（1.0.3，commit 0ca9f4a）"
+      },
+      "archive_ref": "improvements/archive/MFP-0038.yaml",
+      "updated_at": "2026-11-30T06:26:17.736265+00:00"
+    },
+    {
+      "id": "MFP-0039",
+      "source_project": "meta-flow",
+      "title": "角色锚点运维、maintainer 会话入口与 guard 误伤",
+      "status": "archived",
+      "decision": "accept",
+      "reason": "R0 1.0.3 先做运维子集（mf role --reset、guard 误伤、maintainer 稳定入口/清理文档、与 REQ-0023 同批）；若实施发现需角色模型重设计，再拆 R1，不在本轮扩范围。",
+      "target": "R0/1.0.3",
+      "resolution": {
+        "version": "1.0.3",
+        "commit": "5359662,50fee47",
+        "tests": [
+          "tests/test_designer_role.py",
+          "tests/test_cli.py"
+        ],
+        "verified_by": "maintainer-record",
+        "verified_at": "2026-11-30T06:25:28.006612+00:00",
+        "note": "历史回填（2026-11-30）：contract 已 resolved（1.0.3，commit 5359662,50fee47）"
+      },
+      "archive_ref": "improvements/archive/MFP-0039.yaml",
+      "updated_at": "2026-11-30T06:26:17.851434+00:00"
+    },
+    {
+      "id": "MFP-0040",
+      "source_project": "meta-flow",
+      "title": "MFP-0037 后续部署、版本升级与真实回归",
+      "status": "archived",
+      "decision": "accept",
+      "reason": "R0 1.0.3 部署/版本/真实回归门；不落 R1；依赖 T035 完成 + MFP-0038/0039；版本 1.0.3 patch，部署后真实 hook/T035/T036 回归。",
+      "target": "R0/1.0.3",
+      "resolution": {
+        "version": "1.0.3",
+        "commit": "70c882c,4fa95e8,24a4e16,50fee47",
+        "tests": [
+          "pytest 268 passed/1 xfailed",
+          "ruff check clean",
+          "mf doctor --global/project OK",
+          "real hook/T035/T036 regression"
+        ],
+        "verified_by": "maintainer-record",
+        "verified_at": "2026-11-30T06:25:28.121567+00:00",
+        "note": "历史回填（2026-11-30）：contract 已 resolved（1.0.3，commit 70c882c,4fa95e8,24a4e16,50fee47）"
+      },
+      "archive_ref": "improvements/archive/MFP-0040.yaml",
+      "updated_at": "2026-11-30T06:26:17.972446+00:00"
+    },
+    {
+      "id": "MFP-0041",
+      "source_project": "meta-flow",
+      "title": "T035 多轮返工复盘：安全任务威胁模型、锚点 API 与负向矩阵改进",
+      "status": "archived",
+      "decision": "accept（拆分）",
+      "reason": "复盘结论纳入当前版本作为安全任务/返工流程基线：A1 安全卡信任边界/不可防范围/风险接受人、A3 入口×变形×shell×环境负向矩阵、A4 一任务一 commit/语义冻结、A5 工具缺口闭环/降级、A6 连续两轮同类绕过暂停回设计——均落 R0/1.0.3。A2 的不可伪造宿主凭据/OS 隔离/威胁模型定稿落 R1/1.1.x；当前 R0 保留静态 guard + 会话绑定并明确不可防边界（BUG-0018 跟踪）。",
+      "target": "R0/1.0.3（A1/A3/A4/A5/A6）；R1/1.1.x（A2 残余）",
+      "resolution": {
+        "version": "1.0.3",
+        "commit": "52abe4e",
+        "tests": [
+          "tests/test_security_card.py",
+          "tests/test_designer_role.py"
+        ],
+        "verified_by": "maintainer-record",
+        "verified_at": "2026-11-30T06:25:28.241805+00:00",
+        "note": "历史回填（2026-11-30）：contract 已 resolved（1.0.3，commit 52abe4e）"
+      },
+      "archive_ref": "improvements/archive/MFP-0041.yaml",
+      "updated_at": "2026-11-30T06:26:18.094223+00:00"
+    },
+    {
+      "id": "MFP-0044",
+      "source_project": "meta-flow",
+      "title": "验证/评审任务证据过度碎片化：payload/输出/场景汇总三层重复，缺证据组织规范与打包提示",
+      "status": "archived",
+      "decision": "duplicate",
+      "reason": "与 MFP-0070 同题重复（2026-11-30 对账）；合并后归档，不导入为新项",
+      "target": null,
+      "resolution": {
+        "version": null,
+        "commit": null,
+        "tests": [],
+        "verified_by": null,
+        "verified_at": null,
+        "note": null
+      },
+      "archive_ref": "improvements/archive/MFP-0044.yaml",
+      "updated_at": "2026-11-30T06:26:09.457156+00:00"
+    },
+    {
+      "id": "MFP-0045",
+      "source_project": "meta-flow",
+      "title": "发布/升级流程缺真实 contract 同步门禁：1.2.3 发布后 contract 漏 skills 与 2 份新 standards，install 元数据停留 1.2.2",
+      "status": "archived",
+      "decision": "duplicate",
+      "reason": "与 MFP-0071 同题重复（2026-11-30 对账）；合并后归档，不导入为新项",
+      "target": null,
+      "resolution": {
+        "version": null,
+        "commit": null,
+        "tests": [],
+        "verified_by": null,
+        "verified_at": null,
+        "note": null
+      },
+      "archive_ref": "improvements/archive/MFP-0045.yaml",
+      "updated_at": "2026-11-30T06:26:09.588307+00:00"
+    },
+    {
+      "id": "MFP-0049",
+      "source_project": "meta-flow",
+      "title": "manager 设计评审任务无法 start/submit（CHG-0008 角色模型与状态机不一致）",
+      "status": "archived",
+      "decision": "bug",
+      "reason": null,
+      "target": null,
+      "resolution": {
+        "version": "1.2.2",
+        "commit": "bba4e5b",
+        "tests": [
+          "R2-P4-T002 设计评审 start/submit/accept 全链路",
+          "R2-P4-T005 release 卡 manager 流转"
+        ],
+        "verified_by": "maintainer-record",
+        "verified_at": "2026-11-30T06:25:28.362960+00:00",
+        "note": "历史回填（2026-11-30）：contract 已 resolved（1.2.2，commit bba4e5b）"
+      },
+      "archive_ref": "improvements/archive/MFP-0049.yaml",
+      "updated_at": "2026-11-30T06:26:18.219313+00:00"
+    },
+    {
+      "id": "MFP-0065",
+      "source_project": "meta-flow",
+      "title": "meta-flow 支持 R 版本发布列车 P1–P6、branch-aware 发布与关闭门",
+      "status": "archived",
+      "decision": "change",
+      "reason": null,
+      "target": null,
+      "resolution": {
+        "version": "1.2.0",
+        "commit": "06cca09",
+        "tests": [
+          "R2 P3 T001–T010 验收",
+          "RELEASE-1.2.0 smoke 通过"
+        ],
+        "verified_by": "maintainer-record",
+        "verified_at": "2026-11-30T06:25:28.487788+00:00",
+        "note": "历史回填（2026-11-30）：contract 已 resolved（1.2.0，commit 06cca09）"
+      },
+      "archive_ref": "improvements/archive/MFP-0065.yaml",
+      "updated_at": "2026-11-30T06:26:18.362656+00:00"
+    },
+    {
+      "id": "MFP-0067",
+      "source_project": "meta-flow",
+      "title": "空阶段无法转为非空：phase enter 幂等 no-op、exit --empty 后不可重入，晚到增量无合法开工路径",
+      "status": "archived",
+      "decision": "bug",
+      "reason": null,
+      "target": null,
+      "resolution": {
+        "version": "1.2.1",
+        "commit": "24b582a",
+        "tests": [],
+        "verified_by": null,
+        "verified_at": "2026-11-29T12:41:25.567796+00:00",
+        "note": "1.2.1 热修复：active-empty 可转非空（phase.enter<empty=false>+reason）、新路标 P1 默认非空、空阶段 PLAN/任务 fail-closed 告警、负向/多 roadmap/rebuild 回归通过；489 tests passed；已 mf dev install --yes 安装为 1.2.1"
+      },
+      "archive_ref": "improvements/archive/MFP-0067.yaml",
+      "updated_at": "2026-11-30T06:26:09.705407+00:00"
+    }
+  ]
+}

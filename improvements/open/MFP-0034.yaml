@@ -1,0 +1,69 @@
+id: MFP-0034
+title: manager 在 workspace 根目录按版本+子项目执行发布：发布工具化（bump/manifest/check/commit/tag/push）
+status: accepted
+priority: should
+category: change
+classification: change
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-26T09:45:43.245538+00:00'
+  mf_version: 1.0.1
+  platform: linux
+  agent: manager
+problem: 当前发布（版本 bump、发布说明、release manifest、freeze、commit/tag/push）需要在各子项目内执行： manager
+  受“不直接写子项目”边界限制，只能为每个子项目创建 worker 发布任务并等待 worker 会话。单子项目尚可，多子项目时每个子项目都要重复一遍 worker
+  流程（T029 类），人工节点随 子项目数量线性增长，发布效率低、版本一致性易出错（MFP-0028 已发生过版本元数据不一致）。
+context:
+  scenario: 2026-11-26 发布 1.0.2 时，manager 无法在 workspace 根直接 bump 交付库版本，需创建 T029（worker）执行版本元数据与发布说明修改、T030
+    评审，再 freeze/commit/tag/push；用户指出 多子项目场景下逐个子项目走 worker 不现实，发布应成为 manager 的工作，但需通过受控工具而不
+    破坏子项目边界。
+  reproduction:
+  - 在 workspace 根以 manager 身份执行 `mf release freeze --version 1.0.2`，因交付库版本仍为 1.0.1
+    且 manager 不能直接写子项目文件而失败/无法准备。
+  - 为每个子项目创建 worker 发布任务（如 R0-P4-T029），等待 worker 会话执行版本 bump 与回归。
+  - 多个子项目时重复上述任务创建、worker 启动、评审与验收，人工节点线性增加。
+  expected: mf 提供发布工具，manager 在 workspace 根目录指定子项目与版本即可完成受控发布： 版本 bump（pyproject/源码版本/delivery.yaml/RELEASE-NOTES/release
+    manifest）、一致性检查、 dry-run/diff 预览、commit/tag/push（需用户授权）、发布审计与失败回滚。工具只开放发布白名单 文件写入，不开放任意子项目文件写；worker
+    任务边界与角色隔离不回归。
+  actual: 发布动作依赖各子项目内的 worker 任务与会话；manager 只能编排与验收，无法直接执行发布 文件修改；无统一的多子项目发布命令与回滚/审计。
+  evidence:
+  - 2026-11-26 1.0.2 发布：T029/T030 因 manager 边界需 worker 执行版本 bump，用户要求简化并工具化。
+  - MFP-0028：1.0.1 发布曾出现 pyproject/源码版本仍为 0.1.1 的不一致，说明发布一致性需要工具保障。
+  - RELEASE-1.0.1.yaml 显示 freeze/publish/tag/commit 需多处手工同步（release manifest、delivery.yaml、tag）。
+  affected:
+  - src/meta_flow/release.py、cli.py、workspace.py（发布命令与子项目选择）
+  - release 模板与 release manifest（RELEASE-*.yaml）
+  - agents/manager.md、workspace README（发布职责与命令说明）
+  - 多子项目发布流程与审计（ledger/发布记录）
+acceptance:
+- manager 在 workspace 根执行发布准备命令（如 mf release prepare --delivery <子项目> --version <x.y.z>，
+  命令名可设计）：受控完成 pyproject/源码版本/delivery.yaml/RELEASE-NOTES 的版本 bump 与 release manifest
+  草案；默认 dry-run，输出 diff 与影响文件，确认后落盘。
+- 一致性与安全检查：release check（release manifest/pyproject/source_version/delivery_yaml/
+  release_notes/tag）、git 工作树干净、构建产物排除、版本递增合法；不满足时拒绝并列出修复项； 失败可回滚已改文件。
+- 发布执行：在用户授权后完成 git commit、tag、push 与 release manifest 的 published/published_by/ tag/commit
+  更新；写入 ledger/发布审计；不绕过用户发布门禁；未授权时只准备不发布。
+- 多子项目：按子项目（delivery/名称）选择目标，各子项目版本与发布记录独立；支持批量准备多个 子项目且互不污染；workspace 根下无需进入子项目目录。
+- 边界与安全：manager 仅通过该工具写发布白名单文件（版本/发布说明/release manifest），不得写 业务源码；非白名单路径与越界写入拒绝；worker
+  任务边界、guard 规则不回归。
+- 文档/模板：workspace README 与 manager agent 模板写明“发布是 manager 工作”；发布流程从 “每子项目 worker 任务”改为“manager
+  一条命令（准备） + 用户授权（发布）”；给出单/多子项目示例。
+testing_plan: 单测覆盖版本 bump 与一致性校验、dry-run/diff、回滚；集成测试用双子项目 workspace 模拟独立发布与批量准备；git
+  操作使用临时仓库（不实际推送）；权限负向用例（manager 写非白名单 文件、未授权 push 被拒）。
+rollback: 工具化前保留现有 worker 任务发布流程；工具失败可回滚版本文件与 manifest；git 操作 失败不改变远端。
+privacy:
+  sanitized: true
+  removed: []
+source_record: CHG-0018
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-26T09:45:57.401828+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0034.yaml
+digest: sha256:c3d50541f3c09bc8a717cd5eeaeb124b7a6836c0b0fae9a5278d7ac7d15db1eb

@@ -1,0 +1,67 @@
+id: MFP-0022
+title: verify 任务缺少只读扩展与 VR 记录权限，L2/L3 验证不可执行
+status: accepted
+priority: should
+category: feature
+classification: undecided
+source:
+  project: meta-flow
+  role: worker
+  created_by: worker
+  created_at: '2026-11-26T03:35:19.501219+00:00'
+  mf_version: 0.1.1
+  platform: linux
+  agent: worker
+problem: verify 类型任务（R0-P4-T014）指派给 worker，但任务包 allowed_paths 为空且验收 A2/A3 要求复核 DESIGN/SPEC
+  并形成 VR L2/L3 记录；worker 既不能 mf context expand 交付库大文件 （不在 allowed_paths/review_scope），也不能执行
+  mf verify record（manager only），导致 L2 设计复核与 VR 记录无法由被指派角色完成。
+context:
+  scenario: R0-P4-T014（kind verify，risk medium）验收 A2 要求“SPEC/DESIGN/文件归属/角色边界/ 需求追踪/规范复核/mf
+    doctor 通过”，A3 要求“形成 VR L2/L3 记录”；任务包 allowed_paths 为空， review_scope 无，process_files
+    仅授权 handoff/dev-record/evidence。
+  reproduction:
+  - mf task show R0-P4-T014 --packet：allowed_paths 为空；A2/A3 要求 DESIGN/SPEC 复核与 VR
+    记录。
+  - Read DESIGN.md（68KB）：被拒“DESIGN.md 超过 worker 读预算 65536B；请用 mf context expand”。
+  - 'mf context expand DESIGN.md --reason packet_missing：被拒“交付库文件不在活动任务 allowed_paths/review_scope
+    内: DESIGN.md”。'
+  - mf verify record --layer implementation ... --task R0-P4-T014：被拒“verify 命令只允许
+    manager”。
+  - Read <contract>/specs/SPEC-001.md：被拒“worker 只能读任务包/自己的 bundle、评审目标或返工评审输出”。
+  expected: verify 任务获得显式只读审计范围（交付文档 + contract specs/standards，受 READ-LOG 审计）， 或
+    expand 支持 human_audit 类只读扩展；VR 记录允许活动 verify 任务的 worker 记录 L1/L2 （manager 复核），或在任务模板中明确
+    VR 由 manager 形成。
+  actual: worker 只能完成 L1 测试域与可及的 L2 子项（mf doctor、文件归属、角色边界、文档存在性）； DESIGN/SPEC/规范复核与
+    VR L2/L3 记录需 manager 补做，验证链在角色间断裂。
+  evidence:
+  - '错误: 交付库文件不在活动任务 allowed_paths/review_scope 内: DESIGN.md'
+  - '错误: verify 命令只允许 manager'
+  - 'PreToolUse:Read hook error: worker 只能读任务包/自己的 bundle、评审目标或返工评审输出'
+  affected:
+  - 任务包生成（verify kind 的 allowed_paths/review_scope 缺省）
+  - src/meta_flow/context.py（expand 授权）
+  - src/meta_flow/cli.py 与 verify 子命令角色门
+  - 所有 verify kind 任务的验收一致性
+acceptance:
+- verify 任务可受控只读 A2 所需交付文档与 contract specs/standards（写 READ-LOG），或任务卡显式将 L2 复核与 VR
+  记录指派给 manager/reviewer 并调整验收措辞。
+- 活动 verify 任务的 worker 可记录 L1（及可考证 L2）VR，或 mf verify 在 worker 下给出明确指引。
+- tests 增加 verify 任务读范围与 record 权限回归。
+testing_plan: 构造 verify kind 任务包，断言 expand 对交付文档/Spec 放行并审计；断言 worker 在当前 verify 任务下
+  record 的行为（允许或明确拒绝指引），覆盖 manager 复核路径。
+rollback: 回退任务包模板、context 授权与 verify 角色门改动。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+imported_from: /tmp/MFP-0022.yaml
+submitted_at: '2026-11-26T03:42:35.415025+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0022.yaml
+digest: sha256:8579ae53ce5aedcde922eb8be2740b2f18549d3d750e0f36966b53d4d47ce563

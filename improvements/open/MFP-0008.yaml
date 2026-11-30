@@ -1,0 +1,69 @@
+id: MFP-0008
+title: 任务快照未忽略 pytest/ruff 缓存导致 submit 误报越界
+status: accepted
+priority: must
+category: bug
+classification: undecided
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-25T06:31:54.839091+00:00'
+  mf_version: 0.1.1
+  platform: linux
+  agent: manager
+problem: 任务启动快照（worktree-start.json）未忽略 `.pytest_cache`/`.ruff_cache`/`.meta-flow`。
+  worker 运行回归测试、ruff 或在本地创建 MFP 后，`mf task submit` 会把这些工具副产物误判为 `outside allowed_paths`；删除文件同样被计为变更（before
+  有、after 无），任务无法正常提交。 本包由 worker 在 R0-P4-T013 交接中上报（其本地 MFP-0001 为 CLI 占位、字段为空），由
+  manager 按交接内容补齐登记。
+context:
+  scenario: worker 在交付仓执行任务时运行 pytest/ruff 或创建本地 MFP，随后提交任务。
+  reproduction:
+  - 执行 `mf task start <id>` 保存启动快照。
+  - 在项目根运行 pytest 与 ruff（更新 `.pytest_cache`/`.ruff_cache`）。
+  - 执行 `mf improve new --local`（写入 `.meta-flow/improvements/MFP-*.yaml`）。
+  - 执行 `mf task submit <id> --handoff ...`。
+  expected: 快照比较忽略工具缓存与安装状态目录；正常的测试、lint 与本地 MFP 不应阻塞提交；旧快照中的同类条目也应被过滤。
+  actual: '`_SNAPSHOT_SKIP` 未包含上述目录；`_snapshot_changes` 未过滤 before 快照中的跳过路径，submit
+    报 outside allowed_paths。'
+  evidence:
+  - submit 错误列出 `.pytest_cache/v/cache/lastfailed`、`.pytest_cache/v/cache/nodeids`、`.ruff_cache/0.17.6/*`
+    为 outside allowed_paths。
+  - src/meta_flow/task.py：`_SNAPSHOT_SKIP` 原集合与 `_snapshot_changes` 原逻辑（已在 R0-P4-T013
+    附带修复）。
+  - 修复后 tests/test_task.py 新增 2 个用例；全量 69 passed、ruff All checks passed（R0-P4-T013
+    验收证据）。
+  affected:
+  - 所有在项目根运行 pytest/ruff 后提交任务的 worker
+  - 使用本地 MFP 草稿的 worker
+  - Python 交付项目的常规回归流程
+  - src/meta_flow/task.py（快照跳过与变更比较）
+acceptance:
+- id: E1
+  method: artifact
+  expect: 快照跳过集合包含 `.pytest_cache`、`.ruff_cache`、`.meta-flow`。
+- id: E2
+  method: automated
+  expect: before 快照中的同类历史条目同样被过滤，不产生误报。
+- id: E3
+  method: automated
+  expect: 回归覆盖缓存更新、旧快照条目与本地 MFP 三种场景。
+- id: E4
+  method: automated
+  expect: 全量 pytest 与 ruff 通过。
+testing_plan: tests/test_task.py 新增 2 个用例（随 R0-P4-T013 提交）；全量 pytest 与 ruff 回归。
+rollback: 还原 src/meta_flow/task.py 的快照跳过集合与 before 过滤逻辑。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-25T06:32:16.770697+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0008.yaml
+digest: sha256:19494508f807135f2a95378f4aa2a6ce8de6b1bebe0361408da90bd1a3b6dd39

@@ -1,4 +1,4 @@
-id: MFP-0043
+id: MFP-0074
 title: maintainer 外部动作授权应支持会话内用户确认，不再强制终端 authorize-external
 status: accepted
 priority: must
@@ -92,5 +92,6 @@ resolution:
   verified_at: null
   note: null
 submitted_at: '2026-11-30T01:21:46.033139+00:00'
-inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0043.yaml
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0074.yaml
 digest: sha256:d48cda95937fede2b901275a4ed930bd120f47ac109007606d9f6c77355ffa09
+imported_from: /home/hyde/projects/meta-flow/meta-flow/improvements/inbox/MFP-0074.yaml

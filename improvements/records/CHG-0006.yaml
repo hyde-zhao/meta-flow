@@ -2,7 +2,7 @@ id: CHG-0006
 kind: change
 title: maintainer 外部动作授权应支持会话内用户确认，不再强制终端 authorize-external
 status: open
-source_mfp: MFP-0043
+source_mfp: MFP-0074
 source_project: meta-flow
 acceptance:
 - maintainer 会话中，经用户对话显式确认后，AI 可在会话内完成外部动作确认并执行 mf install/mf upgrade/mf bootstrap

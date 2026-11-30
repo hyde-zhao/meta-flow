@@ -1,0 +1,47 @@
+id: CHG-0014
+kind: change
+title: 五阶段流程细化与任务粒度/验证绑定
+status: open
+source_mfp: MFP-0016
+source_project: meta-flow
+acceptance:
+- id: E1
+  method: artifact
+  expect: 'PHASE.md 的 P1–P5 每阶段均包含输入、输出/过程交付件、任务拆解规则、验证规则、退出条件；P2 明确规格-模块矩阵，P3 明确按模块编排与跨模块规格验证任务，P4
+    明确聚类验收+单条需求状态双轨，P5 明确发布固定工作清单。
+
+    '
+- id: E2
+  method: artifact
+  expect: '新增规格-模块矩阵模板，含 spec_id、主责模块、参与模块、接口/契约、验证任务、状态字段；示例覆盖一个规格落多模块、一个模块承载多规格、跨模块验证任务三种情况。
+
+    '
+- id: E3
+  method: artifact
+  expect: 'TASK-CARD.md 与 TASK.yaml 模板增加 module、spec_ids、verification/evidence（或等价字段）；DoR
+    增加“可独立验证增量”“acceptance 绑定验证方式/证据”“每个 BUG/MFP 至少一个自动化用例（含负向/安全）”；旧任务不追溯。
+
+    '
+- id: E4
+  method: artifact
+  expect: 'P4 验收模板含需求聚类标准（用户旅程/功能域/风险）、聚类覆盖矩阵和单条 REQ 状态表；P5 模板含 freeze、发布说明、用户手册、安装/升级
+    smoke、归档、门禁清单。
+
+    '
+- id: E5
+  method: artifact
+  expect: 'manager/worker agent 模板与 `mf task prompt` 提示同步阶段职责、任务粒度、跨模块验证规则；不新增用户人工门（除既有
+    P1/P4/P5 门）。
+
+    '
+- id: E6
+  method: automated
+  expect: '模板渲染/示例阶段 PLAN/TASK 卡通过仓库校验；`mf doctor` 无新增错误；在 meta-flow 自身和至少一个试点项目可按新模板生成阶段
+    PLAN 与任务卡；全量 pytest/ruff 通过（若涉及 CLI/模板逻辑）。
+
+    '
+created_at: '2026-11-30T06:25:46.501908+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

@@ -1,0 +1,16 @@
+id: BUG-0028
+kind: bug
+title: roadmap close 后 release check 与 req trace 看不到归档 manifest/任务/VR（R1 实证）
+status: open
+source_mfp: MFP-0055
+source_project: meta-flow
+acceptance:
+- close 后 `mf release check --version <v>` 能识别归档 manifest（或提供归档索引路径），与 release show
+  一致。
+- req trace 对 archived released REQ 能解析归档任务/VR，或明确排除并给出原因，不报假孤儿。
+- 归档读取仍遵守 reason/READ-LOG 与权限；测试覆盖 close 前后 release/trace。
+created_at: '2026-11-30T06:25:49.255645+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

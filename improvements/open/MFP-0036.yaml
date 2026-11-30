@@ -1,0 +1,56 @@
+id: MFP-0036
+title: manager 无法将过期设计文档移入 archive（缺 mf archive move/受控授权）
+status: accepted
+priority: should
+category: feature
+classification: undecided
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-27T03:54:51.773410+00:00'
+  mf_version: 1.0.2
+  platform: linux
+  agent: manager
+problem: manager 需要把过期设计文档（如 DESIGN-001）从 architecture/ 移入 archive/R0/architecture/，但
+  guard 拒绝 manager Bash 直接访问 archive 路径（“manager Bash 不能直接访问 archive/...”），且没有 `mf
+  archive move`/受控归档命令或用户授权通道；只能把过期文档留在 living 目录，违反文档模型。
+context:
+  scenario: 2026-11-27 框架重设计后，architecture/ 仍保留历史 DESIGN-001；用户要求移入归档。manager 执行 mv/mkdir
+    到 archive/R0/architecture 被 guard 拒绝。
+  reproduction:
+  - mkdir -p archive/R0/architecture 被 PreToolUse guard 拒绝。
+  - mv architecture/DESIGN-001-meta-flow-v1.md archive/R0/... 被拒绝。
+  - mf archive 只有 list/show，无 move/import 写命令。
+  expected: 提供受控归档命令（如 `mf archive move <path> --roadmap R{n} --reason <...> --approved-by
+    <user|manager>`），写 ledger/READ-LOG，更新 INDEX/引用；或提供用户授权的受控写入通道。
+  actual: manager 无法写 archive；过期设计文档只能留在 architecture/；文档模型继承/过程边界无法执行。
+  evidence:
+  - PreToolUse guard 拒绝 archive/R0/architecture 与 archive/R0/DESIGN-001。
+  - '`mf archive --help` 仅 list/show。'
+  affected:
+  - src/meta_flow/archive.py、guard.py、cli.py
+  - 文档模型/归档流程、manager 工作区权限
+  - architecture/INDEX、过期中设计文档迁移
+acceptance:
+- 提供 `mf archive move`（或等价）受控命令：仅 manager/maintainer 可执行，需 roadmap/reason/approved_by，写
+  ledger/READ-LOG，更新 INDEX/引用。
+- 归档写入不被 guard 误判；越权/无 reason/无批准拒绝并审计。
+- 回归覆盖：移动、索引更新、引用检查、回滚/恢复、非 manager 拒绝。
+- 文档说明继承/过期设计文档归档流程；至少迁移 DESIGN-001 作为示例/夹具。
+testing_plan: 单测覆盖 archive move 路径/权限/审计；集成测试移动临时文件+索引更新；手测 manager 归档 DESIGN-001。
+rollback: 归档移动为文件操作，可反向 mv/恢复；ledger 记录；异常回退到只读 archive。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-27T03:55:08.581615+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0036.yaml
+digest: sha256:4269c10644b498945f5932dfc39f4ceb297d99890d8e6a0303daba9ce1519560

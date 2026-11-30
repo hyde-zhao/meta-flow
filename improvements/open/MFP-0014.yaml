@@ -1,0 +1,75 @@
+id: MFP-0014
+title: guard 诊断、审计与提交后编辑/本地 MFP 通道
+status: accepted
+priority: should
+category: change
+classification: undecided
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-25T09:41:29.836940+00:00'
+  mf_version: 0.1.1
+  platform: linux
+  agent: manager
+problem: guard/任务流程存在 5 个未闭环缺口：G1 提交后编辑被拒但报错不说明当前任务/lease/allowed_paths，返工 prompt
+  不提示 `mf task start`；G2 评审/worker 在无 in_progress 时无法写本地 `.meta-flow/improvements/`，只能用
+  Bash 绕过；G5 同 G1 的诊断；G10 guard 不持久化 allow/deny 审计；F11 bundle 匹配仅按 Txxx 尾号，跨 roadmap/phase
+  同名任务可能误放行。
+context:
+  scenario: T017 返工/评审期间，worker 与 reviewer 多次被 guard 拦截后无法判断当前任务与合法通道；部分操作改用 Bash
+    绕过。
+  reproduction:
+  - 返工任务已 submit 后尝试 Edit/Write：拒绝信息只有“worker 写入不在当前任务 allowed_paths 内”，不含当前任务/lease/allowed_paths；返工
+    prompt 不含 `mf task start`。
+  - 评审任务 submit 后写 `.meta-flow/improvements/MFP-0002.yaml`：Write 被拒；随后用 Bash python
+    写文件成功。
+  - guard 拒绝只出现在 Claude 会话；ledger、READ-LOG 或日志均无审计记录。
+  - 构造同 Txxx 尾号的 R1-P1-T001 与 R0-P4-T001，bundle 匹配可能误放行。
+  expected: guard 拒绝给出角色/当前任务/lease/allowed_paths 与合法补读/写入通道；返工 prompt 含 start；本地
+    MFP 有受控写入通道；allow/deny 持久化审计；bundle 匹配使用完整任务 ID/相对路径。
+  actual: 诊断缺失、无审计、本地 MFP 无通道、bundle 仅尾号匹配；导致 Bash 绕过与越界记录不可追溯。
+  evidence:
+  - T017/T018 会话：提交后 Edit/Write 拒绝；评审 Write MFP-0002 拒绝后 Bash 写入。
+  - T018 review F8/F10/F11 与 R8。
+  - 当前 ledger 无 guard 拒绝事件。
+  affected:
+  - src/meta_flow/guard.py（deny 诊断、审计、bundle 匹配）
+  - src/meta_flow/task.py（返工 prompt、提交后编辑协议）
+  - src/meta_flow/cli.py（本地 MFP 命令/诊断）
+  - state/logs（guard 审计持久化）
+  - tests/test_guard.py、tests/test_task.py、tests/test_cli.py
+acceptance:
+- id: E1
+  method: automated
+  expect: guard 拒绝输出角色/当前任务/lease/allowed_paths 与建议通道；返工 prompt 显式包含 `mf task start`。
+- id: E2
+  method: automated
+  expect: guard allow/deny 持久化审计（role/task/path/reason/tool），可查询；拒绝不再只存在于会话日志。
+- id: E3
+  method: automated
+  expect: 评审/worker 在提交后可通过受控命令或白名单写本地 `.meta-flow/improvements/`，有审计；不得放宽其他 deny
+    区。
+- id: E4
+  method: automated
+  expect: bundle 匹配使用完整任务 ID/相对路径；跨 roadmap/phase 同名 Txxx 不再误放行；回归覆盖。
+- id: E5
+  method: automated
+  expect: 全量 pytest 与 ruff 通过；旧任务/包兼容。
+testing_plan: tests/test_guard.py（诊断、审计、bundle 全 ID）、test_task.py（返工 prompt、提交后编辑）、test_cli.py（本地
+  MFP 通道）；全量 pytest 与 ruff。
+rollback: 恢复 guard deny 诊断/审计与本地 MFP 拦截的旧行为。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-25T09:41:42.468344+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0014.yaml
+digest: sha256:427739a49e3c41c9cdefef04c127ae89ea7edd60d5d5d28617492b0d84ea513a

@@ -1,0 +1,69 @@
+id: MFP-0025
+title: worker 本地 process path 与契约基线 must_read 读取被 guard/expand 双重拒绝
+status: submitted
+priority: should
+category: feature
+classification: undecided
+source:
+  project: meta-flow
+  role: worker
+  created_by: worker
+  created_at: '2026-11-26T06:13:44.650472+00:00'
+  mf_version: 0.1.1
+  platform: linux
+  agent: worker
+problem: 'worker 任务包声明的两类合法读取/写入通道在实际 guard 中不可用： (1) packet 给出“本地副本（可选）: .meta-flow/handoffs/<task>.md
+  / .meta-flow/dev-records/<task>.md”，但 Write 该本地副本被 guard 拒绝 “写入不在当前任务 allowed_paths
+  内”，只有 .meta-flow/improvements/MFP-*.yaml 可写； (2) 任务 Read policy 的 must_read 项（如
+  BUG-0016 完整记录、standards/VERSION.md §6） 位于契约基线，`mf context expand <path> --reason
+  packet_missing` 报 “worker 只能展开自己的任务 bundle、评审任务的目标 bundle，或返工任务的评审输出； 不能直接 expand
+  契约基线”，任务包注入内容又被截断，worker 无法补读。'
+context:
+  scenario: R0-P4-T023（fix / high risk）worker 调研 BUG-0016 与 VERSION.md 阶段策略时
+  reproduction:
+  - 在 R0-P4-T023 worker 会话中执行 Write /home/hyde/projects/meta-flow/meta-flow/.meta-flow/handoffs/R0-P4-T023.md
+  - 执行 mf context expand improvements/BUG-0016.md --reason packet_missing
+  - 执行 mf context expand standards/VERSION.md --reason packet_missing
+  expected: packet 声明的本地副本可写（process paths 白名单内），或 packet 不再提示本地副本； must_read 的契约基线文件可通过
+    mf context expand --reason packet_missing 受控补读 （写 READ-LOG），或任务包注入完整内容并保证不截断。
+  actual: 本地副本 Write 被 guard 拒绝（仅 bundle process paths 与 .meta-flow/improvements 可写）；
+    mf context expand 对契约基线直接拒绝；任务包 BUG-0016 输入被截断为 R0-MAPPING 表格片段。
+  evidence:
+  - 'guard: worker 写入不在当前任务 allowed_paths 内（.meta-flow/handoffs/R0-P4-T023.md）'
+  - 'mf context expand: 错误: worker 只能展开自己的任务 bundle…不能直接 expand 契约基线'
+  - 'packet: 本地副本（可选）…/dev-record 与 evidence 同段声明'
+  - T023 evidence/blocked-analysis.md 第 5 节记录同一限制
+  affected:
+  - worker 任务执行（流程文件本地副本）
+  - 任务包 read policy / must_read 可读性
+  - guard Bash/Write 路径判定
+acceptance:
+- id: A1
+  method: automated
+  expect: packet 若声明本地副本可用，guard 放行 .meta-flow/handoffs/<task>.md 与 .meta-flow/dev-records/<task>.md（仅当前任务），否则
+    packet 移除该提示并说明仅 bundle 可写。
+- id: A2
+  method: automated
+  expect: 任务包 must_read 中契约基线文件可通过 mf context expand --reason packet_missing 受控读取并写
+    READ-LOG；或任务包注入完整内容（无截断标记）。
+- id: A3
+  method: artifact
+  expect: 文档（USER-MANUAL 故障排查）与模板同步说明 worker 可写/可读边界，避免提示与实际 guard 不一致。
+testing_plan: 在 task fixture 中用 worker 角色运行：写本地副本 → 期望允许并审计；expand 契约基线 must_read
+  → 期望允许/记录 READ-LOG；expand 非 must_read 契约基线 → 期望拒绝； manager 角色行为不变。
+rollback: 回退 guard 放行规则与 expand 白名单；保留拒绝路径的审计日志。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+imported_from: /tmp/MFP-0025.yaml
+submitted_at: '2026-11-26T06:22:55.170125+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0025.yaml
+digest: sha256:23084e502d9aa20470c350eb8105a1cde6fdc72bebf29e753f4054d221132fed

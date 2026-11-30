@@ -1,0 +1,62 @@
+id: MFP-0013
+title: 评审任务提交硬性要求 handoff.md，与 review-handoff.md 指引矛盾
+status: accepted
+priority: should
+category: bug
+classification: bug
+source:
+  project: meta-flow
+  role: worker
+  created_by: worker
+  created_at: '2026-11-25T08:18:38.538377+00:00'
+  mf_version: 0.1.1
+  platform: linux
+  agent: worker
+problem: '`mf task submit` 对 kind=review 任务仍强制要求 bundle/handoff.md（或显式 --handoff 指向有效文件），但
+  review packet 的 Handoff 段只要求写 review.md 与 review-handoff.md，并提示直接执行 `mf task submit
+  <id>`。评审者按指引完成后提交失败：“缺少有效交接文件: .../handoff.md”；必须额外传 `--handoff review-handoff.md`
+  才能提交，与任务卡/模板不一致。'
+context:
+  scenario: 'R0-P4-T018 独立评审任务，按 review-packet 完成 review.md 与 review-handoff.md（含
+    verdict: NEEDS_REWORK）后执行 `mf task submit R0-P4-T018`。'
+  reproduction:
+  - 创建并启动 kind=review 任务（评审 submitted 的实现任务）。
+  - 按 packet 写 review.md 与 review-handoff.md，不创建 handoff.md。
+  - '执行 `mf task submit <review-id>`，观察 rc!=0 与“缺少有效交接文件: .../handoff.md”。'
+  - 执行 `mf task submit <review-id> --handoff <bundle>/review-handoff.md`，提交成功。
+  expected: review 任务提交校验只使用 review.md + review-handoff.md，不要求 handoff.md；packet 给出的提交命令可直接执行。
+  actual: submit_task 在 review 分支校验之前无条件解析并校验 handoff.md。
+  evidence:
+  - '2026-11-25 复现：`mf task submit R0-P4-T018` → 错误: 缺少有效交接文件: /home/hyde/projects/meta-flow/meta-flow-contract/roadmap/R0/phases/P4/tasks/T018/handoff.md；`mf
+    task submit R0-P4-T018 --handoff .../review-handoff.md` → submitted (next=manager)。'
+  - src/meta_flow/task.py:777-781（handoff 校验先于 review 分支 783-787）。
+  - src/meta_flow/task.py:1383-1385（review Handoff 指引只列 review-handoff.md）。
+  affected:
+  - src/meta_flow/task.py（submit_task 的 review 分支与 handoff 校验顺序）
+  - tests/test_task.py（缺 review 任务提交流程用例）
+  - agents/worker.md、src/meta_flow/templates.py（评审流程说明）
+acceptance:
+- id: A1
+  method: automated
+  expect: kind=review 任务按 packet 指引（review.md + review-handoff.md）提交成功，无需 handoff.md。
+- id: A2
+  method: automated
+  expect: kind=implement/fix 任务仍校验 handoff.md（及 dev_record=required 时的 dev-record.md），不回归。
+testing_plan: tests/test_task.py 增加 review 任务提交用例（仅 review.md/review-handoff.md）；全量
+  pytest 与 ruff。
+rollback: 恢复 review 任务对 handoff.md 的强制校验。
+privacy:
+  sanitized: true
+  removed: []
+source_record: BUG-0019
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+imported_from: /home/hyde/projects/meta-flow/meta-flow/.meta-flow/improvements/MFP-0002.yaml
+submitted_at: '2026-11-25T08:23:22.310560+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0013.yaml
+digest: sha256:f09e2732844f3a7aad5c4c371b5c6ce5e0c3007f6e0d472b399bd87330fd5f83

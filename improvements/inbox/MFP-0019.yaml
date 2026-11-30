@@ -1,0 +1,140 @@
+id: MFP-0019
+title: 文档轻量化、热冷区与角色读写边界
+status: submitted
+priority: must
+category: docs
+classification: change
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-26T02:51:00.763400+00:00'
+  mf_version: 0.1.1
+  platform: linux
+  agent: manager
+problem: '当前文档体系的目标是控制每次任务读写的上下文档位，但实际产生了重复和冗余，反而消耗更多 上下文预算：
+
+  - 缺少“必须文档/唯一真相”清单：PROJECT-PLAN、ROADMAP、阶段 PLAN、任务卡、handoff、review-packet、dev-record、REPORT、LESSONS、规范之间职责重叠；
+
+  - review-packet 与 review-handoff 都写结论/证据/next；dev-record 与 handoff 都写过程；阶段 REPORT
+  与 LESSONS 都写经验，重复维护且易不一致；
+
+  - 没有页数/字数上限和“引用代替复制”规则，阶段 PLAN/任务卡/评审包容易膨胀；
+
+  - 热区/冷区与 manager/worker/maintainer 读写区间未固化，任务包可能注入全量规范；
+
+  - 缺少自动摘要和人读视图，worker/manager 手工维护第二份文档。
+
+  结果是文档越多、读取越多、上下文预算 越高，违背“第一保证需求/规格正确实施，第二减少 上下文预算”的目标。
+
+  '
+context:
+  scenario: '2026-11-26 用户明确：做文档的目的是控制每次任务读写区间、减少 上下文预算；冗余文档反而消耗更多 上下文预算，得不偿失；首要保证需求/规格正确被实施，第二减少
+    上下文预算。要求评估必须文档、热/冷区、各阶段 manager/worker 读写区间，反查重复文档及重复是否合理。
+
+    当前实例：P4 PLAN 约 210 行；PROJECT-PLAN 111 行；LESSONS 16 条；任务卡含长 acceptance；review-packet/handoff/dev-record
+    分文件；manager 上下文预算 12 文件/128KB。
+
+    外部实践：Fowler/Marmelab 批评 SDD 的 Markdown 过载、审 Markdown 比审代码累；Anthropic harness 用
+    feature_list.json/progress/git 减少叙述；cc-sdd boundary-first 减少任务间重复。
+
+    '
+  reproduction:
+  - 统计 contract 内各文档行数/字节：P4 PLAN、PROJECT-PLAN、TASK.yaml、review-packet、review-handoff、dev-record、REPORT、LESSONS。
+  - 对比同一决策/证据在 PLAN、TASK、REVIEW、HANDOFF 中的重复段落，确认维护多份。
+  - 检查 `mf task show --packet`/任务包注入内容，确认是否包含全量规范或长文档。
+  - 检查 worker/manager 会话启动读取的文件集合，确认热/冷区未定义、可能读取历史/全量。
+  expected: "1. 文档必要性矩阵：必须保留（唯一真相）、可合并、可归档/删除三类；明确每类文档的 owner、读者、更新时机。\n   必须保留：PROJECT-PLAN、ROADMAP/版本\
+    \ PLAN、当前阶段 PLAN（3–5 页）、REQ+SPEC、规格-模块矩阵、TASK.yaml（机器最小字段）、验收证据、REVIEW（单文件）、活跃\
+    \ BUG/MFP 台账、发布文档（交付库）、阶段 REPORT（2–3 页）、HANDOFF（仅未决/next）。\n   合并：review-packet+review-handoff→REVIEW；dev-record+progress→任务记录（仅长任务/批处理）；INIT-CHECKLIST→PROJECT-PLAN\
+    \ 附录/README 索引；阶段 REPORT+LESSONS→REPORT 含经验摘要，版本关闭再生成 LESSONS-R{n}。\n2. 页数/字数上限与引用规则：任务卡\
+    \ 1 页、REVIEW 1 页、handoff 半页、阶段 PLAN 3–5 页、REPORT 2–3 页；禁止复制大段规范/计划，使用“见 PLAN §X\
+    \ / SPEC-00Y / 证据路径”。\n3. 热/冷区与角色读写矩阵写入 CONTEXT.md/DOCUMENTATION.md：\n   热区（state、当前阶段\
+    \ PLAN 摘要、活跃 REQ/SPEC/矩阵、任务卡、活跃 BUG/MFP、REVIEW/证据索引、KNOWLEDGE 摘要）；\n   暖区（PROJECT-PLAN、ROADMAP/版本\
+    \ PLAN、规范、设计文档、上一阶段 REPORT）；\n   冷区（archive、已完成任务、关闭 BUG/MFP、历史 PLAN/REPORT、LESSONS\
+    \ 全量）。\n   manager 热区预算内全读、暖区按需、冷区仅 `mf archive show --reason`；worker 只读任务卡+相关规格/接口+allowed_paths；maintainer\
+    \ 只读 MFP/源码相关；阶段门全量对账一次。\n4. 任务包注入切片：只给任务卡+相关规格切片+接口+证据模板，不注入全量规范；提供 上下文预算/文件数测量。\n\
+    5. 自动摘要：`mf task show`/`mf status` 生成任务/阶段人读摘要，不手工维护第二份。\n6. archive 策略：阶段结束过程文档进\
+    \ archive，热区留索引；用户指定/审计时才查历史。\n"
+  actual: '现行 DOCUMENTATION.md/CONTEXT.md 未定义必须文档清单、页数上限、热/冷区与角色读写矩阵；review-packet/handoff/dev-record
+    分文件重复；任务包可能注入全量规范；无自动摘要和 上下文预算 指标。
+
+    '
+  evidence:
+  - roadmap/R0/phases/P4/PLAN.md：约 210 行，含大量 BUG/MFP 详情与重复任务状态。
+  - roadmap/R0/phases/P4/tasks/T020/review-packet.md 与 review-handoff.md：结论/证据/next
+    重复。
+  - knowledge/KNOWLEDGE.md 与 KNOWLEDGE.yaml/LESSONS.md：分层但部分内容重复渲染。
+  - knowledge/SDD-PRACTICES.md：Fowler/Marmelab 的 Markdown 过载批评、Anthropic 的状态文件经验。
+  - workspace/CLAUDE.md：manager 上下文边界 12 文件/128KB，按热/暖/冷区分层读取。
+  affected:
+  - standards/DOCUMENTATION.md
+  - standards/CONTEXT.md
+  - standards/TASK-CARD.md
+  - templates/PHASE-PLAN.md、templates/TASK.yaml、templates/REVIEW（新增/合并）
+  - src/meta_flow/context.py（任务包注入/预算）
+  - src/meta_flow/task.py（show/packet/摘要）
+  - src/meta_flow/archive.py（归档与索引）
+  - tests/test_context.py、tests/test_task.py、tests/test_archive.py
+acceptance:
+- id: E1
+  method: artifact
+  expect: '输出文档必要性矩阵（必须/合并/归档）与唯一真相清单；每份必须文档有 owner、读者、更新时机；不存在两份互相矛盾的“真相”。
+
+    '
+- id: E2
+  method: artifact
+  expect: '模板含页数/字数上限和引用规则；任务卡≤1 页、REVIEW≤1 页、handoff≤半页、阶段 PLAN≤5 页、REPORT≤3 页；超限退回或要求改为引用。
+
+    '
+- id: E3
+  method: automated
+  expect: '`mf task show --packet`/任务包只注入任务卡+相关规格切片+接口+证据模板，不注入全量规范；输出文件数/字节/上下文预算
+    估算，较现状明显下降（目标与基线对比记录）。
+
+    '
+- id: E4
+  method: artifact
+  expect: 'CONTEXT/DOCUMENTATION 写明热/冷区与 manager/worker/maintainer 读写矩阵；会话启动/任务包按矩阵读取；阶段门才全量对账。
+
+    '
+- id: E5
+  method: artifact
+  expect: '重复文档合并：review-packet+review-handoff→REVIEW；dev-record+progress→任务记录（仅长任务/批处理）；阶段
+    REPORT+LESSONS→REPORT 含经验摘要；旧文档不追溯，archive 保留。
+
+    '
+- id: E6
+  method: automated
+  expect: 'archive 演练：阶段结束过程文档进 archive，热区留索引；`mf archive show --reason` 可查；上下文预算/文件数指标记录；全量
+    pytest/ruff 通过（若涉及 CLI/模板逻辑）。
+
+    '
+testing_plan: '- 基线测量：记录当前任务包注入文件数/字节/上下文预算；文档行数/重复段。
+
+  - 改造后对比：同一任务/阶段的任务包注入、文档页数、重复消除；目标为下降且不丢失验收/审计证据。
+
+  - 模板演练：PHASE-PLAN/TASK/REVIEW/HANDOFF 模板渲染与超限校验。
+
+  - archive 演练：阶段归档、索引、按理由查询。
+
+  - 回归：旧任务/旧阶段文档可读；mf doctor；单元测试。
+
+  '
+rollback: '恢复旧版 DOCUMENTATION/CONTEXT/模板和任务包注入规则；新模板保留可选，不强制迁移旧文档。
+
+  '
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-26T02:52:41.610029+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0019.yaml
+digest: sha256:8db67d4342ffa763ad59a4e11011c99880f4938131a2c00cb43d892472e2f335

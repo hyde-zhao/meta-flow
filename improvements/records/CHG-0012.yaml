@@ -1,0 +1,33 @@
+id: CHG-0012
+kind: change
+title: meta-flow 支持 R 版本发布列车 P1–P6、branch-aware 发布与关闭门
+status: done
+source_mfp: MFP-0065
+source_project: meta-flow
+acceptance:
+- id: A1
+  expect: '`mf phase` 支持 P1–P6：enter/exit/show/plan；P6 关闭门可执行；规范/模板同步'
+- id: A2
+  expect: flow_profile 不再是阶段门禁；R2+ 使用固定 P1–P6 阶段职责；空阶段允许；R0/R1 历史字段只读兼容
+- id: A3
+  expect: '`mf release freeze` 按 x.y.z=V.R.patch 校验；R2/1.2.0 通过且不要求 --force；R0/R1
+    历史发布回归通过'
+- id: A4
+  expect: P4/P5 同一 R 内可多次发布 x.y.z；release 记录包含 roadmap/version/branch；每版本一个 release
+    task
+- id: A5
+  expect: '`mf status` / `mf task prompt` / task packet 显示当前 roadmap/version/branch；task
+    记录 branch'
+- id: A6
+  expect: 只允许向当前分支推送；合并不自动执行，必须人工命令；不管理其他分支
+- id: A7
+  expect: '`mf roadmap close` / P6 关闭门检查 open REQ/BUG、可选合并证据、归档和 main 交接'
+- id: A8
+  expect: '`mf roadmap show` / `mf phase show` 正确显示 R2=1.2.0、P1–P6；无全局 hot 冲突'
+- id: A9
+  expect: 单测/CLI/E2E 覆盖 P6、flow_profile 退场、release 校验、branch、关闭门；`mf doctor` 通过；文档更新
+created_at: '2026-11-30T06:25:28.486389+00:00'
+resolution:
+  version: 1.2.0
+  commit: 06cca09
+  note: 历史回填（2026-11-30）：contract 已 resolved（1.2.0，commit 06cca09）

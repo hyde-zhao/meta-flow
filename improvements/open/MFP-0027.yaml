@@ -1,0 +1,72 @@
+id: MFP-0027
+title: review 任务读取 review_scope 大文件受限：Read 预算拒绝且 mf context expand 被 guard 误判为写入
+status: accepted
+priority: should
+category: feature
+classification: undecided
+source:
+  project: meta-flow
+  role: worker
+  created_by: worker
+  created_at: '2026-11-26T07:06:08.080905+00:00'
+  mf_version: 0.1.1
+  platform: linux
+  agent: worker
+problem: '评审任务（kind: review）的 allowed_paths 为空，但 read policy 允许读取被评审任务的 review_scope（如
+  src/**、tests/**）。实际执行中：(1) review_scope 内超过 64KB 的源文件 （src/meta_flow/cli.py 约 80KB）Read
+  被 worker 读预算拒绝，提示使用 mf context expand； (2) 按提示执行 mf context expand src/meta_flow/cli.py
+  --reason packet_missing 时， PreToolUse guard 把命令中的路径参数误判为 Bash 写入，报“写入不在任务 allowed_paths
+  内”， 未到达 mf context expand 本身。评审者无法完整查看 review_scope 中的大文件，只能依赖 diff 与测试间接核验。'
+context:
+  scenario: R0-P4-T024（review / high risk，评审 R0-P4-T023 release freeze 阶段策略）， review.scope
+    含 src/**、tests/** 等，allowed_paths 为空。
+  reproduction:
+  - 评审任务 T024 in_progress（allowed_paths 为空）。
+  - Read src/meta_flow/cli.py（79973B）→ 拒绝：cli.py 超过 worker 读预算 65536B；请用 mf context
+    expand <path> --reason packet_missing 分段读取。
+  - 执行 mf context expand src/meta_flow/cli.py --reason packet_missing → PreToolUse
+    guard 拒绝：worker Bash 写入不在任务 allowed_paths 内：src/meta_flow/cli.py。
+  expected: 评审任务可对 review_scope 内文件受控补读：Read 对 review_scope 文件放宽或分段读取， 或 mf context
+    expand 被 guard 识别为只读命令放行并写 READ-LOG；不得要求评审者用 git diff 替代 review_scope 全文检查。
+  actual: Read 被 64KB 预算拒绝；expand 被 guard 以“写入不在 allowed_paths”前置拦截； 评审者只能读 diff、测试与较小文件（verify.py
+    15KB 可读），79KB 的 cli.py 无法全文核验。
+  evidence:
+  - 'Read: cli.py 超过 worker 读预算 65536B；请用 mf context expand <path> --reason packet_missing
+    分段读取'
+  - 'guard: worker Bash 写入不在任务 allowed_paths 内: src/meta_flow/cli.py（命令为 mf context
+    expand ... --reason packet_missing）'
+  - 'T024 review packet: review.scope 含 src/**；allowed_paths: []'
+  affected:
+  - review 任务读取 review_scope / packet read policy
+  - guard Bash 只读命令识别
+  - mf context expand 对 review_scope 的授权
+acceptance:
+- id: A1
+  method: automated
+  expect: review 任务可读 review_scope 内任意大小文件（Read 分段读取或 expand 放行）， 不因 allowed_paths
+    为空被 guard 拦截。
+- id: A2
+  method: automated
+  expect: guard 不把 mf context expand <path> --reason ... 判定为 Bash 写入； expand 对 review_scope
+    授权并写 READ-LOG。
+- id: A3
+  method: artifact
+  expect: 文档/模板说明 review 任务的读取预算与 expand 边界。
+testing_plan: fixture 中创建 review 任务（allowed_paths 空，review_scope 含 >64KB 文件）； 断言 Read/expand
+  可通过并审计；非 review_scope 路径仍拒绝。
+rollback: 回退 guard 只读识别与 expand 授权；保留 READ-LOG 拒绝审计。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+imported_from: /tmp/MFP-0027.yaml
+submitted_at: '2026-11-26T07:11:51.056595+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0027.yaml
+digest: sha256:58a840afd95933c495061945ef13a108bb8c315d9d10bc98583744c60bb7de53
