@@ -1,0 +1,19 @@
+id: BUG-0015
+kind: bug
+title: install_root 未记录 workspace contract_dir，mf upgrade 会覆盖 CLAUDE.md 工作区导入
+status: open
+source_mfp: MFP-0042
+source_project: meta-flow
+acceptance:
+- workspace 项目（存在 .meta-flow/workspace.yaml 且配置 contract_dir）执行 mf install claude
+  --force 后，安装记录 .meta-flow/install.yaml 的 contract_dir 非空且与 workspace.yaml 一致
+- 同一项目执行 mf upgrade --dry-run，claude.action=unchanged；实际 mf upgrade 后 CLAUDE.md 仍只含
+  `@<contract>/workspace/CLAUDE.md` 导入行，逐字节不变
+- 非 workspace 项目 upgrade 仍使用内联 manager 模板（行为不变）
+- 回归测试覆盖 install→upgrade 链路与 CLAUDE.md 导入保留（workspace 与非 workspace 两条路径），全量 pytest
+  与 ruff check 通过
+created_at: '2026-11-30T01:22:12.715095+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

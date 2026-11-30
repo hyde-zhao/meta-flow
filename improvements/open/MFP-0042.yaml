@@ -1,0 +1,102 @@
+id: MFP-0042
+title: install_root 未记录 workspace contract_dir，mf upgrade 会覆盖 CLAUDE.md 工作区导入
+status: accepted
+priority: should
+category: bug
+classification: bug
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-30T01:19:08.670784+00:00'
+  mf_version: 1.2.3
+  platform: linux
+  agent: manager
+problem: 'workspace 模式项目根（.meta-flow/workspace.yaml 配置 contract_dir）执行 mf install
+  claude --force 后，
+
+  安装记录 .meta-flow/install.yaml 的 contract_dir 恒为 null（install_root 写死 None）；而 mf upgrade
+  的
+
+  upgrade_project 只依据 manifest.contract_dir 判断 CLAUDE.md 受管块使用 `@<contract>/workspace/CLAUDE.md`
+
+  导入还是内联 manager 模板。结果是：install 保留了工作区导入，紧接着的 upgrade 预检却把 CLAUDE.md 标为
+
+  update 并会将其覆盖为内联模板。本次本机 1.0.3→1.2.3 升级即命中：手工把 install.yaml 的 contract_dir
+
+  改为 meta-flow-contract 后才安全执行 mf upgrade。
+
+  '
+context:
+  scenario: '本机 meta-flow 项目根为 workspace 模式（workspace.yaml: contract_dir=meta-flow-contract），
+
+    从 1.0.3 升级到 1.2.3：mf install claude --force 后 CLAUDE.md 保持导入行（sha256:0a865f...），
+
+    但 mf upgrade --dry-run 显示 claude.action=update；若不修正安装记录，实际升级会把导入替换为内联模板。
+
+    '
+  reproduction:
+  - workspace 项目执行 `mf install claude --project-dir <root> --force`，确认 CLAUDE.md 为
+    `@<contract>/workspace/CLAUDE.md` 导入行，install.yaml 的 contract_dir 为 null。
+  - 执行 `mf upgrade --project-dir <root> --dry-run`，观察 claude.action=update。
+  - 实际执行 `mf upgrade --project-dir <root>`，CLAUDE.md 受管块被内联 manager 模板覆盖，工作区导入丢失。
+  expected: '- install_root 检测到工作区导入（.meta-flow/workspace.yaml 的 contract_dir）时，把
+    contract_dir 写入 .meta-flow/install.yaml；
+
+    - upgrade_project 与 install_root 使用一致的判定来源（install.yaml 或 workspace.yaml），workspace
+    项目升级后 CLAUDE.md 逐字节保持导入行；
+
+    - 非 workspace 项目行为不变（内联 manager 模板）；
+
+    - 用户无需手工编辑安装记录即可安全升级。
+
+    '
+  actual: 'install_root 写 contract_dir: null；upgrade_project 见 null 后回退内联模板并计划 update；本次升级需手工
+
+    把 install.yaml 的 contract_dir 改为 meta-flow-contract（相对路径，与 workspace.yaml 一致）后才通过
+
+    dry-run（claude.action=unchanged）。
+
+    '
+  evidence:
+  - '本机：/home/hyde/projects/meta-flow/.meta-flow/install.yaml（修正前 contract_dir: null；修正后
+    contract_dir: meta-flow-contract）'
+  - dry-run 前后对比：修正前 claude.action=update；修正后 claude.action=unchanged
+  - '代码：src/meta_flow/install.py install_root（manifest contract_dir: None）与 upgrade_project（contract_dir
+    = manifest.get("contract_dir"); if contract_dir: body = "@..." else 内联模板）'
+  affected:
+  - 所有 workspace 模式项目根的 mf upgrade 升级
+  - 1.2.3 发布说明中的升级步骤（mf install --force + mf upgrade --dry-run/实际升级）
+acceptance:
+- workspace 项目（存在 .meta-flow/workspace.yaml 且配置 contract_dir）执行 mf install claude
+  --force 后，安装记录 .meta-flow/install.yaml 的 contract_dir 非空且与 workspace.yaml 一致
+- 同一项目执行 mf upgrade --dry-run，claude.action=unchanged；实际 mf upgrade 后 CLAUDE.md 仍只含
+  `@<contract>/workspace/CLAUDE.md` 导入行，逐字节不变
+- 非 workspace 项目 upgrade 仍使用内联 manager 模板（行为不变）
+- 回归测试覆盖 install→upgrade 链路与 CLAUDE.md 导入保留（workspace 与非 workspace 两条路径），全量 pytest
+  与 ruff check 通过
+testing_plan: '单测：构造临时 workspace 项目（workspace.yaml + 安装记录），install_root 后断言 install.yaml
+  contract_dir；
+
+  upgrade dry-run 断言 claude.action=unchanged；实际 upgrade 后断言 CLAUDE.md 导入行不变；另加非 workspace
+
+  对照用例。现场 smoke：在本机 meta-flow 工作区执行 mf upgrade --dry-run 比对计划。
+
+  '
+rollback: '恢复旧 install.py 逻辑并重装；已手工修正的 install.yaml contract_dir 可改回 null（会恢复旧行为）。
+
+  '
+privacy:
+  sanitized: true
+  removed: []
+source_record: BUG-0015
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-30T01:19:32.409209+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0042.yaml
+digest: sha256:674db306f36dc0536c939d910626d39dc14b44af83a7d8d5492329371e3d71c6

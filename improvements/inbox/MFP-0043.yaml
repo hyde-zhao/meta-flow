@@ -1,0 +1,96 @@
+id: MFP-0043
+title: maintainer 外部动作授权应支持会话内用户确认，不再强制终端 authorize-external
+status: submitted
+priority: must
+category: change
+classification: undecided
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-30T01:25:00.000000+00:00'
+  mf_version: 1.2.3
+  platform: linux
+  agent: manager
+problem: 'maintainer 是 meta-flow 最高权限拥有者，具备 mf 工具的高权限。当前 1.2.3 的 guard 将
+
+  mf install、mf upgrade、mf bootstrap、uv sync 等外部动作交由用户 TTY 短时授权
+
+  （mf maintainer authorize-external，1..120 分钟），即使用户在会话中已明确授权执行，
+
+  仍要求用户切到终端重复执行授权命令。结果是维护流程被反复打断、需多轮往返，用户容易
+
+  误解为 AI 权限不足，而不是安全确认机制。
+
+  期望：maintainer 处理外部事务时，仅需询问用户是否执行（会话内显式确认），确认后即可
+
+  执行，无需用户到 CLI 执行授权命令；同时保留 fail-closed 与审计，禁止 AI 静默自授权。
+
+  '
+context:
+  scenario: '本机 1.0.3→1.2.3 升级维护会话：用户已在对话中明确要求安装新版本并同步源码，但
+
+    mf install、mf bootstrap、mf upgrade、uv sync 依次被 guard 拦截，需用户三次切换到终端
+
+    执行 mf maintainer authorize-external 才能继续；其中一次还因 TTL 与动作名不匹配需要补授权。
+
+    '
+  reproduction:
+  - maintainer 角色会话中执行 `mf install claude --project-dir <root> --force`，被 guard 要求用户终端
+    authorize-external。
+  - 用户按提示在终端授权后继续；`mf bootstrap`、`mf upgrade`、`uv sync` 各自需要再次授权（动作名不同）。
+  - 用户未到终端授权时动作 BLOCKED，即使对话中已明确要求执行。
+  expected: '- maintainer（最高权限）在会话内处理外部/不可逆动作时，AI 询问用户并获得对话中显式确认后即可执行，无需用户到 CLI 执行授权命令；
+
+    - 提供会话内等价确认机制：AI 可在用户确认后调用受控命令记录确认（动作、原因、确认来源），guard 据此放行，并写 ledger 审计；
+
+    - 无用户显式确认时仍 fail-closed 拒绝，AI 不得静默自授权、自升级或伪造确认；
+
+    - 用户终端 mf maintainer authorize-external 保留为可选后备，不再强制。
+
+    '
+  actual: 'guard 对外部动作一律要求用户 TTY 授权；会话内无等价确认通道；维护流程多次中断往返；
+
+    用户需自行到终端执行命令，且在 AI 会话外无法被审计关联到对话确认。
+
+    '
+  evidence:
+  - guard 拦截记录："maintainer 外部动作（mf install）需要用户显式授权：请在用户终端运行 mf maintainer authorize-external
+    ..."
+  - 本机升级会话：mf install / mf bootstrap / mf upgrade / uv sync 四次授权拦截（2026-11-30）
+  - 代码入口：mf maintainer authorize-external（仅用户 TTY），TTL 1..120 分钟
+  affected:
+  - maintainer 角色的一切外部/不可逆维护动作（安装、升级、bootstrap、依赖同步、部署等）
+  - 维护流程效率与用户操作负担
+acceptance:
+- maintainer 会话中，经用户对话显式确认后，AI 可在会话内完成外部动作确认并执行 mf install/mf upgrade/mf bootstrap
+  等，无需用户到终端执行 authorize-external
+- 未经用户显式确认时外部动作仍 fail-closed（BLOCKED），AI 不得静默自授权、自升级或伪造确认
+- 每次外部动作写 ledger 审计：动作、原因、用户确认方式与来源（对话确认的引用/时间）
+- 用户 TTY mf maintainer authorize-external 保留为可选后备通道，不再强制
+- 回归测试与安全负向矩阵覆盖：无确认拒绝、确认后放行、伪造/静默提权拒绝、审计完整性；全量 pytest 与 ruff check 通过
+- 文档同步：agents/maintainer.md、工作区 CLAUDE.md、mf maintainer --help（授权方式说明）
+testing_plan: '单测：模拟 maintainer 会话 + 用户确认记录，断言外部动作放行并写 ledger；无确认断言 BLOCKED；
+
+  伪造确认/直接改写授权文件断言拒绝。负向矩阵：action 名伪装、TTL 绕过、非 maintainer 角色、
+
+  无 TTY 伪造、确认来源缺失。现场 smoke：本机工作区执行一次 mf upgrade --dry-run 与受控动作。
+
+  '
+rollback: '恢复授权记录文件的校验并删除会话内确认通道；退回仅用户 TTY authorize-external 模式。
+
+  '
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-30T01:21:46.033139+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0043.yaml
+digest: sha256:d48cda95937fede2b901275a4ed930bd120f47ac109007606d9f6c77355ffa09
