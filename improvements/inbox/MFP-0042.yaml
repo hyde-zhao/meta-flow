@@ -1,0 +1,60 @@
+id: MFP-0042
+title: manager 接受 review PASS_WITH_RISK 时误报自动回流（stale rework_decision）
+status: submitted
+priority: should
+category: bug
+classification: bug
+source:
+  project: meta-flow
+  role: manager
+  created_by: manager
+  created_at: '2026-11-27T13:55:57.888391+00:00'
+  mf_version: 1.0.3
+  platform: linux
+  agent: manager
+problem: manager 接受 review 任务 PASS_WITH_RISK 时，CLI 提示“已自动回流实现任务”并列出上一轮整改项；实际 ledger/state
+  未发生回流（实现任务保持 submitted→accepted 路径）。原因是 review 任务卡保留了上一轮 NEEDS_REWORK 的 rework_decision，accept
+  提示读取 stale 数据，造成误报。
+context:
+  scenario: R0-P4-T034（review）第二轮结论 PASS_WITH_RISK；T034 TASK.yaml 仍保留第一轮 NEEDS_REWORK
+    的 rework_decision（items R1–R7）。manager 执行 mf task accept R0-P4-T034 --verdict
+    PASS_WITH_RISK。
+  reproduction:
+  - T034 第二次 submit 后 review-handoff verdict=PASS_WITH_RISK，T034 TASK.yaml rework_decision
+    仍含第一轮 R1–R7。
+  - 执行 mf task accept R0-P4-T034 --verdict PASS_WITH_RISK。
+  - 'CLI 输出“manager 审计通知: 已自动回流 R0-P4-T033 ... 整改项=R1..R7”；state/ledger 无 auto rework
+    事件。'
+  expected: PASS/PASS_WITH_RISK 验收不应提示或触发回流；只有 verdict=NEEDS_REWORK 且 review 明确必须整改项时才回流。
+  actual: accept 输出误报自动回流；ledger 仅 review.verdict/task.accept；T033 正常 submitted→accepted。
+  evidence:
+  - 2026-11-27 13:54:25 manager accept T034 输出“已自动回流 R0-P4-T033（review=R0-P4-T034...R1..R7）”。
+  - 同时间 ledger：review.verdict PASS_WITH_RISK + task.accept T034；无 task.rework/task.rework.auto。
+  - state/current.json 与 mf task list：T033 accepted，未进入 rework。
+  affected:
+  - src/meta_flow/task.py（accept/review verdict 处理与审计通知）
+  - state/ledger 提示与 manager 验收 UX
+acceptance:
+- review 任务带 stale rework_decision 且第二次 verdict PASS_WITH_RISK 时，accept 不输出回流通知、不写
+  rework 事件。
+- verdict=NEEDS_REWORK 且必须整改项存在时仍自动回流（回归）。
+- 单元/CLI 测试覆盖 stale rework_decision + PASS_WITH_RISK 与 NEEDS_REWORK 两条路径。
+testing_plan: 在 tests/test_task.py/状态机测试构造 review 卡：第一轮 NEEDS_REWORK 留 rework_decision，第二轮
+  PASS_WITH_RISK；断言 accept 输出/ledger 无 rework；再构造 NEEDS_REWORK 断言回流。
+rollback: 仅修正 accept 提示/回流判定，无数据迁移；异常时回退到当前提示行为。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-30T06:35:33.410135+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0042.yaml
+digest: sha256:5b0ffdf5f13f45df3a8970643e9335351d1b0f785f1d8cf7e485d010910d68fe
+source_note: 编号冲突（2026-11-30 对账）：源码/全局 inbox 同 ID 文件实为 install_root/外部动作授权，已重编号为 MFP-0073/0074；本提案的原提交副本已不可考，inbox_ref
+  置空。

@@ -1,0 +1,74 @@
+id: MFP-0078
+title: worker 重装丢失 workspace_root：任务命令 --project-dir 回退失效、guard fail-open
+status: accepted
+priority: should
+category: bug
+classification: bug
+source:
+  project: meta-flow
+  role: worker
+  created_by: worker
+  created_at: '2026-11-27T10:10:24.604959+00:00'
+  mf_version: 1.0.3
+  platform: linux
+  agent: worker
+problem: 1.0.3 部署/回滚文档中的 `mf install worker --project-dir <sub> --force` 未带 `--workspace-root/--contract-dir`，会把子项目
+  `.meta-flow/install.yaml` 的 `workspace_root` 置为 null。此后：任务命令在子项目 cwd 无法解析 contract；README/手册记载的
+  `--project-dir <交付库>` 回退同样失败（resolve_contract 仍读 install.yaml）；guard 在 contract
+  解析失败时直接放行（fail-open），worker 可越界读写；doctor 仍报 OK；T033 启动只能以 contract 作为 project 执行
+  task start，产生空 worktree 快照，提交前需人工清理。
+context:
+  scenario: '2026-11-27 1.0.3 维护批次后，worker 会话在 `/home/hyde/projects/meta-flow/meta-flow`
+    运行 `mf task start R0-P4-T033`，报“当前目录不是 workspace、contract 或已安装子项目”；加 `--project-dir
+    <交付库>` 仍失败。检查子项目 install.yaml 为 `workspace_root: null`、`contract_dir: null`，而父工作区注册正常。'
+  reproduction:
+  - 在工作区子项目执行 `mf install worker --project-dir <sub> --force`（不带 workspace-root）。
+  - 在子项目 cwd 运行 `mf task show <id> --packet` → rc=1“当前目录不是 workspace、contract 或已安装子项目”。
+  - 运行 `mf task show <id> --packet --project-dir <交付库>` → 同样失败。
+  - 构造 guard payload（worker cwd=子项目，写/读越界路径）→ `pretool_decision` 返回 None（放行）。
+  - '`mf doctor` 仍输出 OK，未报告绑定漂移。'
+  expected: '`mf install worker` 应自动检测/要求 `--workspace-root` 与 `--contract-dir`（或从父工作区推导），不得静默写
+    null；resolve_contract/guard 在子项目位于已注册工作区且绑定缺失时按父工作区解析；无法解析时 guard fail-closed；doctor
+    报告绑定元数据漂移（至少 warning）；回滚/部署文档命令补齐参数。'
+  actual: install 静默写 null；resolve_contract 无父工作区回退；`--project-dir` 交付库回退失效；guard
+    contract=None 直接 return None；doctor 不检查 workspace_root；维护文档回滚步骤会复现该问题。
+  evidence:
+  - '子项目 `.meta-flow/install.yaml`：`workspace_root: null`、`contract_dir: null`。'
+  - '`mf task show R0-P4-T033 --packet`（子项目 cwd）rc=1；`--project-dir <交付库>` 同样 rc=1。'
+  - '`src/meta_flow/workspace.py` resolve_contract 仅读 install_data.workspace_root。'
+  - '`src/meta_flow/guard.py` contract=None 直接 return None（Bash 与 pretool 两处）。'
+  - '`docs/MAINTENANCE-1.0.3.md` 回滚步骤 4：`mf install worker --project-dir <sub> --force`。'
+  affected:
+  - src/meta_flow/install.py（install/upgrade 绑定默认）
+  - src/meta_flow/workspace.py（resolve_contract/doctor）
+  - src/meta_flow/guard.py（fail-closed）
+  - src/meta_flow/cli.py（--project-dir 回退/诊断）
+  - README.md / USER-MANUAL.md / docs/MAINTENANCE-1.0.3.md（命令）
+acceptance:
+- install worker 在已注册工作区内安装时默认写入 workspace_root/contract_dir，或缺少参数时拒绝并提示。
+- 子项目位于已注册工作区且 install.yaml 绑定缺失时，任务命令/guard 按父工作区解析；绑定不一致时拒绝且不跨库静默切换。
+- guard 在 worker/designer/manager 无法解析 contract 时 fail-closed，并给出可执行修复命令。
+- doctor 对安装记录 workspace_root/contract_dir 缺失或与工作区不一致给出明确诊断。
+- 回归：install/upgrade、resolve_contract、guard 正负例、doctor、任务命令退出码；文档命令同步。
+testing_plan: 单测：install_worker 默认绑定/缺失绑定；resolve_contract 父工作区回退与跨工作区拒绝；guard contract=None
+  负向；doctor 绑定检查。集成：临时工作区重装 worker 后执行 task show/start/submit。文档检查：回滚步骤命令。
+rollback: 绑定解析与提示增强，无数据迁移；异常时保留按 cwd/显式 --project-dir 旧路径。
+privacy:
+  sanitized: true
+  removed: []
+source_record: BUG-0037
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: T033 已在 src 内修复 resolve_contract 父工作区回退、guard fail-closed 与 doctor 绑定检查；install
+    默认绑定与文档命令仍待 maintainer/manager 处理。
+unmapped: true
+related_mfp: MFP-0042（install_root/contract_dir）
+unmapped_note: 2026-11-30 对账：未找到精确 contract 对应；建议 manager 复核（补提案/合并/关闭），不擅自改写验收标准
+imported_from: /home/hyde/projects/meta-flow/meta-flow/.meta-flow/improvements/MFP-0019.yaml
+submitted_at: '2026-11-30T06:35:34.414000+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0078.yaml
+digest: sha256:6a3e13c2fd641fb49d59a2b3ad15279808a23b7fd7bc692122129b954ac518a5

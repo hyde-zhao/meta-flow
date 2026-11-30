@@ -1,0 +1,16 @@
+id: BUG-0032
+kind: bug
+title: review 任务 start 未强制评审者独立性（同 session/worker 可自评审）
+status: open
+source_mfp: MFP-0045
+source_project: meta-flow
+acceptance:
+- task submit 记录实现者身份（implemented_by/MF_WORKER_ID/session_id，至少可从 ledger 推导）。
+- review 任务 start 拒绝与目标实现者相同的 session_id 或 MF_WORKER_ID；写 ledger 并给出需独立 worker 的明确错误。
+- review packet 包含独立性检查结果；测试覆盖同 session/同 owner 拒绝、不同 session/owner 通过。
+- 默认不允许自评审；如 manager/用户显式豁免，必须记录豁免人/理由，并将评审标记为“自评审+豁免”，不得伪装独立评审。
+created_at: '2026-11-30T06:53:55.063810+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

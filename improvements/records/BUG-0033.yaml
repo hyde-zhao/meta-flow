@@ -1,0 +1,19 @@
+id: BUG-0033
+kind: bug
+title: worker 大文件读预算与 expand 分段缺口；guard 对目录/重定向误判
+status: open
+source_mfp: MFP-0047
+source_project: meta-flow
+acceptance:
+- id: A1
+  method: automated
+  expect: worker 可对 allowed_paths 内 >64KB 文件做分段读取（Read offset/limit 或 mf context expand
+    --start/--end），且 READ-LOG 记录区间与总量。
+- id: A2
+  method: automated
+  expect: guard Bash 不把裸目录参数（如 tests/）与 fd 重定向（2>/dev/null）判为 越界写；有单测覆盖。
+created_at: '2026-11-30T06:53:55.309339+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

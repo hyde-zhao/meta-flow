@@ -1,0 +1,17 @@
+id: BUG-0037
+kind: bug
+title: worker 重装丢失 workspace_root：任务命令 --project-dir 回退失效、guard fail-open
+status: open
+source_mfp: MFP-0078
+source_project: meta-flow
+acceptance:
+- install worker 在已注册工作区内安装时默认写入 workspace_root/contract_dir，或缺少参数时拒绝并提示。
+- 子项目位于已注册工作区且 install.yaml 绑定缺失时，任务命令/guard 按父工作区解析；绑定不一致时拒绝且不跨库静默切换。
+- guard 在 worker/designer/manager 无法解析 contract 时 fail-closed，并给出可执行修复命令。
+- doctor 对安装记录 workspace_root/contract_dir 缺失或与工作区不一致给出明确诊断。
+- 回归：install/upgrade、resolve_contract、guard 正负例、doctor、任务命令退出码；文档命令同步。
+created_at: '2026-11-30T06:53:55.813445+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

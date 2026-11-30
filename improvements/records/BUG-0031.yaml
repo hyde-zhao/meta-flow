@@ -1,0 +1,16 @@
+id: BUG-0031
+kind: bug
+title: manager 接受 review PASS_WITH_RISK 时误报自动回流（stale rework_decision）
+status: open
+source_mfp: MFP-0042
+source_project: meta-flow
+acceptance:
+- review 任务带 stale rework_decision 且第二次 verdict PASS_WITH_RISK 时，accept 不输出回流通知、不写
+  rework 事件。
+- verdict=NEEDS_REWORK 且必须整改项存在时仍自动回流（回归）。
+- 单元/CLI 测试覆盖 stale rework_decision + PASS_WITH_RISK 与 NEEDS_REWORK 两条路径。
+created_at: '2026-11-30T06:53:54.824404+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

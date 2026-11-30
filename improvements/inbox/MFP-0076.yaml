@@ -1,0 +1,75 @@
+id: MFP-0076
+title: must_read 子目录路径解析错误导致 packet/expand 拒绝
+status: submitted
+priority: should
+category: bug
+classification: bug
+source:
+  project: meta-flow
+  role: worker
+  created_by: worker
+  created_at: '2026-11-27T05:57:18.093135+00:00'
+  mf_version: 1.0.2
+  platform: linux
+  agent: worker
+problem: task._find_input 对 must_read 里带子目录的 ref 解析错误：ref 含目录时 `ref in path.name`
+  永不匹配；随后用完整路径正则搜索其它文档内容，可能命中 “引用该路径的文件”而不是目标文件。templates/ 不在搜索目录，直接缺失。 T035 packet
+  中 architecture/adr/ADR-007-*.md、architecture/ROLE-MATRIX.md、 architecture/WORK-PACKAGES.md、architecture/SKILLS.md
+  被解析成 architecture/INDEX.md / DOCUMENT-MODEL.md 等错误内容，templates/DESIGN-PACKAGE.md
+  缺失；worker 对原路径执行 mf context expand 时复用同一解析结果， 被拒“不能直接 expand 契约基线”，无法补读。
+context:
+  scenario: R0-P4-T035（designer/角色锚定，XL）worker 需要读 ADR-007、ROLE-MATRIX、 WORK-PACKAGES、SKILLS、DESIGN-PACKAGE
+    模板实现 WP-F1。
+  reproduction:
+  - 在任务 inputs 中引用 architecture/adr/ADR-007-designer-work-package-framework.md。
+  - 运行 mf task show <task> --packet：该节显示 (architecture/INDEX.md) 且内容为 INDEX。
+  - 运行 mf context expand architecture/adr/ADR-007-designer-work-package-framework.md
+    --reason packet_missing：报“worker 只能展开…must_read 契约基线”，被拒。
+  - 同样 templates/DESIGN-PACKAGE.md 在 packet 中缺失，expand 亦拒绝。
+  expected: must_read 中带目录的 ref 按 contract 相对路径直接读取；不存在时明确“未找到” 而不是注入错误文件；templates/
+    等目录的文件可解析；expand 白名单与 packet 使用同一直接路径解析，packet 声明的 must_read 均可用 expand 补读。
+  actual: 带目录 ref 被按文件名/全文正则模糊匹配，注入错误文件或缺失；expand 复用错误 解析后拒绝。T035 只能依据 packet 中其他正确段落与
+    REQ/SPEC 摘要实现， 设计输入（ADR-007/ROLE-MATRIX/WORK-PACKAGES/SKILLS/DP 模板）不可读。
+  evidence:
+  - 'packet: ### architecture/adr/ADR-007-designer-work-package-framework.md (architecture/INDEX.md)'
+  - 'packet: ### architecture/ROLE-MATRIX.md (architecture/DOCUMENT-MODEL.md)'
+  - 'packet: ### architecture/WORK-PACKAGES.md (architecture/DOCUMENT-MODEL.md)'
+  - 'packet: templates/DESIGN-PACKAGE.md 未出现（Read policy 声明 must_read）'
+  - 'expand: 错误: worker 只能展开自己的任务 bundle…不能直接 expand 契约基线'
+  affected:
+  - src/meta_flow/task.py _find_input / packet_text
+  - src/meta_flow/context.py _must_read_allowed / expand
+  - 任务包 must_read 完整性与 worker 可执行性
+acceptance:
+- id: A1
+  method: automated
+  expect: must_read 带目录 ref 直接按 contract 相对路径读取；缺失时 packet 标记“未找到”，不注入其它文件；templates/
+    可解析。
+- id: A2
+  method: automated
+  expect: packet 声明的 must_read 原路径可用 mf context expand 补读并写 READ-LOG；非 must_read 仍拒绝。
+- id: A3
+  method: automated
+  expect: 回归覆盖 REQUIREMENTS/architecture/specs/templates/improvements/bugs 子目录引用，且
+    packet_digest 与内容一致。
+testing_plan: 用临时 contract 构造 inputs 含 architecture/adr/ADR-*.md 与 templates/DESIGN-PACKAGE.md
+  的任务：生成 packet，断言内容为目标文件； 再 expand 原路径成功、expand 其它文件失败；缺失文件断言“未找到”。
+rollback: 回退 _find_input 与 expand 白名单解析；保留原模糊匹配作为显式 fallback 需审计。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+unmapped: true
+related_mfp: MFP-0025（must_read/process path）
+unmapped_note: 2026-11-30 对账：未找到精确 contract 对应；建议 manager 复核（补提案/合并/关闭），不擅自改写验收标准
+imported_from: /home/hyde/projects/meta-flow/meta-flow/.meta-flow/improvements/MFP-0011.yaml
+submitted_at: '2026-11-30T06:35:34.156201+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0076.yaml
+digest: sha256:82bd5e595840edbe3ff73f7db2d367043718aeb793f22ec11946f20952c8691e

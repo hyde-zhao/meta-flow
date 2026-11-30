@@ -1,0 +1,57 @@
+id: MFP-0047
+title: worker 大文件读预算与 expand 分段缺口；guard 对目录/重定向误判
+status: submitted
+priority: should
+category: bug
+classification: bug
+source:
+  project: meta-flow
+  role: worker
+  created_by: worker
+  created_at: '2026-11-27T15:40:00+00:00'
+  mf_version: 1.0.3
+  platform: linux
+  agent: worker
+problem: T038（WP-F2F3）需要修改 cli.py（102KB）、templates.py（93KB）等大文件，但 worker 读预算 65536B
+  使 Read/Edit 无法触达；受控通道 `mf context expand` 输出整文件 （99.7KB）被宿主持久化为工具结果文件，读取该文件又被同一预算拒绝，形成“无合法
+  分段读取”的死角。另 guard Bash 启发式把 `ls tests/` 的裸目录与 `2>/dev/null` 当作越界写路径，阻断正常只读/测试命令。
+context:
+  scenario: worker 在 T038 实现中需要阅读/修改自身子项目的大源码文件并运行测试。
+  reproduction:
+  - Read cli.py（>64KB）→ hook deny：超过 worker 读预算 65536B
+  - sed -n "1,50p" src/meta_flow/cli.py → hook deny（按文件大小而非读取量判定）
+  - mf context expand src/meta_flow/cli.py --reason packet_missing → 输出 99.7KB 被持久化；Read
+    持久化文件 → 又超 64KB deny
+  - 'ls src/meta_flow/ && ls tests/ → hook deny：worker Bash 写入不在 allowed_paths 内:
+    tests'
+  - 'ls agents/* templates/* 2>/dev/null → hook deny：写入不在 allowed_paths 内: 2>/dev/null'
+  expected: 1) `mf context expand` 支持行区间/字节区间或安装器提供分段读取；2) 读预算按实际 读取量而非文件大小判定，或对 allowed_paths
+    内源码开放分段 Read；3) guard 不把 裸目录参数（目录本身）与 fd 重定向 `2>/dev/null` 当作写路径。
+  actual: T038 通过 `grep/sed` + shell glob（如 src/meta_flow/cli.*）读取具体行区间绕过 文件级预算判定；这是有界只读但不符合“受控通道”本意，可能掩盖真实越权读。
+  evidence:
+  - T038 evidence/l1-doctor.md、dev-record 工具缺口段
+  - 约束见 policies/CONTEXT-POLICY.yaml（worker budget 65536B）
+  affected:
+  - worker：大文件实现/评审任务
+  - maintainer：guard/context/packet 工具
+  - reviewer：评审包/分段读取
+acceptance:
+- id: A1
+  method: automated
+  expect: worker 可对 allowed_paths 内 >64KB 文件做分段读取（Read offset/limit 或 mf context expand
+    --start/--end），且 READ-LOG 记录区间与总量。
+- id: A2
+  method: automated
+  expect: guard Bash 不把裸目录参数（如 tests/）与 fd 重定向（2>/dev/null）判为 越界写；有单测覆盖。
+testing_plan: 临时 workspace 构造 >64KB 源码文件：worker Read 分段成功并审计；`ls tests/`、 `cmd 2>/dev/null`、`grep
+  ... src/*.py` 放行；真实越界写仍拒绝。
+rollback: 保留现有整文件预算；仅新增分段读取通道与 guard 误判修正，不降低越界拒绝。
+privacy:
+  sanitized: true
+  removed: []
+imported_from: /home/hyde/projects/meta-flow/meta-flow/.meta-flow/improvements/MFP-0012.yaml
+source_note: 原 imported_from 指向旧 workspace MFP-meta-flow-0001（不可达）；按同域重挂本地 MFP-0012（大文件读预算/分段），2026-11-30
+  对账。
+submitted_at: '2026-11-30T06:35:33.905603+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0047.yaml
+digest: sha256:70e2821b375609e549dbfc32be92ea1f631323586cc749852bcf0838d325f796

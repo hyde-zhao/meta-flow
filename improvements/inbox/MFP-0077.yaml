@@ -1,0 +1,64 @@
+id: MFP-0077
+title: review 任务默认 packet_budget 未按 inputs 数量调整导致 --packet 失败
+status: submitted
+priority: should
+category: bug
+classification: bug
+source:
+  project: meta-flow
+  role: worker
+  created_by: worker
+  created_at: '2026-11-27T06:20:00+00:00'
+  mf_version: 1.0.2
+  platform: linux
+  agent: worker
+problem: create_task 自动创建 review 任务时 effort 固定为 S，packet_budget 按 S 档 （10 文件）分配；但
+  review 任务 inputs 继承被评审任务的 17 个设计输入 （tasks/design/standards），导致 mf task show <review>
+  --packet 直接失败 “输入文件数 17 超过预算 10”，评审者只能用 --review-packet。任务卡不能在 worker 侧修改 packet_budget（契约基线），阻塞常规评审包使用。
+context:
+  scenario: R0-P4-T036 review R0-P4-T035（WP-F1）时复现；T036 由 create_task 自动生成，effort=S、无显式
+    packet_budget。
+  reproduction:
+  - 创建高风险任务（自动生成 review 任务），review inputs 来自被评审任务的 inputs（17 项）。
+  - 运行 mf task show <review-id> --packet。
+  - 报错：任务包输入文件数 17 超过预算 10；评审者改用 --review-packet。
+  expected: review 任务 packet_budget 至少按被评审任务 effort/inputs 推导（例如沿用被评审 任务档位或 M 档）；或
+    review packet 自动包含 target 任务包；超出时提示 使用 --review-packet 而不是直接失败。
+  actual: review 任务 effort=S、budget 10 文件；inputs 17 项；--packet 生成失败， review-packet
+    不受该预算限制但 reviewer 需要理解并切换命令。
+  evidence:
+  - 'T036 TASK.yaml: effort S, inputs tasks/design/standards 共 17 项，无 packet_budget'
+  - 'mf task show R0-P4-T036 --packet: 错误 任务包输入文件数 17 超过预算 10'
+  - 'mf task show R0-P4-T036 --review-packet: 成功'
+  affected:
+  - src/meta_flow/task.py create_task（review task 预算）
+  - review packet 可用性与评审流程
+acceptance:
+- id: A1
+  method: automated
+  expect: 自动 review 任务的 packet_budget 按被评审任务 effort/inputs 设置，或 review 默认使用 M/XL 档；--packet
+    可生成或给出明确 --review-packet 提示。
+- id: A2
+  method: automated
+  expect: 回归覆盖高风险任务的自动 review 包：inputs 数 >10 时 --packet 不失败，packet_digest/内容完整。
+testing_plan: 创建 high risk 任务（inputs 17 项），断言自动 review 任务 packet_budget.files ≥ inputs
+  数；生成 --packet 成功；原有 --review-packet 行为不变。
+rollback: 回依赖评审任务 packet_budget 覆盖；保留 --review-packet 作为超预算通道。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+unmapped: true
+related_mfp: MFP-0007（packet_budget）
+unmapped_note: 2026-11-30 对账：未找到精确 contract 对应；建议 manager 复核（补提案/合并/关闭），不擅自改写验收标准
+imported_from: /home/hyde/projects/meta-flow/meta-flow/.meta-flow/improvements/MFP-0014.yaml
+submitted_at: '2026-11-30T06:35:34.289862+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0077.yaml
+digest: sha256:9025158e061cb60cb15485ba907111bbcb3747f8fad1fb3f3496a14a1b3e2fe8

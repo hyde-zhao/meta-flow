@@ -1,0 +1,15 @@
+id: CHG-0020
+kind: change
+title: mf status next_action 不显示 draft/待 manager 激活任务，导致状态汇报漏项
+status: open
+source_mfp: MFP-0044
+source_project: meta-flow
+acceptance:
+- mf status（或 mf task next）增加 manager-pending 摘要：draft、blocked、待激活任务至少给出 ID/状态/next_owner；不要求所有命令默认展开。
+- 不改变 next_action 的现有选择逻辑与退出码；新增摘要为只读信息。
+- 测试覆盖 ready+draft+blocked 混合场景；文档说明 next_action 只代表可执行任务，不等于全部待办。
+created_at: '2026-11-30T06:53:54.944528+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

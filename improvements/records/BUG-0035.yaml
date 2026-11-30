@@ -1,0 +1,23 @@
+id: BUG-0035
+kind: bug
+title: must_read 子目录路径解析错误导致 packet/expand 拒绝
+status: open
+source_mfp: MFP-0076
+source_project: meta-flow
+acceptance:
+- id: A1
+  method: automated
+  expect: must_read 带目录 ref 直接按 contract 相对路径读取；缺失时 packet 标记“未找到”，不注入其它文件；templates/
+    可解析。
+- id: A2
+  method: automated
+  expect: packet 声明的 must_read 原路径可用 mf context expand 补读并写 READ-LOG；非 must_read 仍拒绝。
+- id: A3
+  method: automated
+  expect: 回归覆盖 REQUIREMENTS/architecture/specs/templates/improvements/bugs 子目录引用，且
+    packet_digest 与内容一致。
+created_at: '2026-11-30T06:53:55.557722+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

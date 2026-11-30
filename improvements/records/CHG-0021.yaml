@@ -1,0 +1,30 @@
+id: CHG-0021
+kind: change
+title: 安全任务卡强制“不变量×入口”负向矩阵、可执行证据与兼容标记（T038 返工复盘）
+status: open
+source_mfp: MFP-0046
+source_project: meta-flow
+acceptance:
+- id: A1
+  method: automated
+  expect: 安全卡 v2 schema（entry/deformation + invariant 映射 + entry_points 类别覆盖）由 `mf
+    task validate/create/start` 强制；活跃安全任务缺项拒绝，历史任务 warning； 正/负例夹具覆盖。
+- id: A2
+  method: automated
+  expect: '`mf task submit` 对 security.applies 任务校验 negative_matrix[].evidence：必须引用存在
+    的 `tests/...py::test_...` 或 verification.command；拒绝“计划/占位”证据；真实测试 节点正例通过。'
+- id: A3
+  method: automated
+  expect: 涉及 legacy 兼容的安全任务必须写 compat {marker, scope}；marker 绑定数据形态标记； 缺项拒绝；按状态开放兼容的卡被拒或要求说明。
+- id: A4
+  method: artifact
+  expect: TASK-CARD/VERIFICATION/ACCEPTANCE/安全卡模板与 `security-preflight` skill 更新；
+    `mf doctor` 对存量安全卡输出“入口覆盖不足”warning（不改变历史任务退出码）。
+- id: A5
+  method: automated
+  expect: 用 T038 R1/R2/R3/R4/R8/R10 案例回归：旧式高层矩阵/计划证据卡在新校验下被拒， 补齐 entry/deformation/真实测试引用后通过。
+created_at: '2026-11-30T06:53:55.186535+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

@@ -1,0 +1,100 @@
+id: MFP-0046
+title: 安全任务卡强制“不变量×入口”负向矩阵、可执行证据与兼容标记（T038 返工复盘）
+status: submitted
+priority: must
+category: change
+classification: change
+source:
+  project: meta-flow
+  role: worker
+  created_by: worker
+  created_at: '2026-11-27T16:30:00+00:00'
+  mf_version: 1.0.3
+  platform: linux
+  agent: worker
+related_reqs:
+- REQ-0018
+- REQ-0019
+- REQ-0020
+- REQ-0023
+related_tasks:
+- R0-P4-T035
+- R0-P4-T038
+- R0-P4-T039
+related_improvements:
+- MFP-0041
+problem: R0-P4-T038（WP-F2F3，high）首轮提交时 309 项 pytest、ruff、doctor 全绿，但 T039 独立评审 判定
+  NEEDS_REWORK，列出 R1–R10：其中 6 项是 fail-open 绕过（external BUG 可经 fixed/verifying legacy
+  路径无用户确认关闭；verification fix_owner 可空导致自验自关检查被跳过、--by 可伪造； worker 可代记 owner=user 的
+  D0/D1 决策；work/design 缺子项目+当前 R 隔离；MFP id/ref 可路径 穿越；worker 可用 --subproject 登记兄弟子项目
+  BUG），另有过度收紧（closed BUG 连用户授权查询 也拒绝）、提示词引用 13 个未交付技能、设计包验收门与 MFP next_step 未机器强制。
+  更深层问题：T035 → MFP-0041 A3 已在 1.0.3 要求“入口×变形×shell×环境”负向矩阵并 resolved， 但 T038 再次复发，说明“模板/指南/lesson”型改进对安全不变量无效；现有校验只检查字段存在，
+  不检查矩阵是否按入口枚举、证据是否是真正可执行的测试。任务卡 N1–N6 即高层示例， evidence 写“计划 tests/...”，`mf task validate`
+  与 `mf task submit` 都放行。
+context:
+  scenario: manager 创建安全类任务卡（security.applies=true，命中 guard/权限/白名单/路径策略/hook/ 发布门禁或角色隔离）时，负向矩阵与提交证据无法被机器验证；worker
+    自验与 submit 均可带着 “示例级覆盖”和“计划式证据”通过，直到独立评审才暴露 fail-open。
+  reproduction:
+  - 构造 security.applies=true 任务，negative_matrix 仅写高层条目（如“缺确认人 → deny”）， 无 entry/deformation
+    分类、无 invariant 映射；`mf task validate <id>` 通过。
+  - negative_matrix[].evidence 写“计划 tests/test_x.py ... 用例”而不引用具体 `tests/...py::test_...`；`mf
+    task submit` 接受并进入评审。
+  - T038 卡 N1–N6 示例未覆盖：external fixed/verifying 状态关闭、fix_owner 空、同会话 伪造不同 --by、worker
+    记录 D0/D1、跨子项目/其他 R 工作包、MFP ID 路径穿越、 worker --subproject 覆盖；T039 复现见 review.md
+    R1–R4/R8/R10。
+  - 兼容开关按状态而非数据形态开放：新增 flow 字段的 external BUG 仍走 fixed/verifying legacy 直关，audit 对
+    legacy_close 放行。
+  expected: 1) 安全卡 v2：negative_matrix 条目必须有 entry（function|cli|state|identity|path|session|
+    compat）与 deformation，且每条 invariant 至少被一条矩阵项映射、entry_points 涉及的类别 至少各有覆盖；create/validate/start
+    对活跃安全任务 fail-closed，历史任务 warning。 2) 提交门禁：安全任务 negative_matrix[].evidence 必须引用已存在的自动化测试节点
+    （tests/...py::test_...）或任务 verification.command；拒绝“计划/高层条目”占位。 3) 兼容策略：涉及 legacy
+    路径的任务必须有 compat {marker, scope}，marker 绑定数据形态 （如“无 flow 字段的历史 BUG”），禁止按状态开放兼容。
+    4) 模板/standards/新增 security-preflight skill 同步更新；doctor 对存量安全卡提示 入口覆盖不足。
+  actual: T038 首轮提交通过全部机械检查但被 T039 判 NEEDS_REWORK；R1–R10 已返工（321 passed）， 但当前工具仍允许同类卡再次通过：validate
+    只查字段存在、submit 不校验证据可执行性、 兼容策略无结构字段。若只记录 lesson，按 T035→MFP-0041 A3→T038 的复发路径，第三次仍会
+    出现同类绕过。
+  evidence:
+  - roadmap/R0/phases/P4/tasks/T039/review.md（R1–R10 与 F1–F10）
+  - roadmap/R0/phases/P4/tasks/T038/dev-record.md §6、evidence/rework-t039.md
+  - roadmap/R0/phases/P4/tasks/T038/TASK.yaml security.negative_matrix（N1–N6 高层示例）
+  - MFP-0041 A3 已 resolved（1.0.3，commit 52abe4e）仍复发
+  - tests/test_security_card.py（当前仅字段存在性校验）
+  affected:
+  - manager：安全任务卡/验收标准/standards、评审门
+  - designer：安全卡模板、SKILLS、LESSON
+  - worker：提交前红队自审与证据质量
+  - reviewer：按入口矩阵复现、判定“未覆盖入口”
+  - maintainer：task.py validate/create/start/submit、doctor、templates.py
+acceptance:
+- id: A1
+  method: automated
+  expect: 安全卡 v2 schema（entry/deformation + invariant 映射 + entry_points 类别覆盖）由 `mf
+    task validate/create/start` 强制；活跃安全任务缺项拒绝，历史任务 warning； 正/负例夹具覆盖。
+- id: A2
+  method: automated
+  expect: '`mf task submit` 对 security.applies 任务校验 negative_matrix[].evidence：必须引用存在
+    的 `tests/...py::test_...` 或 verification.command；拒绝“计划/占位”证据；真实测试 节点正例通过。'
+- id: A3
+  method: automated
+  expect: 涉及 legacy 兼容的安全任务必须写 compat {marker, scope}；marker 绑定数据形态标记； 缺项拒绝；按状态开放兼容的卡被拒或要求说明。
+- id: A4
+  method: artifact
+  expect: TASK-CARD/VERIFICATION/ACCEPTANCE/安全卡模板与 `security-preflight` skill 更新；
+    `mf doctor` 对存量安全卡输出“入口覆盖不足”warning（不改变历史任务退出码）。
+- id: A5
+  method: automated
+  expect: 用 T038 R1/R2/R3/R4/R8/R10 案例回归：旧式高层矩阵/计划证据卡在新校验下被拒， 补齐 entry/deformation/真实测试引用后通过。
+testing_plan: 临时 workspace 构造安全任务：缺 entry/deformation/invariant 映射 → create/validate
+  失败； 补全后通过。submit 时 evidence 写“计划 tests/...”或不存在节点 → 拒绝；写 `tests/test_x.py::test_y`
+  且存在 → 通过。compat 缺失/按状态开放 → 拒绝。doctor 对历史 缺项卡 warning。负例覆盖 T038 R1–R10 的入口变体（状态/身份/会话/子项目/R/路径/兼容）。
+rollback: 校验仅对活跃安全任务 fail-closed，历史任务保持 warning；如 schema 过严可回退为 “entry 必填 + invariant
+  映射”最小集，保留现有 guard/角色门；不降低越界拒绝。
+privacy:
+  sanitized: true
+  removed: []
+imported_from: null
+source_note: 原 imported_from 指向旧 workspace MFP-meta-flow-0002，文件不可达；来源记录已被覆盖（2026-11-30
+  对账）。
+submitted_at: '2026-11-30T06:35:33.775563+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0046.yaml
+digest: sha256:1d5ef6061812479bc7c15ebee264c3d1321cb0b718e6c2dd6b4d11e444aadb84

@@ -1,0 +1,65 @@
+id: MFP-0075
+title: A5 要求 worker 执行 mf workspace sync --check 但该命令仅 manager
+status: accepted
+priority: should
+category: bug
+classification: bug
+source:
+  project: meta-flow
+  role: worker
+  created_by: worker
+  created_at: '2026-11-27T05:57:18.919906+00:00'
+  mf_version: 1.0.2
+  platform: linux
+  agent: worker
+problem: 高风险实现任务验收 A5 常写 `pytest -q && ruff check . && mf doctor && mf workspace sync
+  --check`，但 CLI `_enforce_role` 对 workspace 命令只允许 manager；worker 在子项目运行返回 rc=3，且
+  guard 拒绝 cd 到 workspace 根。 worker 无法执行验收标准中的 self-check，只能用 workspace_sync API 等价校验。
+context:
+  scenario: R0-P4-T035 A5 全量回归包含 mf workspace sync --check。
+  reproduction:
+  - 在子项目执行 mf workspace sync --check：错误: workspace 命令只允许 manager（rc=3）。
+  - 在 worker Bash 中 cd <workspace root> 后执行：guard 拒绝“worker 不读/写其他交付库或工作区”。
+  - 以 Python API workspace_sync(root, check=True) 等价执行：ok=true。
+  expected: 只读校验类 workspace sync --check 允许 worker 执行（不写根生成文件）；或 A5 明确该项由 manager
+    在验收时执行并在任务卡区分 worker/manager 验收命令。
+  actual: workspace 命令 manager-only，worker 无法执行；任务卡 A5 与角色权限冲突， 证据只能记录 API 等价结果，无法直接给出
+    `mf workspace sync --check` 输出。
+  evidence:
+  - 'cli: 错误: workspace 命令只允许 manager（rc=3）'
+  - 'guard: worker 不读/写其他交付库或工作区'
+  - 'evidence/a5-workspace-sync.txt: {"errors": [], "ok": true}（workspace_sync API）'
+  affected:
+  - src/meta_flow/cli.py _enforce_role workspace
+  - src/meta_flow/guard.py Bash cwd 策略
+  - 任务卡 A5 验收命令模板
+acceptance:
+- id: A1
+  method: automated
+  expect: worker 可执行只读 `mf workspace sync --check`（不写根文件）并输出 errors/ok；非 --check 仍
+    manager-only。
+- id: A2
+  method: artifact
+  expect: 任务卡/ACCEPTANCE 模板区分 worker 自验命令与 manager 验收命令，不要求 worker 执行 manager-only
+    命令。
+testing_plan: worker 角色在子项目执行 mf workspace sync --check → rc0/输出 ok；--force 仍拒绝； manager
+  行为不变；guard 审计只读放行与写入拒绝。
+rollback: 回退 workspace 只读豁免；文档保留 manager 执行说明。
+privacy:
+  sanitized: true
+  removed: []
+source_record: BUG-0034
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+unmapped: true
+related_mfp: MFP-0041（T035 复盘中的 workspace sync/角色）
+unmapped_note: 2026-11-30 对账：未找到精确 contract 对应；建议 manager 复核（补提案/合并/关闭），不擅自改写验收标准
+imported_from: /home/hyde/projects/meta-flow/meta-flow/.meta-flow/improvements/MFP-0013.yaml
+submitted_at: '2026-11-30T06:35:34.032729+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0075.yaml
+digest: sha256:2b77522c1fd3360724621acddd115e2f3d1cab4199e8727300fe352de0be95c2
