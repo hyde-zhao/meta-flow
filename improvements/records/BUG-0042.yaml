@@ -1,0 +1,15 @@
+id: BUG-0042
+kind: bug
+title: 并行任务构建产物改写 mtime 导致任务快照误判越界并拒绝提交
+status: open
+source_mfp: MFP-ptm-team-0004
+source_project: ptm-team
+acceptance:
+- 并行构建改写内容未变的被跟踪文件后，另一任务的 submit 不将其判为越界（或能自动归属到构建任务）
+- BLOCKED 提交在存在无关并发产物变化时仍能成功转 manager，且交接/证据完整
+- 真正的内容变更仍被拦截（负向矩阵：内容改变、size 改变、未跟踪新文件）
+created_at: '2026-12-01T03:42:40.798655+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

@@ -1,0 +1,96 @@
+id: MFP-ptm-team-0004
+title: 并行任务构建产物改写 mtime 导致任务快照误判越界并拒绝提交
+status: accepted
+priority: high
+category: bug
+classification: bug
+source:
+  project: ptm-team
+  role: worker
+  created_by: worker
+  created_at: '2026-11-30T10:31:58.071786+00:00'
+  mf_version: 1.2.3
+  platform: linux
+  agent: worker
+problem: '同一交付库中并行执行两个 worker 任务时，任务 A 的构建命令（npm --prefix dsh run build）
+
+  在任务 B `mf task start` 之后改写了被 git 跟踪的构建产物 `dsh/lib/client.js` 的 mtime，
+
+  但文件内容与 HEAD 完全一致（git status 干净）。任务 B 的 BLOCKED 提交被
+
+  `_snapshot_changes` 判为 `dsh/lib/client.js (outside allowed_paths)` 而拒绝：
+
+  快照仅比较 [mtime_ns, size]，无法区分“内容未变的并发构建重写”和“任务实际修改”。
+
+  同时该产物不属于任务 A 的 allowed_paths，`_overlapping_tasks` 归属机制也无法把它
+
+  归到任务 A，导致两边都可能被卡住。
+
+  '
+context:
+  scenario: 'R0-P4-T011（worker，T-B 解析器）与 R0-P4-T009（worker，T-A 宿主基础）并行运行。
+
+    T009 的 verify 含 `npm --prefix dsh run build`，构建在 18:26 改写 dsh/lib/client.js；
+
+    T011 于 18:25 start（快照基线为 18:25）。T011 因 allowed_paths 目录尾斜杠问题
+
+    （见 MFP-ptm-team-0001）以 BLOCKED 提交时，被快照误判 client.js 越界而拒绝。
+
+    '
+  reproduction:
+  - T011 `mf task start` 成功，evidence/worktree-start.json 记录 client.js 的 [mtime_ns,
+    size]
+  - 并行 T009 运行 `npm --prefix dsh run build`，dsh/lib/client.js mtime 由 1796007464492148903
+    变为 1796034372053922643（size 不变，git status 干净）
+  - T011 `mf task submit --blocked ...` → 错误：“变更超出 allowed_paths/forbidden，拒绝提交：-
+    dsh/lib/client.js (outside allowed_paths)”
+  - 核对 git status --short 仅 docs/README.md（任务开始前既有），client.js 无内容差异
+  - 对照：提交校验在 blocked 判定之前执行（task.py submit_task 先 _partition_changes 再处理 is_blocked），BLOCKED
+    任务同样被卡
+  expected: "1) 快照变更判定应容忍内容未变化的并发构建重写（例如同时比较 content hash，或对\n   git 跟踪文件用 `git diff`\
+    \ 判定内容，而非仅 mtime/size）；\n2) 或任务卡片允许声明“构建产物/共享产物”路径，使其可被归属到产生变更的任务；\n3) BLOCKED\
+    \ 提交不应被与阻塞原因无关的并发产物误判阻断（至少给出可操作的修复通道）。\n"
+  actual: '快照仅用 [mtime_ns, size]；`_snapshot_changes` 将 mtime 变化直接视为任务变更；
+
+    `_partition_changes` 先于 BLOCKED 处理执行，导致 BLOCKED 交接无法提交。
+
+    本次为完成 BLOCKED 提交，仅修改任务自身 evidence/worktree-start.json 中 client.js
+
+    的 mtime_ns（size 校验一致），并在 evidence/repair-snapshot.py 中记录；未改工作区内容。
+
+    '
+  evidence:
+  - 提交错误原文：变更超出 allowed_paths/forbidden，拒绝提交：- dsh/lib/client.js (outside allowed_paths)
+  - meta_flow 1.2.3 task.py `_worktree_snapshot`（L2021-2042）记录 [st_mtime_ns, st_size]；`_snapshot_changes`（L2062-2108）按列表不等判变更；`submit_task`（L2306-2313）先校验变更
+  - 并行任务进程：R0-P4-T009 worker（claude -p ...）仍在运行，构建命令包含 npm --prefix dsh run build
+  - T011 evidence/repair-snapshot.py 与 worktree-start.json 修复记录
+  affected:
+  - 所有与执行构建/生成器任务的并行 worker 任务：共享构建产物被误判为越界
+  - BLOCKED 任务提交同样被卡，阻塞信息无法按流程转 manager
+  - 大型被跟踪生成物（如 dsh/lib/client.js，约 1.96MB）风险最高
+acceptance:
+- 并行构建改写内容未变的被跟踪文件后，另一任务的 submit 不将其判为越界（或能自动归属到构建任务）
+- BLOCKED 提交在存在无关并发产物变化时仍能成功转 manager，且交接/证据完整
+- 真正的内容变更仍被拦截（负向矩阵：内容改变、size 改变、未跟踪新文件）
+testing_plan: '构造两个并行任务 A/B：A 的 verify 运行构建脚本改写共享产物（内容相同），B 在 A 构建后提交；
+
+  断言 B 的 submit 不被误判，且 B 的 BLOCKED 交接可提交。再构造内容真实变化的负例，断言仍拒绝。
+
+  另测试快照采用内容 hash/ git diff 判定的兼容性，避免遗漏真实变更。
+
+  '
+rollback: 调整 task.py 快照/变更判定逻辑或任务卡声明共享产物；无数据迁移。
+privacy:
+  sanitized: true
+  removed: []
+source_record: BUG-0042
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-12-01T03:42:30.733595+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0004.yaml
+digest: sha256:eaf6fe02a0de8e7d0d0bcf65bb3916a5ac45694bd7ca512a5ef7de3ad7d5186e

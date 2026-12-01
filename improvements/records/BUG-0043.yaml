@@ -1,0 +1,14 @@
+id: BUG-0043
+kind: bug
+title: 评审任务 review.scope 为空时大文件无法通过 mf context expand 补读
+status: open
+source_mfp: MFP-ptm-team-0005
+source_project: ptm-team
+acceptance:
+- review.scope 为空时只读通道至少允许被评审任务 allowed_paths 的大文件分段读取并记录 READ-LOG。
+- 不在 review.scope/被评审 allowed_paths 内的文件仍拒绝。
+created_at: '2026-12-01T03:42:40.924433+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

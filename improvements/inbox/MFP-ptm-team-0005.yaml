@@ -1,0 +1,59 @@
+id: MFP-ptm-team-0005
+title: 评审任务 review.scope 为空时大文件无法通过 mf context expand 补读
+status: submitted
+priority: should
+category: feature
+classification: undecided
+source:
+  project: ptm-team
+  role: worker
+  created_by: worker
+  created_at: '2026-11-30T12:39:34.159345+00:00'
+  mf_version: 1.2.3
+  platform: linux
+  agent: worker
+problem: review 任务创建时 review.scope 为空，worker reviewer 无法通过 mf context expand 分段读取被评审任务中超过
+  65536B 的 allowed_paths 文件；Read 也被读预算拒绝，导致独立评审只能读取被评审任务提交的 evidence diff（可能不是工作区当前文件）。
+context:
+  scenario: R0-P4-T019 独立评审 R0-P4-T018：需读取 dsh/client/tde/workbench.jsx（82451B），review_scope
+    为空。
+  reproduction:
+  - mf task start R0-P4-T019（review.scope=[]，allowed_paths=[]）
+  - mf context expand dsh/client/tde/workbench.jsx --reason packet_missing --start
+    49683 --end 82451 --max-bytes 65536
+  - Read dsh/client/tde/workbench.jsx（limit/offset 任意）
+  - Read /home/hyde/projects/ptm-team/ptm-contract/roadmap/R0/phases/P4/tasks/T018/evidence/diff.patch（4871652B，经
+    Bash/mf 通道）
+  expected: review 任务可只读分段补读被评审任务 allowed_paths 内的大文件，并写 READ-LOG；或 review 任务创建时自动继承被评审任务
+    allowed_paths 到 review_scope。
+  actual: mf context expand 返回“交付库文件不在活动任务 allowed_paths/review_scope 内”；Read 返回“超过
+    worker 读预算 65536B”；Bash 对 evidence/diff.patch 的 mf context expand 命令被 hook 以“diff.patch
+    超过 worker 读预算”拒绝（即使命令本身是 mf context expand）。
+  evidence:
+  - '错误: 交付库文件不在活动任务 allowed_paths/review_scope 内: dsh/client/tde/workbench.jsx'
+  - '错误: workbench.jsx 超过 worker 读预算 65536B；请用 mf context expand <path> --reason packet_missing
+    分段读取'
+  - '错误: diff.patch 超过 worker 读预算 65536B（对 mf context expand 命令同样触发）'
+  affected:
+  - review/verify 任务的大文件独立评审
+  - manager 创建 review 任务时的 review.scope 填充流程
+acceptance:
+- review.scope 为空时只读通道至少允许被评审任务 allowed_paths 的大文件分段读取并记录 READ-LOG。
+- 不在 review.scope/被评审 allowed_paths 内的文件仍拒绝。
+testing_plan: 构造 review 任务 + 被评审任务含 >64KiB allowed_paths 文件；验证 mf context expand 成功分段且越界仍拒绝；回归普通
+  worker 任务读预算。
+rollback: 恢复 review_scope 只读校验逻辑；无数据迁移。
+privacy:
+  sanitized: true
+  removed: null
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-12-01T03:42:30.879910+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0005.yaml
+digest: sha256:0d31da92779de0caecd37a3c7c6f4170de3277d72dfbede6dec534d299595254

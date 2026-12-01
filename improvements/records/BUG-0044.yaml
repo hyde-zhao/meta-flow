@@ -1,0 +1,16 @@
+id: BUG-0044
+kind: bug
+title: review 任务 review_scope 为空导致大文件无法受控读取
+status: open
+source_mfp: MFP-ptm-team-0006
+source_project: ptm-team
+acceptance:
+- review 任务 start 后，review_scope 自动包含被评审任务的 allowed_paths（或 dispatch 时合并）。
+- review_scope 内 >65536B 文件可 `mf context expand <path> --reason packet_missing --start/--end`
+  分段读取，并写 READ-LOG。
+- review-packet diff 超预算时给出明确截断提示与按文件补读指引。
+created_at: '2026-12-01T03:42:41.054316+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null
