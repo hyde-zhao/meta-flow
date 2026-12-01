@@ -374,3 +374,95 @@ def test_cli_roadmap_close_requires_user_and_reports_no_auto_activation(
     assert "未自动激活" in out
     assert state.read_current(contract)["phase_status"] == "closed"
     assert json.dumps(state.read_current(contract)["main_handoff"])  # 可序列化
+
+
+def _strip_phase_history(contract, phases):
+    current = state.read_current(contract)
+    current["phase_history"] = [
+        entry
+        for entry in current.get("phase_history") or []
+        if entry.get("phase") not in set(phases)
+    ]
+    state.write_current(contract, current)
+
+
+def _set_phase_history(contract, phase, status):
+    current = state.read_current(contract)
+    current["phase_history"] = [
+        entry
+        for entry in current.get("phase_history") or []
+        if entry.get("phase") != phase
+    ]
+    current["phase_history"].append(
+        {
+            "roadmap": ROADMAP,
+            "phase": phase,
+            "status": status,
+            "at": "2026-12-01T00:00:00+00:00",
+        }
+    )
+    state.write_current(contract, current)
+
+
+def _write_close_evidence(contract):
+    _write_task(contract, release_version=VERSION)
+    _write_release(contract)
+    _git_init_main(contract)
+
+
+def test_p6_checklist_accepts_derived_passed_p1_p3_transition(r2_env):
+    """MFP-0083：R2 过渡版本 P1–P3 缺失历史按 passed 处理，close 可通过。"""
+    root, contract = r2_env
+    _drive_to_p6_active(root, contract)
+    _write_close_evidence(contract)
+    _strip_phase_history(contract, {"P1", "P2", "P3"})
+
+    rows = {row["phase"]: row for row in roadmap.phase_view(root)["phases"]}
+    for phase in ("P1", "P2", "P3"):
+        assert rows[phase]["status"] == "passed"
+    assert rows["P4"]["status"] == "exited"
+    assert rows["P5"]["status"] == "exited"
+
+    exited = roadmap.phase_exit(root, approved_by="user")
+    assert exited["close_checklist"]["ok"] is True
+    closed = roadmap.close(root, ROADMAP, approved_by="user")
+    assert closed["closed"] is True
+
+
+def test_p6_checklist_accepts_explicit_passed_history_p1_p3(r2_env):
+    root, contract = r2_env
+    _drive_to_p6_active(root, contract)
+    _write_close_evidence(contract)
+    for phase in ("P1", "P2", "P3"):
+        _set_phase_history(contract, phase, "passed")
+
+    assert roadmap.phase_exit(root, approved_by="user")["close_checklist"]["ok"] is True
+    assert roadmap.close(root, ROADMAP, approved_by="user")["closed"] is True
+
+
+@pytest.mark.parametrize("phase", ["P1", "P2", "P3", "P4", "P5"])
+def test_p6_checklist_rejects_active_prior_phase(r2_env, phase):
+    root, contract = r2_env
+    _drive_to_p6_active(root, contract)
+    _set_phase_history(contract, phase, "active")
+    with pytest.raises(roadmap.RoadmapError, match=f"{phase} 仍为 active，未退出"):
+        roadmap.phase_exit(root, approved_by="user")
+
+
+def test_p6_checklist_rejects_missing_or_passed_p4_p5(r2_env):
+    """MFP-0083：只有 P1–P3 接受 passed；P4–P5 缺失/passed 仍拒绝。"""
+    root, contract = r2_env
+    _drive_to_p6_active(root, contract)
+
+    _strip_phase_history(contract, {"P4"})
+    with pytest.raises(roadmap.RoadmapError, match="P4 未记录 exited/empty 退出"):
+        roadmap.phase_exit(root, approved_by="user")
+
+    _set_phase_history(contract, "P4", "passed")
+    with pytest.raises(roadmap.RoadmapError, match="P4 仅为 passed"):
+        roadmap.phase_exit(root, approved_by="user")
+
+    _set_phase_history(contract, "P4", "exited")
+    _strip_phase_history(contract, {"P5"})
+    with pytest.raises(roadmap.RoadmapError, match="P5 未记录 exited/empty 退出"):
+        roadmap.phase_exit(root, approved_by="user")

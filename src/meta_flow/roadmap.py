@@ -1143,14 +1143,45 @@ def _merge_evidence_check(
     return result
 
 
+P6_PASSED_TERMINAL_PHASES = {"P1", "P2", "P3"}
+
+
 def _p6_prior_phase_errors(
     state: dict[str, Any], roadmap_id: str
 ) -> list[str]:
+    """P6 关闭前的 P1–P5 终态检查（MFP-0083）。
+
+    R2 过渡版本可能因 phase_history 只保留最近事件而看不到 P1–P3；
+    `mf phase show` 会把当前阶段之前的缺失历史推导为 `passed`。
+    关闭清单接受 P1–P3 的 `exited`/`passed`（含推导 passed），
+    P4–P5 仍必须记录 `exited`/`empty`；任何 `active` 记录仍拒绝。
+    """
     errors: list[str] = []
     history = _phase_history_index(state, roadmap_id)
+    current = str(state.get("phase") or "")
+    current_index = PHASES.index(current) if current in PHASES else -1
     for earlier in ("P1", "P2", "P3", "P4", "P5"):
         entry = history.get(earlier)
-        if not entry or str(entry.get("status") or "") != "exited":
+        index = PHASES.index(earlier)
+        passed = current_index >= 0 and index < current_index
+        if entry is None:
+            if earlier in P6_PASSED_TERMINAL_PHASES and passed:
+                continue
+            errors.append(f"{earlier} 未记录 exited/empty 退出")
+            continue
+        recorded = str(entry.get("status") or "")
+        if recorded == "exited":
+            continue
+        if recorded == "active":
+            errors.append(f"{earlier} 仍为 active，未退出")
+            continue
+        if earlier in P6_PASSED_TERMINAL_PHASES and passed:
+            continue
+        if passed:
+            errors.append(
+                f"{earlier} 仅为 passed，关闭清单要求 P4–P5 记录 exited/empty 退出"
+            )
+        else:
             errors.append(f"{earlier} 未记录 exited/empty 退出")
     return errors
 
