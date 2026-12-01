@@ -1,0 +1,15 @@
+id: BUG-0040
+kind: bug
+title: guard 无法解析含 ! 取反的 verify 命令，导致任务卡校验命令无法原样执行
+status: open
+source_mfp: MFP-ptm-team-0002
+source_project: ptm-team
+acceptance:
+- 含 ! 取反的只读 verify 命令可原样通过 hook。
+- 或提供 mf task verify <id> 之类受控通道直接执行任务卡 verify 并输出真实退出码。
+- 仍拒绝真正的越界写入/读取，不削弱边界。
+created_at: '2026-12-01T03:39:13.327794+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

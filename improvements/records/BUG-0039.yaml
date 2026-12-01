@@ -1,0 +1,15 @@
+id: BUG-0039
+kind: bug
+title: guard 拒绝写入 allowed_paths 为带尾斜杠目录（docs/）下的交付文件
+status: open
+source_mfp: MFP-ptm-team-0001
+source_project: ptm-team
+acceptance:
+- 任务 allowed_paths=["docs/"] 且 in_progress 时，Edit/Write/Bash 写 docs/README.md 应被允许
+- 写 allowed_paths 之外路径（其他子项目/契约库）仍被拒绝
+- 新增回归用例覆盖 allowed_paths 带尾斜杠、不带尾斜杠、文件条目、绝对路径四种形态
+created_at: '2026-12-01T03:39:13.195628+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

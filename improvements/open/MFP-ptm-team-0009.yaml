@@ -1,0 +1,90 @@
+id: MFP-ptm-team-0009
+title: MFP 粒度与合并规则：同类权限评估应合并为一个 MFP，不按角色/症状机械拆分
+status: accepted
+priority: must
+category: feature
+classification: change
+source:
+  project: ptm-team
+  role: user
+  created_by: user
+  created_at: '2026-11-30T07:11:21.786441+00:00'
+  mf_version: 1.2.3
+  platform: linux
+  agent: manager
+problem: 'MFP（改进包）缺少粒度判断与去重/合并规则。manager 在处理
+
+  “designer 与 manager 工具权限评估”时，第一反应是分别创建 MFP-0004（designer）
+
+  和 MFP-0005（manager），而用户要求应合并为一个 MFP。这说明当前流程没有明确：
+
+  - 什么情况下应新建 MFP；
+
+  - 什么情况下应扩展现有 MFP；
+
+  - 什么情况下应把多个角色/文件/症状合并为一个主题；
+
+  - 如何避免重复、碎片化 MFP。
+
+
+  这是典型的“第一反应错误”：明明一个 MFP 可以覆盖同一主题下的多个角色/对象，
+
+  却按角色机械拆成两个 MFP，增加维护、去重和跟踪成本。
+
+  '
+context:
+  scenario: '用户已要求登记 designer 工具权限评估（MFP-0004）；随后要求同时评估 manager 权限。
+
+    manager 第一反应是新建 MFP-0005，而不是扩展现有 MFP-0004。
+
+    用户指出应合并到一个 MFP，并要求把这个粒度判断问题也登记为 MFP 让 meta-flow 解决。
+
+    '
+  reproduction:
+  - 已有 MFP-0004（designer 工具权限评估）。
+  - manager 收到“manager 权限也需要评估”后创建 MFP-0005，而不是扩展现有 MFP-0004。
+  - 用户要求删除 MFP-0005，把 manager 纳入 MFP-0004，并登记本次粒度问题。
+  expected: "meta-flow 的 MFP 创建流程/skill/提示词应包含粒度与合并规则：\n1. 创建前先搜索现有 MFP；同一主题/同一机制/同一验收范围应扩展现有\
+    \ MFP，不新建。\n2. 拆分标准：不同根因、不同处理路径、不同负责人/验收范围时可拆；\n   同一根因/同一机制/同一验收主题不拆。\n3. 角色、文件、症状、触发点的差异不构成拆分理由；可在单个\
+    \ MFP 中用\n   “评估对象清单”或“影响面”覆盖多个角色/文件。\n4. 提交前做去重/合并检查；发现同类 MFP 时提示“扩展现有 MFP”或“合并”。\n\
+    5. 一个 MFP 可以覆盖多个角色/对象，只要它们共享同一改进主题和验收标准。\n"
+  actual: '当前 meta-flow 的 `mf improve new` 只要求标题，不检查现有 MFP 是否同类，也不提示
+
+    合并；提示词/skill 没有 MFP 粒度规则。manager 因此按角色机械拆成两个 MFP。
+
+    '
+  evidence:
+  - MFP-0004 先记录 designer 工具权限评估；随后 manager 创建 MFP-0005（manager 权限）， 用户要求删除并合并到 MFP-0004。
+  - 用户 2026-11-30 对话明确要求“不要记录新的 MFP，就记录在一个 MFP 中”。
+  affected:
+  - MFP 创建流程 / `mf improve new` / triage 流程
+  - manager 提示词与 skill
+  - MFP 去重、合并、验收标准
+acceptance:
+- meta-flow 的 MFP 创建流程/提示词包含粒度与合并规则，并能搜索现有 MFP。
+- 创建同类 MFP 时提示扩展现有 MFP 或合并，而不是默认新建。
+- 单个 MFP 可用“评估对象/影响面”覆盖多个角色或文件，不强制按角色拆分。
+- 回归案例：designer+manager 工具权限评估应为一个 MFP；不同根因的 bug 仍可拆分。
+- 规则文本可检查，避免“第一反应新建 MFP”的碎片化行为。
+testing_plan: '模拟已有“designer 权限评估”MFP 后再提交“manager 权限评估”，断言提示合并/扩展现有 MFP；
+
+  模拟两个不同根因的 bug，断言允许拆分；模拟同一主题多个文件/角色，断言单个 MFP 可覆盖；
+
+  检查 `mf improve new` 与提示词/skill 中的规则文本。
+
+  '
+rollback: 修改 mf improve 流程与 manager 提示词/skill；无数据迁移。
+privacy:
+  sanitized: true
+  removed: []
+source_record: CHG-0025
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-30T07:11:36.979160+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0009.yaml
+digest: sha256:4ff95e854893af9f8ce1a0cf44edb0bd3ac572d0bff825e5777988a51d8812b1

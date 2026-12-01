@@ -1,0 +1,17 @@
+id: BUG-0041
+kind: bug
+title: review 任务无法读取 review_scope 契约基线且 review-packet 对无 diff 的 document 任务生成失败
+status: open
+source_mfp: MFP-ptm-team-0003
+source_project: ptm-team
+acceptance:
+- 构造 review 任务，review.scope 含 ptm-contract architecture/specs 文件；reviewer 用 Read 与
+  mf context expand 均可读取，且 READ-LOG 有记录
+- review.scope 外契约基线仍拒绝读取，边界不削弱
+- 被评审 document 任务无 evidence/diff.patch 时，review-packet 可生成（空 diff + review.scope 产物）或给出明确的补证据指引，不直接失败
+- review-packet 生成成功后，reviewer 可核对被评审任务产物与验收
+created_at: '2026-12-01T03:39:13.455948+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

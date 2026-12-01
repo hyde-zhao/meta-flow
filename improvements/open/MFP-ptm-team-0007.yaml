@@ -1,0 +1,71 @@
+id: MFP-ptm-team-0007
+title: manager 角色启动策略：designer 只能用户手动拉起，worker 默认可自动拉起
+status: accepted
+priority: must
+category: feature
+classification: change
+source:
+  project: ptm-team
+  role: user
+  created_by: user
+  created_at: '2026-11-30T06:02:16.861889+00:00'
+  mf_version: 1.2.3
+  platform: linux
+  agent: manager
+problem: '当前 meta-flow 的 manager 角色没有区分 designer 与 worker 的启动策略：
+
+  manager 可能在没有用户显式指令时自动拉起 designer 会话执行 design 任务。
+
+  这与“设计过程必须由用户确认、designer 只能由用户手动拉起”的要求冲突。
+
+
+  worker 任务的期望不同：默认可由 manager 自动拉起；只有用户明确要求手动拉起时，
+
+  manager 才不自动拉起。
+
+  '
+context:
+  scenario: 'P4 阶段 manager 完成需求 triage 后创建设计任务，并自动启动 designer 会话执行该任务； 用户要求立即停止，并说明设计过程需要用户确认、designer
+    不允许自动拉起。
+
+    '
+  reproduction:
+  - manager 创建 kind=design 任务后，自动启动 designer 会话执行该任务。
+  - 用户要求停止后，manager 终止 designer 进程并释放任务。
+  expected: 'manager 默认不自动拉起 designer；designer 只能由用户在终端手动启动，或用户明确授权 manager 拉起。worker
+    任务默认可由 manager 自动拉起；只有用户明确要求手动拉起时， manager 不自动拉起。
+
+    '
+  actual: 'meta-flow 当前提示词/skill 没有该启动策略约束，manager 可以自动拉起 designer。
+
+    '
+  evidence:
+  - 用户 2026-11-30 对话要求停止自动拉起的 designer，并明确 designer 只能用户手动拉起。
+  affected:
+  - manager 提示词 / skill / 启动流程
+  - design 任务执行流程
+  - worker 任务默认自动拉起流程
+acceptance:
+- manager 提示词/skill 明确：designer 默认不自动拉起，只能用户手动启动或用户显式授权。
+- 对 design 任务，manager 不执行自动 spawn，需等待用户启动 designer 或明确授权。
+- worker 任务默认可由 manager 自动拉起；用户明确要求手动拉起时，manager 不自动拉起。
+- 文档/提示词中有可检查的规则文本，避免 designer/worker 启动策略歧义。
+testing_plan: '模拟 manager 创建 design 任务，断言不自动拉起 designer；模拟 worker 任务，断言默认可 自动拉起；模拟用户显式要求手动拉起，断言
+  manager 不自动拉起。检查提示词/skill 文本包含规则。
+
+  '
+rollback: 修改 manager skill/提示词；无数据迁移。
+privacy:
+  sanitized: true
+  removed: []
+source_record: CHG-0023
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-30T06:02:30.166964+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0007.yaml
+digest: sha256:f7b31f4b7c45447c2e9e64410483067146c79b32f9fb64621fee0808933e43eb

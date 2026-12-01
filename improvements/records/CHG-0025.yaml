@@ -1,0 +1,17 @@
+id: CHG-0025
+kind: change
+title: MFP 粒度与合并规则：同类权限评估应合并为一个 MFP，不按角色/症状机械拆分
+status: open
+source_mfp: MFP-ptm-team-0009
+source_project: ptm-team
+acceptance:
+- meta-flow 的 MFP 创建流程/提示词包含粒度与合并规则，并能搜索现有 MFP。
+- 创建同类 MFP 时提示扩展现有 MFP 或合并，而不是默认新建。
+- 单个 MFP 可用“评估对象/影响面”覆盖多个角色或文件，不强制按角色拆分。
+- 回归案例：designer+manager 工具权限评估应为一个 MFP；不同根因的 bug 仍可拆分。
+- 规则文本可检查，避免“第一反应新建 MFP”的碎片化行为。
+created_at: '2026-12-01T03:39:13.863796+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

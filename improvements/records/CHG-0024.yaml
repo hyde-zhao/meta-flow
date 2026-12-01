@@ -1,0 +1,20 @@
+id: CHG-0024
+kind: change
+title: designer 与 manager 角色工具权限全量评估：AskUserQuestion、Bash/Write 边界与缺失项
+status: open
+source_mfp: MFP-ptm-team-0008
+source_project: ptm-team
+acceptance:
+- 输出 designer 与 manager 两个角色的工具清单与逐项评估（用途、风险、边界、保留/移除/待补）。
+- designer 边界：只写 contract 设计区；不写子项目源码/需求/验收/发布；Bash 限定 mf 任务/只读验证。
+- manager 边界：只写 contract 管理文档；不写实现代码/设计正文/子项目源码/archive；Bash 限 mf 管理/验收命令与只读检查，不自动
+  push、不执行实现任务。
+- 明确 AskUserQuestion 的使用边界：designer 用于设计澄清，manager 用于需求/决策/验收确认；均不替代用户最终决策。
+- 对 Skill/Task/Agent/WebFetch/WebSearch 等未配置工具给出明确结论；若平台要求显式 Skill，则补入 tools。
+- 自动拉起策略：worker 默认可由 manager 自动拉起，designer 默认不自动拉起（MFP-0003）。
+- 评估结果与 guard/hook 规则一致，并有回归检查或模板更新。
+created_at: '2026-12-01T03:39:13.723937+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

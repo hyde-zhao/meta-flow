@@ -1,0 +1,107 @@
+id: MFP-ptm-team-0003
+title: review 任务无法读取 review_scope 契约基线且 review-packet 对无 diff 的 document 任务生成失败
+status: accepted
+priority: high
+category: bug
+classification: bug
+source:
+  project: ptm-team
+  role: worker
+  created_by: worker
+  created_at: '2026-11-30T10:15:49.534999+00:00'
+  mf_version: 1.2.3
+  platform: linux
+  agent: worker
+problem: '独立评审任务（kind=review，review.scope 指向 ptm-contract 的 architecture/specs 基线文件）中，
+
+  worker reviewer 无法通过 Read 或 mf context expand 读取 review_scope 内文件：guard 报
+
+  “不能直接 expand 契约基线”，Read 报“worker 只能读任务包/自己的 bundle、评审目标……”，
+
+  且 hook 状态显示 allowed=-。同时，被评审的 document 任务（R0-P4-T007）没有 evidence/diff.patch，
+
+  `mf task show <review-task> --review-packet` 直接失败，导致评审无法获得设计产物内容。
+
+  '
+context:
+  scenario: 'R0-P4-T008（kind=review，owner/executor=worker，reviews=R0-P4-T007）已 mf
+    task start。
+
+    TASK.yaml review.scope 列出 7 个文件：
+
+    architecture/ptm-tde/DESIGN-TDE-VIZ-FRONTEND-001.md、architecture/ptm-tde/DESIGN-TDE-VIZ-001.md、
+
+    architecture/DTP-R0-P4-001-ptm-tde-viz-frontend.md、specs/SPEC-TDE-VIZ-001.md、
+
+    specs/SPEC-MODULE-MATRIX.md、architecture/ptm-tde/mocks/ptm-tde-review-workbench.html、
+
+    architecture/ptm-tde/mocks/ptm-tde-topology-editor.html。
+
+    被评审任务 R0-P4-T007 为 manager 执行的 document 任务，status=submitted，evidence 目录不存在。
+
+    '
+  reproduction:
+  - 'mf task show R0-P4-T008 --review-packet → 退出码 1：“错误: 评审包缺少被评审任务 diff: /home/hyde/projects/ptm-team/ptm-contract/roadmap/R0/phases/P4/tasks/T007/evidence/diff.patch”'
+  - 'Read /home/hyde/projects/ptm-team/ptm-contract/architecture/ptm-tde/DESIGN-TDE-VIZ-FRONTEND-001.md
+    → PreToolUse hook：“Meta Flow 边界: worker 只能读任务包/自己的 bundle、评审目标或返工评审输出”，附 allowed=-'
+  - mf context expand /home/hyde/projects/ptm-team/ptm-contract/architecture/ptm-tde/DESIGN-TDE-VIZ-FRONTEND-001.md
+    --reason packet_missing → 退出码 1：“worker 只能展开自己的任务 bundle、评审任务的目标 bundle、返工任务的评审输出或任务包
+    must_read 契约基线；不能直接 expand 契约基线”
+  - mf context expand architecture/ptm-tde/DESIGN-TDE-VIZ-001.md --reason packet_missing（交付库
+    cwd）→ 同上
+  - mf context expand roadmap/R0/phases/P4/tasks/T007/handoff.md --reason packet_missing
+    → 成功（对照：目标 bundle 可读）
+  - mf task validate R0-P4-T008 → OK（任务卡本身合法，review.scope 已被解析）
+  - mf task show R0-P4-T007 --packet → 确认 T007 evidence 为空、deliverables 为空；review-packet
+    无法生成
+  expected: "1) review 任务的 review.scope 文件应被视为评审目标的一部分，允许 worker reviewer 用 Read 或\n\
+    \   mf context expand 只读访问（含 ptm-contract 契约基线），并写 READ-LOG；\n2) document/design\
+    \ 任务没有代码 diff 时，review-packet 不应硬失败；应生成空 diff 或附带\n   review.scope/交付产物快照，或给出可操作提示（要求\
+    \ manager 补 evidence）。\n"
+  actual: 'review.scope 未进入 guard 的 allowed 集合（allowed=-），契约基线路径一律拒绝；
+
+    review-packet 对缺 evidence/diff.patch 的 document 任务直接失败。两者叠加使独立评审
+
+    无法读取设计产物，只能 BLOCKED/NEEDS_REWORK。
+
+    '
+  evidence:
+  - 本文件 reproduction 中的命令与错误原文
+  - R0-P4-T008/TASK.yaml review.scope 7 项
+  - R0-P4-T007/TASK.yaml status=submitted、evidence=[]、deliverables=[]；process_paths
+    含 evidence/ 但目录不存在
+  - R0-P4-T008 review.md / review-handoff.md 记录的阻塞证据
+  affected:
+  - 所有 review 任务的 review_scope 若指向契约基线或交付库外文件，reviewer 不可读
+  - 所有 document/design 任务的评审：无 evidence/diff.patch 时 review-packet 不可生成
+  - R0-P4-T007 前端设计评审被阻塞，T008 无法完成内容级评审
+acceptance:
+- 构造 review 任务，review.scope 含 ptm-contract architecture/specs 文件；reviewer 用 Read 与
+  mf context expand 均可读取，且 READ-LOG 有记录
+- review.scope 外契约基线仍拒绝读取，边界不削弱
+- 被评审 document 任务无 evidence/diff.patch 时，review-packet 可生成（空 diff + review.scope 产物）或给出明确的补证据指引，不直接失败
+- review-packet 生成成功后，reviewer 可核对被评审任务产物与验收
+testing_plan: '构造两类测试：A) review 任务 + review.scope 指向 architecture/、specs/ 文件，断言 Read/expand
+  放行，
+
+  且 scope 外文件拒绝；B) document 任务无 evidence/diff.patch，断言 review-packet 成功或输出结构化
+
+  缺证据提示；C) 正常 code 任务带 diff.patch 的 review-packet 回归不退化。
+
+  '
+rollback: 仅调整 guard 的 review.scope 授权与 review-packet 生成逻辑；无数据迁移。
+privacy:
+  sanitized: true
+  removed: []
+source_record: BUG-0041
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+imported_from: /home/hyde/projects/ptm-team/ptm-team/.meta-flow/improvements/MFP-ptm-team-0003.yaml
+submitted_at: '2026-11-30T10:18:30.935358+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0003.yaml
+digest: sha256:1fe976c57a39d3ae34a81e1df129861e164d9dc17084b0bade62c949fddf8a42

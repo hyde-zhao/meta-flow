@@ -1,0 +1,73 @@
+id: MFP-ptm-team-0001
+title: guard 拒绝写入 allowed_paths 为带尾斜杠目录（docs/）下的交付文件
+status: submitted
+priority: critical
+category: bug
+classification: bug
+source:
+  project: ptm-team
+  role: worker
+  created_by: worker
+  created_at: '2026-11-30T05:39:35.048238+00:00'
+  mf_version: 1.2.3
+  platform: linux
+  agent: worker
+problem: 'worker 任务 allowed_paths 为目录条目 `docs/`（带尾斜杠）时，guard 的 PreToolUse 写边界检查
+
+  拒绝写该目录下任何已存在文件（docs/README.md），但同一文件的读取（Read/Grep）正常，
+
+  写 process_paths（任务 bundle 绝对路径）正常。任务 R0-P4-T001 因此无法完成 README 编辑，
+
+  该文件是任务唯一交付物变更。
+
+  '
+context:
+  scenario: 任务 R0-P4-T001（kind=document，allowed_paths=["docs/"]，allowed_paths_base=/home/hyde/projects/ptm-team/ptm-team）需要修改
+    docs/README.md；任务已 mf task start，status=in_progress。
+  reproduction:
+  - 'Edit 工具写 /home/hyde/projects/ptm-team/ptm-team/docs/README.md → PreToolUse hook:
+    "worker 写入不在当前任务 allowed_paths 内"'
+  - 'Bash: cd /home/hyde/projects/ptm-team/ptm-team && touch docs/README.md → hook:
+    "worker Bash 写入不在任务 allowed_paths 内: docs/README.md；allowed=docs/"'
+  - 'Bash: touch /home/hyde/projects/ptm-team/ptm-team/docs/README.md（绝对路径）→ 同样拒绝'
+  - 'Bash: cd docs && touch README.md → hook 报 "不在任务 allowed_paths 内: docs"'
+  - 'Bash: touch docs//README.md → 同样拒绝（路径已规范化）'
+  - Write 工具全量写 docs/README.md → 拒绝
+  - 对照 1：Read 工具读取 docs/README.md 成功
+  - 对照 2：Write /home/hyde/projects/ptm-team/ptm-contract/roadmap/R0/phases/P4/tasks/T001/evidence/.write-probe
+    成功（process_paths 绝对路径授权）
+  - 对照 3：Bash find docs -maxdepth 1 -type l -delete 成功（未被识别为写命令，删除 symlink 属任务要求）
+  expected: allowed_paths=["docs/"] 应允许写 docs/README.md（按目录前缀包含关系，或按 allowed_paths_base
+    拼接后比较）。
+  actual: guard 拒绝所有对 docs/README.md 的写入；错误消息 allowed=docs/、target=docs/README.md。疑似
+    allowed 条目尾斜杠未规范化，或相对/绝对路径拼接比较不一致，导致前缀匹配失败。
+  evidence:
+  - .meta-flow/improvements/MFP-ptm-team-0001.yaml（本文件）复现记录
+  - 'guard.py 判定入口为 pretool_decision(payload)；worker 读预算 65536B 且 mf context expand
+    不允许读工具安装目录（错误: 只能读取 contract 或当前交付库内文件），任务内无法合法查看源码确认细节'
+  - hook 拒绝消息原文见 reproduction 各条
+  affected:
+  - 所有 allowed_paths 含目录条目（尤其带尾斜杠）的 worker 任务无法写该目录下文件
+  - R0-P4-T001 阻塞，docs/README.md 无法修改
+acceptance:
+- 任务 allowed_paths=["docs/"] 且 in_progress 时，Edit/Write/Bash 写 docs/README.md 应被允许
+- 写 allowed_paths 之外路径（其他子项目/契约库）仍被拒绝
+- 新增回归用例覆盖 allowed_paths 带尾斜杠、不带尾斜杠、文件条目、绝对路径四种形态
+testing_plan: 构造 allowed_paths=["docs/"] 的测试任务，分别用 Edit/Write/touch 写 docs/README.md
+  与 docs 子路径断言放行；再写 docs 外路径断言拒绝；对 allowed_paths 不带尾斜杠（docs）做同样矩阵。
+rollback: 修复 guard 路径匹配逻辑；无数据迁移。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+imported_from: /home/hyde/projects/ptm-team/ptm-team/.meta-flow/improvements/MFP-ptm-team-0001.yaml
+submitted_at: '2026-11-30T05:44:30.385401+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0001.yaml
+digest: sha256:d448ab2fd17ba612864f70a3aa94970e0adae06b73d6320945796ab98b3ea25d

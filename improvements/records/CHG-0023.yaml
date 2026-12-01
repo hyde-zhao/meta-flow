@@ -1,0 +1,16 @@
+id: CHG-0023
+kind: change
+title: manager 角色启动策略：designer 只能用户手动拉起，worker 默认可自动拉起
+status: open
+source_mfp: MFP-ptm-team-0007
+source_project: ptm-team
+acceptance:
+- manager 提示词/skill 明确：designer 默认不自动拉起，只能用户手动启动或用户显式授权。
+- 对 design 任务，manager 不执行自动 spawn，需等待用户启动 designer 或明确授权。
+- worker 任务默认可由 manager 自动拉起；用户明确要求手动拉起时，manager 不自动拉起。
+- 文档/提示词中有可检查的规则文本，避免 designer/worker 启动策略歧义。
+created_at: '2026-12-01T03:39:13.584951+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

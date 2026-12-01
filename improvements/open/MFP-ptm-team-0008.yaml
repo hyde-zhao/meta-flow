@@ -1,0 +1,90 @@
+id: MFP-ptm-team-0008
+title: designer 与 manager 角色工具权限全量评估：AskUserQuestion、Bash/Write 边界与缺失项
+status: accepted
+priority: must
+category: template
+classification: change
+source:
+  project: ptm-team
+  role: user
+  created_by: user
+  created_at: '2026-11-30T07:07:13.999275+00:00'
+  mf_version: 1.2.3
+  platform: linux
+  agent: manager
+problem: "designer 与 manager 都是高权限角色，但权限性质不同：\n- designer 负责 contract 设计区，可写设计文档、执行\
+  \ Bash、与用户交互；\n- manager 负责项目管理、需求/路标/计划、任务编排与验收，也可写 contract 管理文档、\n  执行 Bash、与用户交互，并可拉起\
+  \ worker/designer。\n\n当前 meta-flow 没有对这两个角色的工具权限做逐项评估，只在启动策略层记录了\n“designer 不自动拉起”。用户要求：designer\
+  \ 的工具应配全，manager 的权限也需要评估，\n且两者合并记录在一个 MFP 中，对全部工具的权限是否合理进行评估，而不是只记录\n“需要 AskUserQuestion\
+  \ 问用户”。\n\n当前配置对比（2026-11-30）：\n- designer: Read, Write, Edit, MultiEdit, Grep,\
+  \ Glob, Bash, AskUserQuestion\n- manager: 同 designer\n- worker: Read, Write, Edit,\
+  \ MultiEdit, Grep, Glob, Bash（无 AskUserQuestion）\n- reviewer: Read, Grep, Glob,\
+  \ Bash（只读）\n- maintainer: Read, Write, Edit, MultiEdit, Grep, Glob, Bash\n"
+context:
+  scenario: 'manager 曾自动拉起 designer 执行设计任务；用户要求停止并强调设计过程需人工确认。
+
+    随后用户要求同时评估 designer 与 manager 的全量工具权限，并合并记录为一个 MFP。
+
+    '
+  reproduction:
+  - 对比 designer/manager/worker/reviewer/maintainer 的 agent tools 行。
+  - designer 与 manager 同权，均含 Bash/Write/AskUserQuestion；worker 无 AskUserQuestion。
+  - manager 通过 Bash 启动 claude 会话拉起 worker/designer，该能力未纳入工具权限模型。
+  expected: "designer 与 manager 的工具清单应分别逐项评估用途、风险、边界与是否保留，至少覆盖：\n\ndesigner：\n- Read：读\
+    \ contract 需求/设计/知识、子项目接口（只读）——保留；\n- Write/Edit/MultiEdit：写 contract 设计区与任务 bundle——保留，禁止写子项目源码/需求/验收/发布；\n\
+    - Grep/Glob：在允许范围内搜索——保留；\n- Bash：执行 mf task/只读验证——保留但高风险，需要 hook/guard 限定命令与写边界；\n\
+    - AskUserQuestion：设计澄清与用户确认——保留，不替代 manager 的需求/验收决策；\n- Skill：设计 skill 调用——确认平台是否默认注入；若未注入则应补；\n\
+    - Task/Agent：建议不允许 designer spawn 子 agent；\n- WebFetch/WebSearch：默认关闭，按需授权；\n\
+    - NotebookEdit/TodoWrite：按需，通常不需要。\n\nmanager：\n- Read：读 contract 热/暖区、任务/证据、知识；受\
+    \ 12 文件/128KB 预算与分层限制，\n  不读子项目源码、其他交付库、历史归档；\n- Write/Edit/MultiEdit：只写 contract\
+    \ 管理文档（需求/路标/计划/任务/验收/知识/政策）；\n  不写实现代码、设计正文、子项目源码、archive；\n- Grep/Glob：在 contract\
+    \ 允许范围内搜索，遵守预算与读边界；\n- Bash：执行 mf task/req/roadmap/verify/doctor/state、只读检查与验收证据；\n\
+    \  不读子项目源码、不写子项目、不执行实现任务、不自动 push、不直接操作 archive；\n- AskUserQuestion：需求澄清、D0/D1\
+    \ 决策、验收确认——保留；\n- Skill/Task/Agent：评估是否需要受控 spawn；自动拉起 worker 默认可行，designer 默认不自动拉起（MFP-0003）；\n\
+    - WebFetch/WebSearch：默认关闭，按需授权；\n- NotebookEdit/TodoWrite：通常不需要或按需。\n"
+  actual: 'designer 与 manager 当前同权（含 Bash/Write/AskUserQuestion），没有逐工具权限评估文档；
+
+    Bash 自动拉起角色未纳入工具权限模型；Write 的“管理文档 vs 实现/设计正文”边界依赖 guard，
+
+    未在角色模板中明确；archive 写权限由 hook 拒绝，但缺少统一说明。
+
+    '
+  evidence:
+  - ptm-contract/.claude/agents/designer.md 第 4 行 tools。
+  - .claude/agents/manager.md 第 4 行 tools。
+  - ptm-team/.claude/agents/worker.md、reviewer.md 与 .claude/agents/maintainer.md 的
+    tools 行对比。
+  - 用户 2026-11-30 对话要求评估 designer 与 manager 的全部工具权限。
+  affected:
+  - designer 与 manager agent 模板与 tools 配置
+  - guard/hook 的读写命令边界
+  - worker/designer 自动拉起机制
+  - 验收与证据采集流程
+acceptance:
+- 输出 designer 与 manager 两个角色的工具清单与逐项评估（用途、风险、边界、保留/移除/待补）。
+- designer 边界：只写 contract 设计区；不写子项目源码/需求/验收/发布；Bash 限定 mf 任务/只读验证。
+- manager 边界：只写 contract 管理文档；不写实现代码/设计正文/子项目源码/archive；Bash 限 mf 管理/验收命令与只读检查，不自动
+  push、不执行实现任务。
+- 明确 AskUserQuestion 的使用边界：designer 用于设计澄清，manager 用于需求/决策/验收确认；均不替代用户最终决策。
+- 对 Skill/Task/Agent/WebFetch/WebSearch 等未配置工具给出明确结论；若平台要求显式 Skill，则补入 tools。
+- 自动拉起策略：worker 默认可由 manager 自动拉起，designer 默认不自动拉起（MFP-0003）。
+- 评估结果与 guard/hook 规则一致，并有回归检查或模板更新。
+testing_plan: "分别模拟 designer 与 manager：\n- designer：设计区写通过、子项目写拒绝；Bash mf task/只读验证通过，越界写/推送/删除拒绝；\n\
+  \  AskUserQuestion 可用；Skill 调用（若平台需要）通过；Task/Web 未授权不可用。\n- manager：contract 管理文档写通过，子项目源码/设计正文/archive\
+  \ 写拒绝；Bash mf 管理/验收命令通过，\n  读子项目源码、越界写、push 拒绝；AskUserQuestion 可用；自动拉起 worker 受控通过，\n\
+  \  designer 默认不自动拉起。\n对 worker/reviewer 做同样对比，确保职责与权限不越界。\n"
+rollback: 修改 designer/manager agent 模板与 tools 行、guard 规则；无数据迁移。
+privacy:
+  sanitized: true
+  removed: []
+source_record: CHG-0024
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-30T07:09:57.191567+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0008.yaml
+digest: sha256:47ebb2c11ae7ef0808cfc66264ad73a6321d03fb5b3a6ef845115f482d8fd512

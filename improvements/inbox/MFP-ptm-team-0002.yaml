@@ -1,0 +1,66 @@
+id: MFP-ptm-team-0002
+title: guard 无法解析含 ! 取反的 verify 命令，导致任务卡校验命令无法原样执行
+status: submitted
+priority: should
+category: bug
+classification: bug
+source:
+  project: ptm-team
+  role: worker
+  created_by: worker
+  created_at: '2026-11-30T05:43:15.792984+00:00'
+  mf_version: 1.2.3
+  platform: linux
+  agent: worker
+problem: '任务卡 verify 命令包含 shell 取反 `!`（以及与 `&&`/`;`/`$?` 组合的复合校验）时，
+
+  Meta Flow PreToolUse hook 以“无法安全解析 shell 路径（变量/命令替换/嵌套 shell），保守拒绝”
+
+  直接拒绝执行，worker 无法原样运行任务卡定义的 verify 命令，只能拆成等价两段分步执行并手工判断合取结果。
+
+  '
+context:
+  scenario: R0-P4-T002（kind=document，allowed_paths=["docs/README.md"]）任务卡 verify 为
+    `git diff --name-only | grep -qx 'docs/README.md' && ! grep -qE '\]\((design|product|features)/'
+    docs/README.md`； 任务已 mf task start，status=in_progress，文件修改已完成。
+  reproduction:
+  - 'Bash: cd /home/hyde/projects/ptm-team/ptm-team && git diff --name-only | grep
+    -qx ''docs/README.md'' && ! grep -qE ''\]\((design|product|features)/'' docs/README.md;
+    echo "verify_rc=$?" → PreToolUse hook 拒绝（无法安全解析 shell 路径）'
+  - 'Bash: cd /home/hyde/projects/ptm-team/ptm-team && grep -nE ''\]\((design|product|features)/''
+    docs/README.md; echo "grep_rc=$?" → 同样被 hook 拒绝（含 $?）'
+  - 拆分 1：git diff --name-only | grep -qx 'docs/README.md' → 退出码 0，通过
+  - 拆分 2：Grep 工具 pattern \]\((design|product|features)/ path docs/README.md → No matches（等价于
+    ! grep -q 为真）
+  expected: 任务卡 verify 命令应可原样执行；hook 应允许 ! 取反、&& 合取、; 分隔、$? 等常见只读校验写法，或提供受控的 verify
+    执行通道（如 mf task verify <id>）。
+  actual: hook 统一报“无法安全解析 shell 路径（变量/命令替换/嵌套 shell），保守拒绝”，无 verify 专用白名单通道，任务卡 verify
+    无法一键复现。
+  evidence:
+  - PreToolUse hook 拒绝原文见 reproduction 前两条。
+  - 拆分后两段等价的只读校验均通过，结果记录在 R0-P4-T002 dev-record.md 的自验证据。
+  affected:
+  - 所有 verify 含 ! / $? / 复合管道的任务无法一键自验，只能等价拆分。
+  - 自验过程与任务卡 verify 不完全一致，增加评审核对成本。
+acceptance:
+- 含 ! 取反的只读 verify 命令可原样通过 hook。
+- 或提供 mf task verify <id> 之类受控通道直接执行任务卡 verify 并输出真实退出码。
+- 仍拒绝真正的越界写入/读取，不削弱边界。
+testing_plan: 构造 verify 含 !、&&、;、$? 的测试任务，断言只读校验放行；再构造混入写路径/敏感路径的 verify，断言拒绝；确保新增放行规则不扩大
+  allowed_paths 写边界。
+rollback: 调整 hook 的命令解析/白名单逻辑；无数据迁移。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+imported_from: /home/hyde/projects/ptm-team/ptm-team/.meta-flow/improvements/MFP-ptm-team-0002.yaml
+submitted_at: '2026-11-30T05:44:30.505727+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0002.yaml
+digest: sha256:4f2771c042dd1392098cf0d19524b2b58aeb3f526a954464f3e5ea2c0218cda9
