@@ -1,0 +1,32 @@
+id: CHG-0007
+kind: change
+title: meta-flow 项目 manager/maintainer 与生产项目 maintainer 的职责/权限边界及 MFP 跨项目移动登记（含 quant-lab
+  越界事件）
+status: open
+source_mfp: MFP-quant-lab-0013
+source_project: quant-lab
+acceptance:
+- 'A1: 落盘 maintainer/manager 职责与权限矩阵，至少覆盖：项目范围、可写对象、跨项目动作条件、禁止代行事项、角色切换授权来源；更新 agent/skill/standards
+  文档。'
+- 'A2: maintainer 为生产项目服务时默认绑定该项目 workspace/contract；写 meta-flow 自身工作区或源码必须显式指定目标项目并独立授权，不得沿用生产项目上下文隐式推断。'
+- 'A3: mf upgrade / mf install / mf workspace link 等跨项目写命令输出明确目标项目、dry-run 计划和 ledger；无显式目标/授权时
+  BLOCKED，不静默写入。'
+- 'A4: manager 不得自升级 maintainer；maintainer 不得代 manager 做需求、验收、发布决策；角色锚点记录来源与目标项目可审计。'
+- 'A5: 增加负向测试：quant-lab 上下文中对 meta-flow 工作区执行 upgrade/install/link 被阻断或要求显式授权；角色文档与
+  CLI 行为一致。'
+- 'A6: 与 MFP-0010 统一复审 role/scope guard，避免角色绕过与跨项目越界；补充用户手册/迁移说明。'
+- 'A7: 明确区分三类角色及 MFP 所有权：meta-flow 项目 manager、meta-flow 项目 maintainer、生产项目 meta-flow
+  maintainer；落盘职责/权限/禁止项矩阵。'
+- 'A8: 任一跨项目 MFP 移动（submit/import/archive/update/sync）必须登记 mover_role、来源项目、MFP ID、动作、目标项目/目录、状态、时间、去重键；ledger/state
+  可审计，禁止静默移动。'
+- 'A9: 生产项目 maintainer 只能 submit/sync 本项目 MFP 并登记；不得归档到 meta-flow 源码或移动其他项目 MFP。meta-flow
+  项目 maintainer/manager 可 import/archive 其他项目 MFP，但必须登记来源/消费且不得改写验收标准。'
+- 'A10: import/archive 共享消费标记、幂等且不重复；archive index 状态由生命周期原生推导；sync 无需手工改 index；与
+  MFP-quant-lab-0014 合并验收。'
+- 'A11: 现有 inbox/open/closed/archive 重复提供一次性 reconciliation（dry-run、冲突报告、可回滚），不丢 MFP
+  内容/验收标准。'
+created_at: '2026-12-01T01:24:36.001423+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

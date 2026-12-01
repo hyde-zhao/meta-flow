@@ -1,0 +1,21 @@
+id: BUG-0016
+kind: bug
+title: mf dev improve import 与 archive 未共享消费标记/去重：同一 inbox MFP 重复进入 source open 与
+  archive
+status: open
+source_mfp: MFP-quant-lab-0014
+source_project: quant-lab
+acceptance:
+- 'A1: import 与 archive 共享已消费标记（如 imported_at/imported_to/archived_at 或 inbox state），重复
+  import/archive 幂等；同一 MFP 不得跨 inbox/open/closed/archive 重复。'
+- 'A2: archive 遇到已存在 MFP 时按明确规则跳过/更新/移动，并输出冲突报告；不得静默复制。'
+- 'A3: archive index 状态由 MFP 生命周期原生推导；mf improve sync 正确输出 resolved/accepted-not-resolved/in_implementation/submitted，无需手工改
+  index。'
+- 'A4: 统一 improvements/README.md、maintainer skill、USER-MANUAL、standards 的目录/流程说明；补充
+  import→archive、archive→import、重复执行与 sync 的回归测试。'
+- 'A5: 对现有重复记录提供一次性 reconciliation 方案（dry-run、冲突报告、可回滚），不丢 MFP 内容/验收标准。'
+created_at: '2026-12-01T01:24:36.068289+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null
