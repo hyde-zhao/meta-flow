@@ -1,6 +1,6 @@
 id: MFP-quant-lab-0006
 title: mf task start 只允许 worker/designer，manager owner 的 verify/document 任务无法启动
-status: accepted
+status: verified
 priority: should
 category: cli
 classification: bug
@@ -54,12 +54,17 @@ resolution:
   version: 1.2.2
   commit: bba4e5b
   tests:
-  - tests/test_manager_review_flow.py（9 项：manager 全链路/负向矩阵/ready 取消/decision/ownership/state rebuild）
+  - tests/test_manager_review_flow.py（9 项：manager 全链路/负向矩阵/ready 取消/decision/ownership/state
+    rebuild）
   - 全量 pytest：498 passed, 1 xfailed；ruff check 通过
-  - 契约副本全链路：R2-P4-T002 start→submit→accept PASS_WITH_RISK → R2-P4-T001 accept；mf state rebuild 对账 OK
+  - 契约副本全链路：R2-P4-T002 start→submit→accept PASS_WITH_RISK → R2-P4-T001 accept；mf state
+    rebuild 对账 OK
   verified_by: null
-  verified_at: null
-  note: 1.2.2 发布：manager 可 start/submit 自己拥有的 review/verify/document/decision 任务（实现/设计任务仍 worker/designer-only）；manager 只验收独立 worker 评审，worker/designer 不得冒充 manager；ready 自持卡可 reject/withdraw 取消（review 置 cancelled 并解除目标评审门）；自动生成 review 卡 ownership 与 reviewer_role 一致；新增 kind=decision（默认 manager）。commit bba4e5b；main 已 push；tag v1.2.2 待用户终端 push；已由 workspace 源码仓 mf dev install。
+  verified_at: '2026-11-30T12:30:44.040260+00:00'
+  note: 1.2.2 已修复 manager 自持 review/verify/document/decision 任务 start/submit；实现/设计任务仍
+    worker/designer-only；ready 自持卡可 reject/withdraw；review 卡 ownership 与 reviewer_role
+    一致；kind=decision 默认 manager。commit bba4e5b；全量 pytest 498 passed/1 xfailed；ruff
+    通过；state rebuild 对账 OK。
 submitted_at: '2026-11-28T12:59:40.880720+00:00'
 inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-lab/MFP-quant-lab-0006.yaml
 digest: sha256:418343f2c7ef74e07b054135bf4a53927a8ab996861997a725bdcb93a539e0e5

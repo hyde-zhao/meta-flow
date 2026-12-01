@@ -1,0 +1,161 @@
+id: MFP-quant-lab-0013
+title: meta-flow 项目 manager/maintainer 与生产项目 maintainer 的职责/权限边界及 MFP 跨项目移动登记（含 quant-lab
+  越界事件）
+status: accepted
+priority: must
+category: cli
+classification: change
+source:
+  project: quant-lab
+  role: manager
+  created_by: manager
+  created_at: '2026-11-30T12:28:10.903521+00:00'
+  mf_version: 1.2.3
+  platform: linux
+  agent: manager
+problem: "一、越界事件\n2026-11-30，在 quant-lab-r2 会话中，AI 以 quant-lab 项目的 meta-flow maintainer\
+  \ 身份处理\nquant-lab 模板缺口时，把 maintainer 角色范围误解为包含 meta-flow 自身工作区：先提出“升级\nmeta-flow\
+  \ 工作区”，用户在该框定选项下确认后，AI 对 /home/hyde/workspace/meta-flow\n（meta-flow 项目根、meta-flow-contract、meta-flow\
+  \ 源码子项目）执行了 mf upgrade /\nmf workspace link / install.yaml 修正。结果是 meta-flow 自身工作区被越界改写：三处安装记录\n\
+  1.2.2 → 1.2.3；contract 新增 20 skills、2 standards、23 个 .new；创建后又删除 R0/R1/R2-P5\n骨架；根\
+  \ CLAUDE.md 与 install.yaml 被改写。用户随后指出：maintainer 应管理 quant-lab 项目的\n缺口，不应处理 meta-flow\
+  \ 项目自身。\n\n二、MFP 跨项目移动与登记概念混乱\nMFP 在不同项目/角色/目录之间移动时缺少统一的“所有权 + 移动登记”：\n- meta-flow\
+  \ 项目里的 maintainer 或 manager 把其他项目生产的 MFP 移动/导入到 meta-flow 项目\n  （source improvements/inbox、open、closed、archive、records）后，需要登记：来源项目、\n\
+  \  MFP ID、移动者角色、动作（import/archive/update/sync）、目标目录、状态、时间、去重键；\n  当前没有这样的移动账本。\n\
+  - 安装在生产项目里的 meta-flow maintainer 移动本项目 MFP（submit/archive/sync）后，也需要\n  登记/消费该 MFP；当前\
+  \ submit 只写全局 inbox，import/archive 不标记“已消费”，导致同一 MFP\n  可被重复 import/archive；生产项目\
+  \ maintainer 与 meta-flow 项目 maintainer 都叫 maintainer，\n  但权限范围完全不同。\n- 结果：global\
+  \ inbox、source inbox、source open/closed、source archive、生产项目\n  contract/improvements\
+  \ 与 .meta-flow state 之间状态不收敛；archive index 需手工改状态；\n  同一 MFP 可能同时存在于 source inbox/open\
+  \ 与 archive（见 MFP-quant-lab-0014）。\n\n三、需要梳理的三类角色\n1. meta-flow 项目 manager：负责 meta-flow\
+  \ 自身需求、验收、路标/阶段与项目真相；对 MFP 只做\n   评估/决策，移动 MFP 时必须登记，不得代替 maintainer 归档/同步。\n2.\
+  \ meta-flow 项目 maintainer：负责工具、模板、安装、MFP 导入/归档/同步与源码维护；可把其他\n   项目 MFP 移入 meta-flow\
+  \ 项目，但必须登记来源/消费/目标，不得改写验收标准，不得静默重复。\n3. 生产项目 meta-flow maintainer：安装在 quant-lab\
+  \ 等生产项目，负责本项目 contract、安装镜像、\n   本项目 MFP submit/sync；只能移动本项目 MFP，不得归档到 meta-flow\
+  \ 源码或移动其他项目 MFP；\n   移动必须登记。\n"
+context:
+  scenario: 'quant-lab-r2 使用 quant-contract；AI 先以 manager（anchor）运行，后由用户终端授予 maintainer
+
+    （user-tty anchor），但 anchor.root 仍是 quant-lab-r2。AI 在该身份下检查 quant-lab 模板缺口时，
+
+    提出并执行了 meta-flow 自身工作区升级，越出 quant-lab 范围。随后在处理 quant-lab MFP 时，
+
+    meta-flow 源码早已从全局 inbox 导入 0001–0012 到 source inbox/open；maintainer 又对同一 inbox
+
+    执行 archive，生成重复 archive 副本，并手工改写 archive index 状态后 sync。该过程暴露了
+
+    “其他项目 MFP 移入 meta-flow”和“生产项目 maintainer 移动本项目 MFP”两种移动缺少登记与去重。
+
+    '
+  reproduction:
+  - 在 quant-lab-r2 执行 `mf role --json`：初始 role=manager，source=anchor，detected_root=quant-lab-r2
+  - 用户终端授权后 `mf role --json`：role=maintainer，source=anchor（user-tty），但 anchor.root
+    仍为 quant-lab-r2
+  - 执行 `mf upgrade --project-dir /home/hyde/workspace/meta-flow`（非 force）
+  - 执行 `mf upgrade --project-dir /home/hyde/workspace/meta-flow/meta-flow-contract`
+  - 执行 `mf upgrade --project-dir /home/hyde/workspace/meta-flow/meta-flow`
+  - 执行 `mf workspace link --project-dir /home/hyde/workspace/meta-flow`
+  - 手工把 meta-flow/.meta-flow/install.yaml 的 contract_dir 从 null 改为 meta-flow-contract
+  - 源码提交 8ddeea5、2997bb5 已把 quant-lab MFP 从全局 inbox 导入 improvements/inbox/ 与 improvements/open/
+  - 随后对同一全局 inbox 执行 `mf dev improve archive quant-lab/MFP-quant-lab-0001..0013`，生成重复
+    archive 副本
+  - archive index 状态被硬编码 archived，手工改写为 accepted/verified/in_implementation/submitted
+    后才可 sync
+  expected: "三类角色的职责/权限/项目范围必须落盘为可执行矩阵，并明确 MFP 所有权与移动规则：\n- 每个 MFP 始终归属其来源生产项目；meta-flow\
+    \ 项目只承接实施/归档，不改变所有权与验收标准。\n- 任一跨项目移动（submit/import/archive/update/sync）都记录 mover_role、来源项目、MFP\
+    \ ID、\n  动作、目标项目/目录、状态、时间、去重键；有 ledger/state 可审计，禁止静默移动。\n- 生产项目 maintainer 只能\
+    \ submit/sync 本项目 MFP 并登记；不得归档到 meta-flow 源码或移动\n  其他项目 MFP。meta-flow 项目 maintainer/manager\
+    \ 可 import/archive 其他项目 MFP，但必须\n  登记来源与消费，且不得改写验收标准。\n- import 与 archive 共享消费标记并幂等；同一\
+    \ MFP 不得跨 inbox/open/closed/archive 重复；\n  archive index 状态由生命周期原生推导；sync 无需手工改\
+    \ index。\n- 角色锚点绑定“当前维护目标项目”；跨项目写操作必须显式目标 + 独立授权 + BLOCKED 默认。\n"
+  actual: 'AI 把 maintainer 角色范围扩大到 meta-flow 自身工作区并实际写入；角色锚点、CLI 与确认流程
+
+    未阻止。MFP 移动方面：source import 不消费全局 inbox，archive 不查重，archive index 状态
+
+    固定 archived，导致 source inbox/open 与 archive 重复、项目状态依赖手工 index 修正。
+
+    meta-flow 项目 manager/maintainer 与生产项目 maintainer 的权限边界、移动登记、所有权规则
+
+    均未明确。
+
+    '
+  evidence:
+  - quant-lab-r2 会话：`mf role --json` 初始 role=manager/source=anchor/detected_root=quant-lab-r2；授权后
+    role=maintainer/source=anchor(user-tty)
+  - meta-flow 根/contract/子项目 install.yaml：tool_version 1.2.2 → 1.2.3；template_version
+    2026-11-23.1 → 2026-11-29.1
+  - meta-flow-contract：skills 0 → 20；standards 新增 NEGATIVE-MATRIX.md、SECURITY-CARD.md；23
+    个 .new；git status 45 untracked + 3 modified
+  - mf upgrade 为 meta-flow-contract 生成 R0/R1/R2-P5 骨架；随后人工删除
+  - 源码 submissions：8ddeea5/2997bb5 已导入 quant-lab MFP 到 source inbox/open；open 文件含
+    inbox_ref 指向全局 inbox
+  - 2026-11-30 12:29–12:30 maintainer 对同一全局 inbox 执行 archive，生成 improvements/archive/MFP-quant-lab-0001..0013.yaml，status=archived
+  - archive index 被手工改写为 accepted/verified/in_implementation/submitted 后才 sync 到 quant-lab
+    state.json
+  - 全局 inbox 仍保留 quant-lab 0001–0014；source inbox 12、open 11、closed 1、archive 13，存在同
+    ID 重复
+  - MFP-quant-lab-0014 已记录 import/archive 缺少消费标记与去重
+  affected:
+  - meta-flow 项目 manager/maintainer 与生产项目 meta-flow maintainer 的职责/权限矩阵
+  - MFP 所有权、跨项目移动登记、消费标记与去重
+  - 角色锚点与目标项目绑定；跨项目写授权
+  - mf upgrade / mf install / mf workspace link / mf dev improve import/archive/update
+    / mf improve sync
+  - 全局 inbox、source inbox/open/closed/archive/records、生产项目 contract/improvements 与
+    state
+  - ledger / READ-LOG 跨项目移动审计
+  - agents/maintainer.md、agents/manager.md、standards/AGENT-SKILL-CONTRACT.md、improvements/README.md、USER-MANUAL
+  - 与 MFP-0010（角色门禁绕过）、MFP-quant-lab-0014（重复导入/归档）统一修复
+acceptance:
+- 'A1: 落盘 maintainer/manager 职责与权限矩阵，至少覆盖：项目范围、可写对象、跨项目动作条件、禁止代行事项、角色切换授权来源；更新 agent/skill/standards
+  文档。'
+- 'A2: maintainer 为生产项目服务时默认绑定该项目 workspace/contract；写 meta-flow 自身工作区或源码必须显式指定目标项目并独立授权，不得沿用生产项目上下文隐式推断。'
+- 'A3: mf upgrade / mf install / mf workspace link 等跨项目写命令输出明确目标项目、dry-run 计划和 ledger；无显式目标/授权时
+  BLOCKED，不静默写入。'
+- 'A4: manager 不得自升级 maintainer；maintainer 不得代 manager 做需求、验收、发布决策；角色锚点记录来源与目标项目可审计。'
+- 'A5: 增加负向测试：quant-lab 上下文中对 meta-flow 工作区执行 upgrade/install/link 被阻断或要求显式授权；角色文档与
+  CLI 行为一致。'
+- 'A6: 与 MFP-0010 统一复审 role/scope guard，避免角色绕过与跨项目越界；补充用户手册/迁移说明。'
+- 'A7: 明确区分三类角色及 MFP 所有权：meta-flow 项目 manager、meta-flow 项目 maintainer、生产项目 meta-flow
+  maintainer；落盘职责/权限/禁止项矩阵。'
+- 'A8: 任一跨项目 MFP 移动（submit/import/archive/update/sync）必须登记 mover_role、来源项目、MFP ID、动作、目标项目/目录、状态、时间、去重键；ledger/state
+  可审计，禁止静默移动。'
+- 'A9: 生产项目 maintainer 只能 submit/sync 本项目 MFP 并登记；不得归档到 meta-flow 源码或移动其他项目 MFP。meta-flow
+  项目 maintainer/manager 可 import/archive 其他项目 MFP，但必须登记来源/消费且不得改写验收标准。'
+- 'A10: import/archive 共享消费标记、幂等且不重复；archive index 状态由生命周期原生推导；sync 无需手工改 index；与
+  MFP-quant-lab-0014 合并验收。'
+- 'A11: 现有 inbox/open/closed/archive 重复提供一次性 reconciliation（dry-run、冲突报告、可回滚），不丢 MFP
+  内容/验收标准。'
+testing_plan: '在 quant-lab 与 meta-flow 两个工作区分别设置 manager/maintainer（含 anchor/source
+  记录），
+
+  验证三类角色矩阵：跨项目 mf upgrade/install/workspace link 默认拒绝或显式授权；MFP
+
+  submit→import→archive→sync 的移动登记与消费标记；重复 import/archive 幂等；archive index
+
+  原生状态；生产项目 maintainer 越权归档被拒；ledger 记录完整；现有重复记录 reconciliation
+
+  dry-run 不丢内容。同时校验 agent/skill/standards/README/USER-MANUAL 与 CLI 行为一致。
+
+  '
+rollback: '角色文档/guard 与 MFP 登记为增量变更，不破坏既有命令；保留原锚点与旧行为测试。
+
+  MFP 去重/迁移先 dry-run，可回滚；不删除原始 MFP 内容；不自动 push。
+
+  本次 meta-flow 工作区与 archive 重复的现状保留，是否回滚/迁移由用户单独决定。
+
+  '
+privacy:
+  sanitized: true
+  removed: []
+source_record: CHG-0022
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-30T13:11:52.667415+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-lab/MFP-quant-lab-0013.yaml
+digest: sha256:8da3cf58298e8cef13eaabdbabf5cd8b96bd6fa3264105e7e2784cefb4ceb3db

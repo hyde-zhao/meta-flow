@@ -1,7 +1,7 @@
 id: BUG-0009
 kind: bug
 title: mf task start 只允许 worker/designer，manager owner 的 verify/document 任务无法启动
-status: open
+status: done
 source_mfp: MFP-quant-lab-0006
 source_project: quant-lab
 acceptance:
@@ -15,8 +15,13 @@ resolution:
   version: 1.2.2
   commit: bba4e5b
   tests:
-  - tests/test_manager_review_flow.py（9 项：manager 全链路/负向矩阵/ready 取消/decision/ownership/state rebuild）
+  - tests/test_manager_review_flow.py（9 项：manager 全链路/负向矩阵/ready 取消/decision/ownership/state
+    rebuild）
   - 全量 pytest：498 passed, 1 xfailed；ruff check 通过
-  - 契约副本全链路：R2-P4-T002 start→submit→accept PASS_WITH_RISK → R2-P4-T001 accept；mf state rebuild 对账 OK
+  - 契约副本全链路：R2-P4-T002 start→submit→accept PASS_WITH_RISK → R2-P4-T001 accept；mf state
+    rebuild 对账 OK
   base_commit: 0dea354
-  note: 1.2.2 发布：manager 可 start/submit 自己拥有的 review/verify/document/decision 任务（实现/设计任务仍 worker/designer-only）；manager 只验收独立 worker 评审，worker/designer 不得冒充 manager；ready 自持卡可 reject/withdraw 取消（review 置 cancelled 并解除目标评审门）；自动生成 review 卡 ownership 与 reviewer_role 一致；新增 kind=decision（默认 manager）。commit bba4e5b；main 已 push；tag v1.2.2 待用户终端 push；已由 workspace 源码仓 mf dev install。
+  note: 1.2.2 已修复 manager 自持 review/verify/document/decision 任务 start/submit；实现/设计任务仍
+    worker/designer-only；ready 自持卡可 reject/withdraw；review 卡 ownership 与 reviewer_role
+    一致；kind=decision 默认 manager。commit bba4e5b；全量 pytest 498 passed/1 xfailed；ruff
+    通过；state rebuild 对账 OK。
