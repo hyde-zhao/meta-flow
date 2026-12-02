@@ -1,6 +1,6 @@
 # Meta Flow 用户手册
 
-> 适用版本：meta-flow **1.3.0**（V1/R3 1.3.x）。R2 1.2.x、R1 1.1.x 与 R0 1.0.x 为历史版本，仅作迁移参考。
+> 适用版本：meta-flow **1.3.1**（V1/R3 1.3.x）。R2 1.2.x、R1 1.1.x 与 R0 1.0.x 为历史版本，仅作迁移参考。
 > 本手册描述 R3 的 P1–P6 发布列车、角色职责/流程可用性治理与信息流/任务流程；具体参数以 `mf <命令> --help` 为准。
 
 ## 目录
@@ -17,7 +17,7 @@
 
 ### 0.1 版本规则
 
-- 版本公式：`x.y.z = V.R.patch`。当前 **V1/R3 = 1.3.x（工具版本 1.3.0）**；
+- 版本公式：`x.y.z = V.R.patch`。当前 **V1/R3 = 1.3.x（工具版本 1.3.1）**；
   V1/R2 = 1.2.x（已发布，历史）；V1/R1 = 1.1.x（已关闭，历史）；V1/R0 = 1.0.x（已关闭，历史）。
 - 版本单一来源：`pyproject.toml`、源码 `__version__`、`delivery.yaml`、
   `RELEASE-NOTES.md` 与发布清单 `release/RELEASE-<version>.yaml` 必须一致；
@@ -27,7 +27,24 @@
 - 每个 R 的生命周期固定为 P1–P6；P3 首发 `x.y.0`，P4/P5 维护 `x.y.z`，
   P6 关闭。R2+ 不再使用 `flow_profile`。
 
-### 0.2 1.3.0 变化摘要
+### 0.2 1.3.1 变化摘要
+
+1.3.1（V1/R3 P4）主题是**上下文与文档冗余治理**（REQ-0030；SP-06 W1–W3）：
+
+- **后台监视与派发**：`mf task heartbeat` / `mf task watch`（`heartbeat.json`、
+  `watch-report.json`/`stuck-report.md`、退出码 0/2/3/4/5/6、默认 notify-only）；
+  会话边界与后台派发卡模板 `templates/DISPATCH-CARD.md`。
+- **派发**：P4/P5 单子项目轻量任务 `spec_lite`；`mf task create --spec-lite`；
+  `mf design list/show/accept` 对 P4/P5 DP-lite 兜底。
+- **上下文与证据**：任务包 >64KB 大文件入口索引；`mf context expand`
+  分段/READ-LOG；packet/review-packet 瘦身；证据组织 warning；review_scope 继承。
+- **输出与文档**：角色“工具输出与命令速查”与输出压缩规范；新增 READ-POLICY/
+  TOOL-OUTPUT/HEARTBEAT-WATCH/MAINTENANCE 1.3.1 专题文档；修正 1.3.0 草稿工作项
+  计数（F3）与 heartbeat state 文档（F6）。
+- **残余风险**（发布门确认）：W4 独立验证 PASS_WITH_RISK，F1/F2 由发布门确认；
+  1.3.0 已接受风险（BUG-0026/0019/0020 等）不变。
+
+### 0.3 1.3.0 变化摘要
 
 1.3.0（V1/R3）是 R3 首发，主题是**角色职责与流程可用性治理**：
 
@@ -46,7 +63,7 @@
 - **残余风险**（发布门确认）：BUG-0026（R4）、BUG-0019/0020（R4）、F5/F7/F9、
   T014 R1–R4；REQ-0014/0022 保留长远目标。
 
-### 0.3 1.2.0 变化摘要
+### 0.4 1.2.0 变化摘要
 
 1.2.0（V1/R2）是 R2 首发，主题是**R 版本发布列车 P1–P6 + 工作项交付管线（WIDP）**：
 
@@ -58,7 +75,7 @@
 - WIDP：WI→RP→DTP→DP/SPM→SP→IT；DP/TASK 模板新增 `spec_packages`/
   `spec_package`/`spec_acceptance` 字段。
 
-### 0.4 1.1.0 变化摘要（历史）
+### 0.5 1.1.0 变化摘要（历史）
 
 1.1.0 不是 1.0.x 的补丁，而是 R1 流程与工具的整体换代：
 
@@ -76,7 +93,7 @@
   submit→inbox→import 有负例回归。
 - **范围调整**：DSH/试点验证移出 R1，不随 1.1.0 交付。
 
-### 0.5 阅读路径
+### 0.6 阅读路径
 
 | 角色 | 建议顺序 |
 |---|---|
@@ -741,6 +758,15 @@ mf task start R1-P1-T001 --owner worker-1
 mf task submit R1-P1-T001 --handoff <bundle>/handoff.md
 mf task prompt R1-P1-T001
 
+# P4/P5 轻量任务：spec_package 为空时用 --spec-lite（P2/P3 仍必须 accepted SP）
+mf task create --title "P4 轻量任务" --delivery backend --spec-lite spec-lite.yaml \
+  --allowed-path "src/**" --acceptance "测试通过"
+
+# worker 心跳与 manager 后台监控（1.3.1）
+mf task heartbeat R3-P4-T001 --state working --step "实现 X" --last-tool Bash
+mf task watch R3-P4-T001 --timeout 1800 --stale 300 --interval 10
+mf task watch R3-P4-T001 --timeout 600 --stale 120 --stop-on-stuck --json
+
 # 独立评审（review 任务，未参与实现）
 mf task show R1-P1-T002 --review-packet
 mf task start R1-P1-T002 --owner reviewer-2
@@ -770,12 +796,26 @@ mf task accept R1-P1-T001 --verdict PASS
 **任务包与上下文**：
 
 - 任务包按 effort（XS/S/M/L/XL）分配预算，并预置 allowed_paths 前缀的代码入口清单；
-  超预算用 `mf context expand <path> --reason packet_missing` 分段读取或拆分任务。
+  `## Code entry index` 对 >64KB 文件追加 Top 入口（Python 顶层 class/def、
+  Markdown 1–3 级标题，行号+字节偏移；最多 5 个文件×12 入口）。
+  超预算用 `mf context expand <path> --reason packet_missing` 分段读取或拆分任务；
+  单段 >256KB、非法区间、非 UTF-8 边界拒绝；`.impl-wt` 路径一律 fail-closed。
+  详见 `docs/READ-POLICY-1.3.1.md`。
 - worker 可受控 `mf context show/expand` 活动任务 bundle、评审目标、allowed_paths 与
   任务包 must_read 契约基线（TASK.yaml/REQ/SPEC/标准/BUG/MFP，写 READ-LOG）；
   非 must_read 仍拒绝。
-- review 任务可读 `review_scope` 内任意大小文件；`review_scope` 外仍拒绝。
-- 评审包按 `reviews` 目标嵌入被评审任务的 dev-record/handoff/diff；证据缺失显式报错。
+- review 任务可读 `review_scope` 内任意大小文件；start 时自动继承目标任务的
+  allowed_paths（记录 `scope_inherited_from`），guard 只认当前会话最新 in_progress
+  任务；`review_scope` 外仍拒绝。
+- 评审包按 `reviews` 目标嵌入被评审任务的摘要/关键 hunk/证据索引；证据缺失显式报错；
+  超预算输出 `## Truncation notice`，用 `mf context expand --reason packet_missing`
+  只读补读。
+- **心跳与后台监视（1.3.1）**：worker 在 start 后、长命令前后、异常时与 submit 前
+  `mf task heartbeat <task> --state ...`（working 默认/waiting/long_tool/blocked/
+  error/done；仅 in_progress 且 lease 有效可写）；manager 用
+  `mf task watch <task> --timeout/--stale/--interval`，默认 notify-only，
+  `--stop-on-stuck` 只停止 heartbeat.session_id 匹配的 background agent；
+  报告与退出码见 `docs/HEARTBEAT-WATCH-1.3.1.md`。
 
 **状态与流转**：
 
@@ -835,7 +875,9 @@ mf maintainer authorize-external --action 'git push' --reason '发布前推送' 
 ```
 
 - `mf context expand` 分段读取并写 READ-LOG；`2>&1`/`2>/dev/null` 不再误判写入；
-  超段/非法区间/超 `--max-bytes` 拒绝。
+  超段/非法区间/超 `--max-bytes` 拒绝；任务包对 >64KB 文件提供入口索引（行号/字节
+  偏移），先索引后分段；`.impl-wt` 路径 fail-closed（即使 allowed_paths 显式包含）。
+  详见 `docs/READ-POLICY-1.3.1.md`。
 - guard 覆盖 Read/Write/Edit/Grep/Glob/Bash；拒绝信息含角色/当前任务/lease/
   allowed_paths 与合法通道；allow/deny 持久化，可用 `mf context log` 查询。
 - **archive 默认 deny**：用户 TTY `mf archive authorize` 生成短时 grant
@@ -930,6 +972,13 @@ mf bug show BUG-0001 --packet
 - **安全卡**：`mf verify security-card --path <SECURITY-CARD.md>` 校验信任边界/
   攻击者能力/可证明 fail_closed/不可防残余/风险接受人；活跃任务 fail-closed，
   历史任务 warning，design 豁免。
+- **工具输出压缩（1.3.1）**：pytest 用 `-q` 并只回传摘要/失败断言/尾部；git 先
+  `--stat/--name-only`；grep 限定路径并带 `-n`；Bash 只回传退出码、关键行与证据
+  路径，全量日志写 evidence。禁止把全量输出复制进对话/dev-record/handoff。
+  统计口径与 W4 对比方法见 `docs/TOOL-OUTPUT-1.3.1.md`。
+- **1.3.1 专题文档**：读取策略 `docs/READ-POLICY-1.3.1.md`、输出压缩
+  `docs/TOOL-OUTPUT-1.3.1.md`、心跳/监视 `docs/HEARTBEAT-WATCH-1.3.1.md`、
+  维护/派发 `docs/MAINTENANCE-1.3.1.md`。
 
 ### 4.8 发布、branch-aware 与归档
 
@@ -1050,8 +1099,8 @@ mf maintainer authorize-external --action '<动作>' --reason '<原因>'
 | 安装/工作区 | `mf bootstrap`、`mf install`、`mf uninstall`、`mf upgrade`、`mf workspace init/attach/add-project/link/sync/status` |
 | 角色/上下文 | `mf role`、`mf context show/expand/log/policy`、`mf hook pretool/session-start` |
 | 规划 | `mf req add/list/show/update/trace/validate`、`mf roadmap show/plan/close/sizing/classify/branch`、`mf phase show/enter/review/exit` |
-| 设计/工作包 | `mf design create/accept`、`mf work create/task/start/decision/verify/accept/list/show` |
-| 任务/评审 | `mf task create/list/show/validate/start/submit/accept/reject/prompt/rework/withdraw`、`mf task graph/plan/next/release/summary`、`mf task review dispatch` |
+| 设计/工作包 | `mf design create/list/show/accept`、`mf work create/task/start/decision/verify/accept/list/show` |
+| 任务/评审 | `mf task create/list/show/validate/start/submit/accept/reject/prompt/rework/withdraw/heartbeat/watch`、`mf task graph/plan/next/release/summary`、`mf task review dispatch` |
 | 文档/技能 | `mf docs check/summary`、`mf skill list/show/validate`、`mf doctor [docs|process]` |
 | 验证/发布 | `mf verify record/list/show/index`、`mf release freeze/check/list/show` |
 | MFP/BUG | `mf improve new/triage/validate/submit/sync`、`mf dev improve import/list/update/archive`、`mf bug add/list/show --packet/update/fix/verify/close/escalate/audit` |

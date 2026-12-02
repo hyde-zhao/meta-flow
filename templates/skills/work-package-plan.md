@@ -25,12 +25,14 @@ budget: 按 manager 预算
 6. 决策用 `mf work decision`（问题/影响/选项/建议/级别/owner），阻塞工作包。
 7. 默认不按任务生成 review 任务；工作包完成做子项目最终验证，再 `mf work accept`。
 8. 必要独立验证场景：安全/角色/guard/权限、跨子项目接口/E2E、用户可见/UAT、高风险不可逆、manager/designer 判定必要。
+9. 派发独立 CLI 会话时写后台派发卡（`templates/DISPATCH-CARD.md`），记录 spawn_state/fallback；`submitted` 是唯一完成信号，done/stopped 未提交 → BLOCKED/fallback；用 `mf task watch` 默认 notify-only 有界监视。
 
 ## 门禁
 
 - 工作包必须有 DP/SPEC/SP 引用、allowed_paths、预算、验收；未 accepted SP 不得派发 IT。
 - 设计未验收/PG 未确认不得建实现工作包；空阶段不得建任务。
 - P2 冻结 SPM 后新增/变更 SP 需 CHG 重新基线。
+- 派发/监视不自动回调；停止卡死会话仅用 `mf task watch --stop-on-stuck`。
 
 ## 失败/升级
 

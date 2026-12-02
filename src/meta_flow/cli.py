@@ -28,6 +28,7 @@ from . import (
     skills,
     state,
     verify,
+    widp,
     work,
 )
 from .global_store import (
@@ -60,11 +61,13 @@ from .install import (
     upgrade_project,
 )
 from .task import (
+    HEARTBEAT_STATES,
     TaskError,
     accept_task,
     create_task,
     dispatch_review,
     graph,
+    heartbeat_task,
     list_tasks,
     load_task,
     next_tasks,
@@ -78,6 +81,7 @@ from .task import (
     submit_task,
     summary_text,
     validate_task,
+    watch_task,
     withdraw_task,
 )
 from .task import (
@@ -249,7 +253,14 @@ def _enforce_role(args: argparse.Namespace) -> None:
                 return
         raise WorkspaceError("workspace 命令只允许 manager", 3)
     if command == "task":
-        worker_actions = {"list", "show", "prompt", "validate"}
+        worker_actions = {
+            "list",
+            "show",
+            "prompt",
+            "validate",
+            "heartbeat",
+            "watch",
+        }
         manager_actions = {"create", "accept", "reject", "release", "graph", "plan", "next", "summary"}
         if action in {"start", "submit"}:
             # BUG-0009 A1：manager 可 start/submit 自己拥有的
@@ -1245,6 +1256,21 @@ def _load_security_arg(raw: str | None) -> dict[str, Any] | None:
     if not isinstance(data, dict):
         raise TaskError("--security 顶层必须是映射")
     return data
+def _load_spec_lite_arg(raw: str | None) -> dict[str, Any] | None:
+    """加载 --spec-lite：YAML 或 JSON 文件路径或内联内容（P4 与 P5 轻量 IT）。"""
+    if not raw:
+        return None
+    candidate = Path(raw).expanduser()
+    text = candidate.read_text(encoding="utf-8") if candidate.is_file() else raw
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise TaskError(f"--spec-lite 不是合法 YAML 或 JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise TaskError(
+            "--spec-lite 顶层必须是映射（scope、interfaces、acceptance、dependencies）"
+        )
+    return data
 
 
 def _cmd_task_create(args: argparse.Namespace) -> int:
@@ -1282,6 +1308,7 @@ def _cmd_task_create(args: argparse.Namespace) -> int:
         module=getattr(args, "module", None),
         spec_ids=getattr(args, "spec_id", None) or [],
         spec_package=getattr(args, "spec_package", None),
+        spec_lite=_load_spec_lite_arg(getattr(args, "spec_lite", None)),
         evidence=getattr(args, "evidence", None) or [],
         owner_role=getattr(args, "owner_role", None),
         executor_role=getattr(args, "executor_role", None),
@@ -1390,6 +1417,67 @@ def _cmd_task_start(args: argparse.Namespace) -> int:
     data = start_task(args.project_dir, args.task_id, owner=args.owner)
     print(f"{data['id']} -> {data['status']} (next={data['next_owner']})")
     return 0
+
+
+def _cmd_task_heartbeat(args: argparse.Namespace) -> int:
+    _worker_task_scope(args)
+    _, current = load_task(args.project_dir, args.task_id)
+    _ensure_worker_scope(args, current)
+    data = heartbeat_task(
+        args.project_dir,
+        args.task_id,
+        state=args.state,
+        step=args.step,
+        last_tool=args.last_tool,
+        note=args.note,
+        session_id=args.session_id,
+    )
+    if args.json:
+        _print_json(data)
+    else:
+        print(
+            f"{data['task']} heartbeat state={data['state']} "
+            f"session={data['session_id']} at={data['at']}"
+        )
+    return 0
+
+
+def _cmd_task_watch(args: argparse.Namespace) -> int:
+    _worker_task_scope(args)
+    _, current = load_task(args.project_dir, args.task_id)
+    _ensure_worker_scope(args, current)
+    data = watch_task(
+        args.project_dir,
+        args.task_id,
+        timeout=args.timeout,
+        stale=args.stale,
+        interval=args.interval,
+        stop_on_stuck=args.stop_on_stuck,
+        session_id=args.session_id,
+    )
+    if args.json:
+        _print_json(data)
+    else:
+        print(
+            f"{data['task']} watch: status={data.get('task_status')} "
+            f"classification={data.get('classification')} exit={data.get('exit_code')}"
+        )
+        print(f"原因: {data.get('reason')}")
+        heartbeat_age = data.get("heartbeat_age_seconds")
+        session = data.get("session") or {}
+        agent = data.get("agent") or {}
+        print(
+            f"heartbeat: age={heartbeat_age}s state={(data.get('heartbeat') or {}).get('state')} "
+            f"session_jsonl={session.get('path') or '-'} "
+            f"agent={(agent.get('state') or agent.get('status')) or '-'}"
+        )
+        if data.get("report_path"):
+            print(f"watch-report: {data['report_path']}")
+        if data.get("stuck_report_path"):
+            print(f"stuck-report: {data['stuck_report_path']}")
+        if data.get("stop") is not None:
+            print(f"stop-on-stuck: {data['stop']}")
+    return int(data.get("exit_code") or 0)
 
 
 def _cmd_task_submit(args: argparse.Namespace) -> int:
@@ -3121,6 +3209,143 @@ def _cmd_design_create(args: argparse.Namespace) -> int:
     return 0
 
 
+def _design_current_roadmap(contract: Path) -> str:
+    return str(state.read_current(contract).get("roadmap") or "")
+
+
+def _dp_lite_actor_violation(
+    contract: Path,
+    meta: dict[str, Any],
+    *,
+    actor_role: str,
+    actor_delivery: str | None,
+) -> str | None:
+    """worker 访问 DP-lite 的隔离错误；允许访问时返回 None（与 design 过滤语义一致）。"""
+    if actor_role != "worker":
+        return None
+    current = _design_current_roadmap(contract)
+    if current and str(meta.get("roadmap") or "") != current:
+        return f"版本隔离：worker 只能查看当前路标 {current} 的设计包"
+    subprojects = [str(item) for item in meta.get("subprojects") or []]
+    if actor_delivery and subprojects and actor_delivery not in subprojects:
+        return f"worker 只能查看包含本子项目 {actor_delivery} 的设计包"
+    return None
+
+
+def _dp_lite_actor_guard(
+    contract: Path,
+    meta: dict[str, Any],
+    *,
+    actor_role: str,
+    actor_delivery: str | None,
+) -> None:
+    message = _dp_lite_actor_violation(
+        contract, meta, actor_role=actor_role, actor_delivery=actor_delivery
+    )
+    if message is not None:
+        raise design.DesignError(message, 3)
+
+
+def _design_dp_lite_items(
+    contract: Path,
+    *,
+    status: str | None = None,
+    actor_role: str = "manager",
+    actor_delivery: str | None = None,
+    filter_actor: bool = False,
+) -> list[dict[str, Any]]:
+    current = _design_current_roadmap(contract)
+    items: list[dict[str, Any]] = []
+    for path, meta in widp.dp_lite_meta_list(contract, current):
+        if status and meta.get("status") != status:
+            continue
+        if filter_actor:
+            if (
+                _dp_lite_actor_violation(
+                    contract,
+                    meta,
+                    actor_role=actor_role,
+                    actor_delivery=actor_delivery,
+                )
+                is not None
+            ):
+                continue
+        else:
+            _dp_lite_actor_guard(
+                contract, meta, actor_role=actor_role, actor_delivery=actor_delivery
+            )
+        item = dict(meta)
+        item.pop("_body", None)
+        item["_path"] = str(path)
+        items.append(item)
+    return items
+
+
+def _accept_dp_lite(
+    contract: Path,
+    path: Path,
+    meta: dict[str, Any],
+    *,
+    verdict: str,
+    note: str | None,
+    spec_status: dict[str, str] | None,
+    actor_role: str,
+) -> dict[str, Any]:
+    if actor_role != "manager":
+        raise design.DesignError("只有 manager 可以验收设计包", 3)
+    if verdict not in design.DESIGN_VERDICTS:
+        allowed = " 或 ".join(design.DESIGN_VERDICTS)
+        raise design.DesignError("verdict 必须是 " + allowed)
+    body = str(meta.pop("_body", ""))
+    if spec_status:
+        packages = {str(item.get("id")): item for item in widp.spec_packages(meta)}
+        for sp_id, status in spec_status.items():
+            if sp_id not in packages:
+                raise design.DesignError(f"设计包 {meta.get('id')} 不存在 SP: {sp_id}")
+            if status not in widp.SP_STATUSES:
+                allowed = " 或 ".join(widp.SP_STATUSES)
+                raise design.DesignError(
+                    f"SP {sp_id} status 非法: {status}（允许 {allowed}）"
+                )
+            packages[sp_id]["status"] = status
+    if verdict in {"PASS", "PASS_WITH_RISK"}:
+        sp_errors = widp.validate_spec_packages(meta)
+        if sp_errors:
+            raise design.DesignError(
+                "设计包 SPM 不完整，不能验收: " + "；".join(sp_errors)
+            )
+    now = datetime.now(UTC).isoformat()
+    meta["status"] = "accepted" if verdict in {"PASS", "PASS_WITH_RISK"} else "rejected"
+    meta["acceptance"] = {
+        "verdict": verdict,
+        "note": note,
+        "accepted_by": actor_role,
+        "accepted_at": now,
+    }
+    meta["manager_verdict"] = verdict
+    meta["spec_acceptance"] = {
+        "mode": "manual",
+        "accepted_by": actor_role,
+        "accepted_at": now,
+        "note": note,
+    }
+    meta["updated_at"] = now
+    design.update_design_meta(path, meta, body)
+    state.ledger_append(
+        contract,
+        {
+            "event": "design.accepted",
+            "design": meta.get("id"),
+            "verdict": verdict,
+            "accepted_by": actor_role,
+            "spec_status": dict(spec_status or {}),
+            "source": "dp_lite",
+        },
+    )
+    meta["_path"] = str(path)
+    return meta
+
+
 def _cmd_design_accept(args: argparse.Namespace) -> int:
     spec_status: dict[str, str] = {}
     for item in getattr(args, "sp_status", None) or []:
@@ -3130,14 +3355,33 @@ def _cmd_design_accept(args: argparse.Namespace) -> int:
             )
         sp_id, status = item.split("=", 1)
         spec_status[sp_id.strip()] = status.strip()
-    data = design.accept_design(
-        args.project_dir,
-        args.dp_id,
-        verdict=args.verdict,
-        note=args.note,
-        spec_status=spec_status or None,
-        actor_role=_effective_role(args)[0],
-    )
+    contract = resolve_contract(args.project_dir)
+    try:
+        design.find_design(args.project_dir, args.dp_id)
+        found = None
+    except design.DesignError:
+        found = widp.find_dp_lite(
+            contract, _design_current_roadmap(contract), args.dp_id
+        )
+    if found is not None:
+        data = _accept_dp_lite(
+            contract,
+            found[0],
+            found[1],
+            verdict=args.verdict,
+            note=args.note,
+            spec_status=spec_status or None,
+            actor_role=_effective_role(args)[0],
+        )
+    else:
+        data = design.accept_design(
+            args.project_dir,
+            args.dp_id,
+            verdict=args.verdict,
+            note=args.note,
+            spec_status=spec_status or None,
+            actor_role=_effective_role(args)[0],
+        )
     print(f"{data['id']} -> {data['status']} (verdict={args.verdict})")
     return 0
 
@@ -3147,6 +3391,17 @@ def _cmd_design_list(args: argparse.Namespace) -> int:
     items = design.list_designs(
         args.project_dir, status=args.status, actor_role=role, actor_delivery=delivery
     )
+    contract = resolve_contract(args.project_dir)
+    existing = {str(item.get("id")) for item in items}
+    for item in _design_dp_lite_items(
+        contract,
+        status=args.status,
+        actor_role=role,
+        actor_delivery=delivery,
+        filter_actor=True,
+    ):
+        if str(item.get("id")) not in existing:
+            items.append(item)
     if args.json:
         _print_json(items)
         return 0
@@ -3160,10 +3415,23 @@ def _cmd_design_list(args: argparse.Namespace) -> int:
 
 def _cmd_design_show(args: argparse.Namespace) -> int:
     role, delivery = _work_actor(args)
-    path, meta = design.find_design(
-        args.project_dir, args.dp_id, actor_role=role, actor_delivery=delivery
-    )
+    try:
+        path, meta = design.find_design(
+            args.project_dir, args.dp_id, actor_role=role, actor_delivery=delivery
+        )
+    except design.DesignError:
+        contract = resolve_contract(args.project_dir)
+        found = widp.find_dp_lite(
+            contract, _design_current_roadmap(contract), args.dp_id
+        )
+        if found is None:
+            raise
+        path, meta = found
+        _dp_lite_actor_guard(
+            contract, meta, actor_role=role, actor_delivery=delivery
+        )
     if args.json:
+        meta = dict(meta)
         meta.pop("_body", None)
         _print_json(meta)
     else:
@@ -3413,6 +3681,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--spec-package",
         help="WIDP IT 引用的 accepted SP（如 SP-01；未 accepted SP 拒绝派发）",
     )
+    task_create.add_argument(
+        "--spec-lite",
+        help="P4 与 P5 单子项目轻量 IT 的任务内规格 YAML 或 JSON 文件路径或内联内容"
+        "（spec_package: null 时使用；scope、interfaces、acceptance、dependencies）",
+    )
     task_create.add_argument("--evidence", action="append", help="证据路径（机器字段）")
     task_create.add_argument("--no-review", action="store_true", help="不自动创建 review 任务")
     task_create.set_defaults(func=_cmd_task_create)
@@ -3448,6 +3721,44 @@ def build_parser() -> argparse.ArgumentParser:
     task_start.add_argument("--project-dir", default=".")
     task_start.add_argument("--owner", help="worker 身份；也可设置 MF_WORKER_ID")
     task_start.set_defaults(func=_cmd_task_start)
+
+    task_heartbeat = task_sub.add_parser(
+        "heartbeat", help="写任务 heartbeat.json（in_progress 且 lease 有效）"
+    )
+    task_heartbeat.add_argument("task_id")
+    task_heartbeat.add_argument("--project-dir", default=".")
+    task_heartbeat.add_argument(
+        "--state",
+        choices=list(HEARTBEAT_STATES),
+        default="working",
+        help="working|waiting|long_tool|blocked|error|done",
+    )
+    task_heartbeat.add_argument("--step", help="当前步骤（人读）")
+    task_heartbeat.add_argument("--last-tool", help="最近工具/命令类别")
+    task_heartbeat.add_argument("--note", help="补充说明")
+    task_heartbeat.add_argument("--session-id", help="默认读 CLAUDE_CODE_SESSION_ID")
+    task_heartbeat.add_argument("--json", action="store_true")
+    task_heartbeat.set_defaults(func=_cmd_task_heartbeat)
+
+    task_watch = task_sub.add_parser(
+        "watch",
+        help="有界轮询任务/heartbeat/claude agents/session JSONL；默认 notify-only",
+    )
+    task_watch.add_argument("task_id")
+    task_watch.add_argument("--project-dir", default=".")
+    task_watch.add_argument("--timeout", type=int, default=900, help="总超时秒数（默认 900）")
+    task_watch.add_argument(
+        "--stale", type=int, default=300, help="heartbeat 过期阈值秒数（默认 300）"
+    )
+    task_watch.add_argument("--interval", type=int, default=10, help="轮询间隔秒数（默认 10）")
+    task_watch.add_argument("--session-id", help="显式指定被监视会话 id")
+    task_watch.add_argument(
+        "--stop-on-stuck",
+        action="store_true",
+        help="判定 stuck 时停止匹配的 background agent（默认 notify-only）",
+    )
+    task_watch.add_argument("--json", action="store_true")
+    task_watch.set_defaults(func=_cmd_task_watch)
 
     task_rework = task_sub.add_parser(
         "rework", help="开始 review NEEDS_REWORK 的返工（记录 review/整改项/lease）"

@@ -7,8 +7,8 @@ import yaml
 
 from meta_flow.global_store import bootstrap
 from meta_flow.improve import (
-    ImproveError,
     MFP_GRANULARITY_RULES,
+    ImproveError,
     dedup_check,
     import_improvement,
     list_improvements,

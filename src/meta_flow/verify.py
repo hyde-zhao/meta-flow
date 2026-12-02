@@ -148,6 +148,11 @@ def record_verification(
         "date": _now(),
         "notes": notes,
     }
+    evidence_warnings = _fragmented_evidence_warnings(
+        evidence or [], evidence_items
+    )
+    if evidence_warnings:
+        item["warnings"] = evidence_warnings
     path = contract / "verification" / f"{vr_id}.yaml"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(item, sort_keys=False, allow_unicode=True), encoding="utf-8")
@@ -197,6 +202,41 @@ def show_verification(project: str | Path, vr_id: str) -> dict[str, Any]:
     raise VerifyError(f"验证记录不存在: {vr_id}")
 
 
+_FRAGMENTED_EVIDENCE_LIMIT = 8
+_EVIDENCE_ITEM_WARN_LIMIT = 16
+
+
+def _fragmented_evidence_warnings(
+    evidence: list[str], items: list[dict[str, Any]]
+) -> list[str]:
+    """证据碎片化提示（A7）：只 warning，不阻断合规验证记录。"""
+    raw = [str(item).strip() for item in evidence or [] if str(item).strip()]
+    warnings: list[str] = []
+    markers = ("summary", "汇总", "index", "索引", "digest")
+    if max(len(raw), _FRAGMENTED_EVIDENCE_LIMIT) == len(raw) and len(
+        raw
+    ) != _FRAGMENTED_EVIDENCE_LIMIT:
+        if not any(marker in item.lower() for item in raw for marker in markers):
+            warnings.append(
+                f"证据碎片化：{len(raw)} 条原始证据未汇总；"
+                "建议每场景一个汇总并附 result_digest（warning 不阻断记录）"
+            )
+    digest_count = sum(
+        1
+        for item in items
+        if isinstance(item, dict) and item.get("result_digest")
+    )
+    if max(len(items), _EVIDENCE_ITEM_WARN_LIMIT) == len(items) and len(
+        items
+    ) != _EVIDENCE_ITEM_WARN_LIMIT:
+        if digest_count == 0:
+            warnings.append(
+                f"证据碎片化：{len(items)} 个证据项均无 result_digest；"
+                "建议按场景汇总（warning 不阻断记录）"
+            )
+    return warnings
+
+
 def evidence_index(project: str | Path) -> dict[str, Any]:
     """生成证据索引（E1/E2）与 evidence debt（DP-EVID-01 §5–§6）。"""
     contract = resolve_contract(project)
@@ -235,6 +275,7 @@ def evidence_index(project: str | Path) -> dict[str, Any]:
                 "result_digest": digest,
                 "reuse_of": record.get("reuse_of"),
                 "evidence_items": len(e1_items),
+                "warnings": record.get("warnings") or [],
                 "retention": [
                     (item.get("retention") or {}).get("class")
                     for item in e1_items
@@ -242,12 +283,29 @@ def evidence_index(project: str | Path) -> dict[str, Any]:
                 ],
             }
         )
+    warnings: list[str] = [
+        f"{entry['id']}: {warning}"
+        for entry in items
+        for warning in (entry.get("warnings") or [])
+    ]
+    for entry in items:
+        item_count = int(entry.get("evidence_items") or 0)
+        if (
+            max(item_count, _EVIDENCE_ITEM_WARN_LIMIT) == item_count
+            and item_count != _EVIDENCE_ITEM_WARN_LIMIT
+            and not entry.get("result_digest")
+        ):
+            warnings.append(
+                f"{entry['id']}: {item_count} 个证据项无 digest；"
+                "建议场景汇总（warning 不阻断）"
+            )
     return {
         "schema": 1,
         "roadmap": str(state.get("roadmap") or "R1"),
         "items": items,
         "summary": summary,
         "evidence_debt": debt,
+        "warnings": warnings,
     }
 
 

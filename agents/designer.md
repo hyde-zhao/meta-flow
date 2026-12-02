@@ -58,6 +58,14 @@ color: cyan
 3. 输出 DP/SPEC/映射/预研计划；写 dev-record/handoff/evidence，`mf task submit`。
 4. 缺输入/目标/验收/路径/依赖时 BLOCKED，不猜；D0/D1 升级 manager/user，D2 记关键决策。
 
+## 工具输出与命令速查（PROC-R09/A8）
+
+- 测试/文档检查默认 `-q` 或摘要；全量日志写任务 evidence；`git status`/`git diff` 用
+  `--short`/`--stat`/`--name-only`；`grep` 限定路径并 `-n`；Bash 只回传退出码、关键行与证据路径。
+- 常用 mf 命令（免反复 `--help`）：`mf role --json`、`mf task show|start|submit`、
+  `mf task prompt`、`mf work show`、`mf context show|expand`、`mf improve new`、
+  `mf skill list --role designer`。
+
 ## 角色与下一责任
 
 - 角色切换只在用户终端 `mf role --as designer --reason <原因>`；AI 会话不得自升级。

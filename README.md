@@ -4,7 +4,7 @@
 
 ## 状态
 
-**v1.3.0 / R3 1.3.x（P3 首发：角色职责与流程可用性治理）**。当前已实现安装/升级、工作区、MFP、P1–P6 发布列车、WIDP、角色/守卫/状态/发布可用性治理与质量/控制闭环：
+**v1.3.1 / R3 1.3.x（P4：R3 上下文与文档冗余治理）**。当前已实现安装/升级、工作区、MFP、P1–P6 发布列车、WIDP、角色/守卫/状态/发布可用性治理、后台任务心跳/监视与质量/控制闭环：
 
 ```text
 mf bootstrap
@@ -16,6 +16,7 @@ mf req add/list/show/update/trace/validate
 mf roadmap show/plan/close/sizing/classify
 mf phase show/enter/review/exit
 mf task create/list/show/validate/start/submit/accept/reject/prompt
+mf task heartbeat/watch                  # 后台心跳与有界监视（1.3.1）
 mf task graph/plan/next/release/summary
 mf task withdraw                         # 提交后自撤回（下游未处理）
 mf task review dispatch <review-id> ...  # 自动 reviewer（spawn-requested/fallback）
@@ -34,11 +35,15 @@ mf role --as <role> --reason <text>   # 仅用户终端
 mf hook pretool / mf hook session-start
 ```
 
-1.3.0 聚焦 R3 范围（REQ-0029：角色职责/项目身份/任务派发、guard 误伤与 shell
-路径、提交/状态/rework、install/upgrade 与发布门禁、MFP 粒度规则；SP-01..05）。
+1.3.1 聚焦 R3 P4 范围（REQ-0030：上下文与文档冗余治理；SP-06 W1–W3）：
+后台任务心跳/监视与派发卡、P4/P5 spec_lite 派发、packet/review-packet 瘦身与
+证据组织、读取策略与大文件入口索引、工具输出压缩、1.3.1 文档治理（F3/F6 修正）。
+1.3.0 为 R3 首发（REQ-0029：角色职责/项目身份/任务派发、guard 误伤与 shell 路径、
+提交/状态/rework、install/upgrade 与发布门禁、MFP 粒度规则；SP-01..05；历史）。
 1.3.0 只做“能用”，安全硬化（branch guard/外部动作绕过）延后 R4；
 REQ-0014/0022（DSH Web/非 CLI 确认渠道）保留长远目标。发布门残余风险（用户确认）：
-BUG-0026（F4）、BUG-0019/0020（branch guard）、F5/F7/F9、T014 R1–R4。R2 1.2.x（1.2.0 首发
+W4 PASS_WITH_RISK/F1/F2（1.3.1）、BUG-0026（F4）、BUG-0019/0020（branch guard）、
+F5/F7/F9、T014 R1–R4。R2 1.2.x（1.2.0 首发
 P1–P6/WIDP；1.2.1–1.2.3 热修复与增量）、R1 1.1.x 与 R0 1.0.x 历史见
 [RELEASE-NOTES](RELEASE-NOTES.md)。
 
@@ -48,11 +53,11 @@ P1–P6/WIDP；1.2.1–1.2.3 热修复与增量）、R1 1.1.x 与 R0 1.0.x 历�
 
 ```bash
 UV_NO_CACHE=1 uv tool install --force git+ssh://git@github.com/hyde-zhao/meta-flow@main
-mf --version        # 应为 1.3.0
+mf --version        # 应为 1.3.1
 mf bootstrap
 ```
 
-> 1.3.0 为 R3 首发；发布后可用 `@v1.3.0` 安装。1.2.0 为 R2 首发（历史）。同版本号源码迭代必须带
+> 1.3.1 为 R3 P4 维护发布；发布后可用 `@v1.3.1` 安装。1.3.0 为 R3 首发（历史）。同版本号源码迭代必须带
 > `UV_NO_CACHE=1` 或 `--reinstall`（MFP-0029）。
 
 生成 `~/.meta-flow/`：
@@ -125,6 +130,10 @@ manager 的评审/变更流程。安装状态记录在工作区根 `.meta-flow/t
   `mf upgrade --dry-run` 对 install/全局 manifest 版本不一致给出 warning 或非零判定；
   `mf install claude --agent maintainer --project-dir <root>` 支持未接入项目的
   maintainer bootstrap（安装到 `<root>/.meta-flow/maintainer`）。
+
+1.3.1 安装/升级行为：无安装面变更；新增 `mf task heartbeat/watch`、
+`mf task create --spec-lite` 与后台派发卡模板 `templates/DISPATCH-CARD.md`，
+随 `mf upgrade` 分发；`mf task watch` 默认 notify-only。
 
 ### 3. manager 初始化工作区
 
@@ -243,6 +252,11 @@ SessionStart hook 会按宿主会话目录写角色锚点；用户终端可用
 - guard allow/deny 持久化到 READ-LOG（role/task/path/reason/tool），可用 `mf context log` 查询；拒绝信息包含当前任务/lease/allowed_paths 与合法通道。
 - 提交后不可直接编辑；返工需 manager reject 后 `mf task start`。本地 `.meta-flow/improvements/MFP-*.yaml` 是受控写入白名单（或 `mf improve new --local`），其他越界写仍拒绝。
 - bundle 匹配使用完整任务 ID/contract 相对路径；跨 roadmap/phase 的同尾号任务不会互相放行。
+- 读取策略（1.3.1）：任务包 `## Code entry index` 对 >64KB 文件给入口（行号/字节
+  偏移）；`mf context expand --start/--end/--max-bytes` 分段并写 READ-LOG；
+  `.impl-wt` 路径 fail-closed；review 任务 start 继承目标 allowed_paths 到
+  `review.scope`；review-packet 超预算输出 `## Truncation notice`（详见
+  `docs/READ-POLICY-1.3.1.md`）。
 
 `--force` 只影响 CLI 技术校验；hook 对直接 Read/Write 的边界仍然生效。`mf uninstall` 会移除该 hook，保留其他自定义 hook。
 
@@ -368,6 +382,8 @@ mf task prompt R1-P1-T001
 # worker 实现（在子项目目录启动）
 mf task show R1-P1-T001 --packet
 mf task start R1-P1-T001 --owner worker-1
+mf task heartbeat R1-P1-T001 --state working --step "实现 X" --last-tool Bash
+mf task watch R1-P1-T001 --timeout 1800 --stale 300 --interval 10
 mf task submit R1-P1-T001 --handoff <bundle>/handoff.md
 
 # worker2 评审（review 任务，独立身份；只写 review.md + review-handoff.md）
@@ -388,6 +404,14 @@ mf task accept R1-P1-T001 --verdict PASS
 ```
 
 - 低风险：manager 先 review，再验收。
+- 心跳/后台监视（1.3.1）：worker 在 start 后、长命令前后、异常与 submit 前写
+  `mf task heartbeat`（state=working 默认/waiting/long_tool/blocked/error/done；
+  仅 in_progress 且 lease 有效可写）；manager 用 `mf task watch` 有界轮询
+  （默认 notify-only；`--stop-on-stuck` 只停止 heartbeat.session_id 匹配的
+  background agent）；报告/退出码与派发卡字段见
+  `docs/HEARTBEAT-WATCH-1.3.1.md` 与 `templates/DISPATCH-CARD.md`。
+- P4/P5 轻量派发：单子项目 IT 可用 `spec_package: null` + `--spec-lite`
+  （scope/interfaces/acceptance/dependencies）；P2/P3 仍必须 accepted SP。
 - 中/高风险：worker2 独立 review，之后 manager 验收；高风险不能降级为 manager 自审或 `--no-review`。
 - 评审结论从 `review-handoff.md` / `review.md` 读取；manager 不能用 `--verdict` 覆盖相反结论。
 - 评审不通过：`review-handoff.md` 用“人话”列出原因/风险/影响/期望与必须整改项；

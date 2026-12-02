@@ -55,6 +55,15 @@ contract、delivery、workspace、global、archive、state/ledger、tools、temp
 - 卸载：`mf uninstall claude --project-dir <path>`，读取 `.meta-flow/install.yaml`。
 - 检查：`mf doctor --path <path>`、`mf doctor --global`、`mf workspace status`。
 
+## 工具输出与命令速查（PROC-R09/A8）
+
+- 构建/测试默认 `-q` + 摘要/尾部；全量日志写 evidence；`git status`/`git diff` 用
+  `--short`/`--stat`/`--name-only`；`grep` 限定路径并 `-n`；Bash 只回传退出码、关键行与证据路径。
+- 常用 mf 命令（免反复 `--help`）：`mf role --json`、`mf dev status|clone|update|install`、
+  `mf dev improve import|update|archive`、`mf improve list|show|sync`、
+  `mf install claude|worker`、`mf doctor --global`、`mf workspace status`、
+  `mf maintainer authorize-external`、`mf release`。
+
 ## 活动索引（技能）
 
 - MFP 归档：skill:mfp-archive（唯一归档者）；同步：skill:mfp-sync（`mf improve sync`）

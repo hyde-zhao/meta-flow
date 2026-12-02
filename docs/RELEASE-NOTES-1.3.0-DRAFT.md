@@ -1,4 +1,7 @@
 
+> 历史草稿：已被正式发布说明取代。1.3.0 正式内容见仓库根 `RELEASE-NOTES.md`；
+> 本文件仅保留 P3 阶段过程记录，不再作为发布依据。
+
 ## 1.3.0（V1/R3 首发：角色职责与流程可用性治理）
 
 - 版本：1.3.0（V1/R3）
@@ -8,8 +11,8 @@
   正式 freeze、安装升级 smoke、tag、push 与安装面发布由 maintainer 在用户授权后
   执行；RELEASE-1.3.0 manifest 与真实 contract 同步同由 maintainer 完成。
 - 范围：REQ-0029（R3 角色职责与流程可用性治理）；SP-01 ROLE、SP-02 GUARD、
-  SP-03 STATE、SP-04 RELEASE、SP-05 PROCESS 共 31 个工作项（37 项有效 MFP 中
-  由 5 SP 承接）。1.3.0 只做“能用”；安全硬化（branch guard/外部动作绕过等）
+  SP-03 STATE、SP-04 RELEASE、SP-05 PROCESS 共 26 个工作项（32 个有效 MFP
+  记录合并；5 SP 承接）。1.3.0 只做“能用”；安全硬化（branch guard/外部动作绕过等）
   延后 R4，REQ-0014/0022（DSH Web/非 CLI 确认渠道）保留长远目标。
 
 ### Added

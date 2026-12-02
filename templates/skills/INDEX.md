@@ -15,7 +15,7 @@
 | spec-authoring | designer | 编写 SPEC 并拆规格包（SP） | SPEC、SPM、SP |
 | spec-package-authoring | designer | DP/SPEC 就绪后拆 SP | spec_packages、SP 状态、验收请求 |
 | spec-mapping | designer | DP/SPM 创建/变更/评审 | 映射表、SPEC-MODULE-MATRIX、孤儿报告 |
-| work-package-plan | manager | 设计验收/PG 计划确认后规划 | SP→IT、工作包/决策/验证 |
+| work-package-plan | manager | 设计验收/PG 计划确认后规划 | SP→IT、工作包/决策/验证、后台派发卡 |
 | work-package-execution | worker | 执行 IT（P3/P4/P5） | 实现/证据/交接 |
 | self-verification | worker/designer | 提交前自验 L1 | L1 证据 |
 | verification | worker/designer | 独立验证 | 验证结论 |
@@ -26,7 +26,7 @@
 | mfp-archive | maintainer | 归档 MFP | archive/index.json |
 | mfp-sync | maintainer | 同步 resolution | 生产项目 state.json |
 | decision-point | manager/worker/designer | 阻塞拍板/PG/DL 门 | 决策点/门禁记录 |
-| handoff | 全部 | 提交/交接 | dev-record/handoff |
+| handoff | 全部 | 提交/交接/会话边界（阶段点、/clear 或新会话） | dev-record/handoff、下一会话开场 |
 
 ## R2+ 阶段与交付管线
 
@@ -35,6 +35,19 @@
 - WIDP：WI → RP → DTP → DP/SPM → SP → IT；默认 1 SP = 1 IT，任务数 = SP 数 + release 任务（+ 独立设计任务）。
 - 门禁：PG（计划确认，用户）、DL-0–DL-4（分层设计，用户）、SP 验收（manager）、发布授权（用户）、P6 关闭门（用户）。
 - 发布≠关闭：P3/P4/P5 发布版本；P6 关闭/归档/main 交接。
+
+## 会话边界与后台派发（1.3.1）
+
+- 阶段点/批次结束先写交接（含未决/决策与 next_owner），随后 `/clear` 或开新会话；新会话开场先 `mf role --json`、读交接并 `mf task prompt <id>`。
+- 一个会话只处理一个任务；提交/阻塞后结束会话；`/clear` 不构成独立评审会话。
+- 后台派发卡字段（task/role/cwd/agent/owner/session_id/spawn_state/log/next_owner/fallback/check_command/heartbeat/watch）见 manager 提示词、`templates/DISPATCH-CARD.md` 与 `docs/HEARTBEAT-WATCH-1.3.1.md`。
+- `submitted` 是唯一完成信号；done/stopped 未提交 → BLOCKED/fallback；`mf task watch` 默认 notify-only，`--stop-on-stuck` 可选。
+
+## 工具输出压缩（1.3.1，PROC-R09/A8）
+
+- pytest 默认 `-q` + 摘要/失败尾部；全量日志写任务 evidence，只索引退出码/关键行/路径。
+- `git status`/`git diff` 用 `--short`/`--stat`/`--name-only`；`grep` 限定路径并 `-n`；Bash 只回传退出码、关键行与证据路径。
+- 常用 mf 命令见角色提示词速查与 `docs/TOOL-OUTPUT-1.3.1.md`，不反复 `--help`。
 
 ## 分层
 

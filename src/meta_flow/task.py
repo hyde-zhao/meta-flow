@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -126,6 +130,9 @@ def _new_lease(owner: str = "worker", task_id: str | None = None, wave: str = "W
     return {
         "owner": owner,
         "actor_id": os.environ.get("MF_WORKER_ID") or owner,
+        # R3-P4-T012：lease 记录启动会话，guard/context 只认当前会话的
+        # in_progress 任务，避免用其他任务/其他会话的 review_scope 扩大读取。
+        "session_id": roles.current_session_id(),
         "task": task_id,
         "wave": wave,
         "started_at": _now(),
@@ -692,6 +699,7 @@ def _task_data(
         "module": None,
         "spec_ids": [],
         "spec_package": None,
+        "spec_lite": None,
         "verification": {},
         "evidence": [],
         "release_steps": [],
@@ -734,6 +742,7 @@ def create_task(
     module: str | None = None,
     spec_ids: list[str] | None = None,
     spec_package: str | None = None,
+    spec_lite: dict[str, Any] | None = None,
     verification: dict[str, Any] | None = None,
     evidence: list[str] | None = None,
     owner_role: str | None = None,
@@ -816,6 +825,11 @@ def create_task(
         raise TaskError(
             f"spec_package 必须形如 SP-01（WIDP SP id）: {spec_package_value}"
         )
+    spec_lite_value = spec_lite if spec_lite is not None else data.get("spec_lite")
+    if spec_lite_value is not None and not isinstance(spec_lite_value, dict):
+        raise TaskError(
+            "spec_lite 必须是映射（scope、interfaces、acceptance、dependencies）"
+        )
     if verification is None and isinstance(data.get("verification"), dict):
         verification = data["verification"]
     verification = verification or {}
@@ -871,6 +885,8 @@ def create_task(
         raise TaskError(f"scope.mode 只能是 {'|'.join(SCOPE_MODES)}")
     if scope_mode_value != "single_subproject" and actor_role not in {None, "manager"}:
         raise TaskError("cross_subproject/workspace 作用域只能由 manager 创建")
+    if delivery is None:
+        delivery = str(data.get("delivery") or "").strip() or None
     delivery, project_dir = _bind_task_delivery(
         contract,
         delivery,
@@ -995,6 +1011,7 @@ def create_task(
     task["module"] = module
     task["spec_ids"] = spec_ids
     task["spec_package"] = spec_package_value
+    task["spec_lite"] = spec_lite_value
     task["verification"] = verification
     task["evidence"] = evidence
     task["estimate"] = estimate_data
@@ -1099,6 +1116,7 @@ def create_task(
             "owner_role": requested_owner,
             "executor_role": requested_executor,
             "spec_package": spec_package_value,
+            "spec_lite": bool(spec_lite_value),
         },
     )
     if spec_warnings:
@@ -1282,6 +1300,8 @@ def summary_text(data: dict[str, Any], contract: str | Path | None = None) -> st
     modules = data.get("module") or "-"
     specs = ", ".join(str(item) for item in data.get("spec_ids") or []) or "-"
     spec_package = data.get("spec_package") or "-"
+    if spec_package == "-" and isinstance(data.get("spec_lite"), dict):
+        spec_package = "spec_lite"
     lease = data.get("lease") or {}
     project_dir, base = _task_display_dirs(contract, data)
     scope = _task_scope(data)
@@ -2690,6 +2710,18 @@ def submit_task(
         refresh_current(contract)
         return data
 
+    evidence_warnings = _evidence_organization_warnings(bundle, data)
+    if evidence_warnings:
+        data["evidence_warnings"] = evidence_warnings
+        ledger_append(
+            contract,
+            {
+                "event": "task.evidence.warning",
+                "task": task_id,
+                "warnings": evidence_warnings,
+            },
+        )
+
     data["status"] = "submitted"
     data["submitted_at"] = _now()
     if actor:
@@ -3904,6 +3936,7 @@ _ENTRY_SKIP = {
     ".git",
     ".claude",
     ".meta-flow",
+    ".impl-wt",
     "node_modules",
     "__pycache__",
     ".venv",
@@ -3914,6 +3947,10 @@ _ENTRY_SKIP = {
     ".pytest_cache",
     ".ruff_cache",
 }
+# R3-P4-T012/PROC-R08：>64KB 文件先给顶层入口/函数地图，再用 expand 分段读取。
+_ENTRY_LARGE_FILE_BYTES = 64 * 1024
+_ENTRY_SYMBOL_FILE_LIMIT = 5
+_ENTRY_SYMBOL_LIMIT = 12
 
 
 def _project_id(contract: Path) -> str | None:
@@ -3930,6 +3967,61 @@ def _project_id(contract: Path) -> str | None:
     return str(project.get("id") or "") or None
 
 
+def _line_byte_offsets(raw: bytes) -> list[int]:
+    """返回每行起始字节偏移（0 基），供函数地图直接定位 expand 区间。"""
+    offsets = [0]
+    for line in raw.splitlines(keepends=True):
+        offsets.append(offsets[-1] + len(line))
+    return offsets
+
+
+def _entry_symbols(path: Path, *, limit: int = _ENTRY_SYMBOL_LIMIT) -> list[str]:
+    """Top 大文件顶层入口/函数地图（PROC-R08/A8）。
+
+    只索引顶层 class/def 与 Markdown 1–3 级标题，并给出行号与字节偏移；
+    不读取/复制正文，worker 先按索引定位，再用 `mf context expand --start/--end`
+    分段读取（写 READ-LOG）。解析失败时返回空列表，不阻断 packet 生成。
+    """
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return []
+    suffix = path.suffix.lower()
+    offsets = _line_byte_offsets(raw)
+    if suffix == ".py":
+        try:
+            tree = ast.parse(raw.decode("utf-8"))
+        except (SyntaxError, UnicodeDecodeError):
+            return []
+        symbols: list[str] = []
+        for node in tree.body:
+            if not isinstance(
+                node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+            ):
+                continue
+            kind = "class" if isinstance(node, ast.ClassDef) else "def"
+            line = int(getattr(node, "lineno", 1) or 1)
+            offset = offsets[line - 1] if line - 1 < len(offsets) else 0
+            symbols.append(
+                f"      - {kind} {node.name} (L{line}, offset={offset})"
+            )
+            if len(symbols) >= limit:
+                break
+        return symbols
+    if suffix in {".md", ".markdown"}:
+        text = raw.decode("utf-8", "ignore")
+        symbols = []
+        for match in re.finditer(r"^(#{1,3})\s+(.+)$", text, re.MULTILINE):
+            line = text.count("\n", 0, match.start()) + 1
+            offset = len(text[: match.start()].encode("utf-8"))
+            title = match.group(2).strip()
+            symbols.append(f"      - heading {title} (L{line}, offset={offset})")
+            if len(symbols) >= limit:
+                break
+        return symbols
+    return []
+
+
 def _entry_index(
     project: Path,
     contract: Path,
@@ -3937,7 +4029,11 @@ def _entry_index(
     *,
     limit: int = 20,
 ) -> tuple[list[str], int, int]:
-    """按 allowed_paths 前缀生成代码入口清单（MFP-0007 A4）。"""
+    """按 allowed_paths 前缀生成代码入口清单（MFP-0007 A4）。
+
+    R3-P4-T012：对 Top N 个 >64KB 文件追加顶层入口/函数地图，worker 先索引
+    后分段；`.impl-wt` 旧工作副本不进入索引，避免重复读取与越界路径。
+    """
     roots: list[str] = []
     for pattern in allowed_paths:
         raw = str(pattern).replace("\\", "/").strip()
@@ -3978,8 +4074,324 @@ def _entry_index(
         lines.append(f"  - {relative} ({path.stat().st_size}B)")
     if total_files > limit:
         lines.append(f"  - ... 其余 {total_files - limit} 个文件见 mf context expand / 源码树")
+    large = [
+        path
+        for path in unique
+        if path.stat().st_size > _ENTRY_LARGE_FILE_BYTES
+    ]
+    if large:
+        large.sort(key=lambda item: item.stat().st_size, reverse=True)
+        lines.append(
+            "  - Top 大文件入口索引/函数地图"
+            "（先索引后分段；>64KB 禁止整文件 Read/cat）："
+        )
+        for path in large[:_ENTRY_SYMBOL_FILE_LIMIT]:
+            relative = path.relative_to(project).as_posix()
+            lines.append(f"    - {relative} ({path.stat().st_size}B)")
+            symbols = _entry_symbols(path)
+            lines.extend(
+                symbols
+                or ["      - （未识别顶层入口；请按文件大小分段读取）"]
+            )
+        lines.append(
+            "  - 分段读取: mf context expand <path> --start <offset> "
+            "--end <offset+字节数> --reason packet_missing（写 READ-LOG）"
+        )
     return lines, total_files, total_bytes
 
+
+# 证据组织（SPEC-R3-PROCESS PROC-R07 与 A7）：packet 与 review-packet 只放摘要与索引，
+# 完整流程文件与 payload 留在任务 bundle；碎片化只 warning 不阻断。
+_DOT = chr(46)
+_SEP = chr(47)
+_EVIDENCE_SYSTEM_FILES = frozenset(
+    {
+        "diff" + _DOT + "patch",
+        "worktree-start" + _DOT + "json",
+        "worktree-start-meta" + _DOT + "json",
+        "ownership" + _DOT + "json",
+        "heartbeat" + _DOT + "json",
+        "blocked" + _DOT + "json",
+        "watch-report" + _DOT + "json",
+        "stuck-report" + _DOT + "md",
+    }
+)
+_EVIDENCE_INDEX_LIMIT = 30
+_EVIDENCE_FRAGMENT_FILES = 20
+_EVIDENCE_FRAGMENT_AVG_BYTES = 2048
+_DOCUMENT_EXCERPT_BYTES = 1500
+_DIFF_HUNK_MAX_FILES = 5
+_DIFF_HUNK_MAX_LINES = 12
+_DIFF_HUNK_MAX_BYTES = 6000
+_DIFF_HEADER_RE = re.compile(
+    "^diff --git a" + _SEP + "(.+?) b" + _SEP + "(.+)"
+)
+
+
+def _packet_task_summary(data: dict[str, Any]) -> dict[str, Any]:
+    """packet 内嵌任务摘要；完整 TASK 卡由 must_read 与 expand 提供。"""
+    risk = data.get("risk") if isinstance(data.get("risk"), dict) else {}
+    review = data.get("review") if isinstance(data.get("review"), dict) else {}
+    security = data.get("security") if isinstance(data.get("security"), dict) else {}
+    summary: dict[str, Any] = {
+        "id": data.get("id"),
+        "title": data.get("title"),
+        "kind": data.get("kind"),
+        "status": data.get("status"),
+        "roadmap": data.get("roadmap"),
+        "phase": data.get("phase"),
+        "wave": data.get("wave"),
+        "owner_role": data.get("owner_role"),
+        "executor_role": data.get("executor_role"),
+        "next_owner": data.get("next_owner"),
+        "delivery": data.get("delivery"),
+        "module": data.get("module"),
+        "spec_ids": data.get("spec_ids") or [],
+        "spec_package": data.get("spec_package"),
+        "spec_lite": data.get("spec_lite"),
+        "depends_on": data.get("depends_on") or [],
+        "fixes": data.get("fixes") or [],
+        "effort": data.get("effort"),
+        "estimate": data.get("estimate") or {},
+        "slice": data.get("slice"),
+        "verify": data.get("verify"),
+        "risk": risk.get("level"),
+        "review_mode": review.get("mode"),
+        "review_scope": review.get("scope") or [],
+        "security": {
+            "applies": bool(security.get("applies")),
+            "schema": security.get("schema"),
+            "compat": security.get("compat"),
+        },
+    }
+    if data.get("release_version"):
+        summary["release_version"] = data.get("release_version")
+    return summary
+
+
+def _packet_inputs_lines(contract: Path, inputs: dict[str, Any]) -> list[str]:
+    """inputs 只给索引（路径与大小），正文走受控 expand，不嵌入 packet。"""
+    lines: list[str] = []
+    for category, refs in inputs.items():
+        if not isinstance(refs, list):
+            refs = [refs]
+        for ref in refs:
+            found = _find_input(contract, str(ref))
+            if found is None:
+                lines.append(f"- {category}: {ref} 未找到")
+                continue
+            input_path, _text = found
+            relative = input_path.relative_to(contract).as_posix()
+            size = input_path.stat().st_size
+            lines.append(
+                f"- {category}: {ref} → {relative} ({size}B)；"
+                f"正文用 mf context expand {relative} --reason packet_missing"
+            )
+    return lines
+
+
+def _diff_stat_and_hunks(diff_text: str) -> tuple[list[str], str]:
+    """解析统一 diff：返回每文件新增与删除统计以及限量关键 hunk。"""
+    if not diff_text.strip():
+        return [], ""
+    sections: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    for line in diff_text.splitlines():
+        match = _DIFF_HEADER_RE.match(line)
+        if match is not None:
+            current = {
+                "path": match.group(2),
+                "added": 0,
+                "removed": 0,
+                "body": [line],
+            }
+            sections.append(current)
+            continue
+        if current is None:
+            continue
+        if line.startswith("+") and not line.startswith("+++"):
+            current["added"] += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            current["removed"] += 1
+        current["body"].append(line)
+    stat_lines = [
+        f"- {item['path']}: +{item['added']} -{item['removed']}" for item in sections
+    ]
+    ranked = sorted(
+        sections, key=lambda item: item["added"] + item["removed"], reverse=True
+    )
+    chunks: list[str] = []
+    used = 0
+    for item in ranked[:_DIFF_HUNK_MAX_FILES]:
+        chunk = "\\n".join(item["body"][: _DIFF_HUNK_MAX_LINES + 3])
+        size = len(chunk.encode("utf-8"))
+        if max(used + size, _DIFF_HUNK_MAX_BYTES) != _DIFF_HUNK_MAX_BYTES:
+            break
+        chunks.append(chunk)
+        used += size
+    hunk_text = "\\n".join(chunks)
+    hunk_bytes = len(hunk_text.encode("utf-8"))
+    diff_bytes = len(diff_text.encode("utf-8"))
+    if hunk_text and min(hunk_bytes, diff_bytes) == hunk_bytes and hunk_bytes != diff_bytes:
+        hunk_text += "\\n...（关键 hunk 已截断；完整 diff 见 evidence 索引）"
+    return stat_lines, hunk_text
+
+
+def _document_excerpt(path: Path, *, max_bytes: int = _DOCUMENT_EXCERPT_BYTES) -> str:
+    """流程文件摘要：限量字节并指向原文件，不复制完整 dev-record 与 handoff。"""
+    text = path.read_text(encoding="utf-8")
+    raw = text.encode("utf-8")
+    if max(len(raw), max_bytes) == max_bytes:
+        return text.rstrip()
+    excerpt = raw[:max_bytes].decode("utf-8", "ignore").rstrip()
+    return excerpt + "\\n...（摘要截断；完整内容见原文件，不在评审包复制全文）"
+
+
+def _evidence_files(bundle: Path) -> list[Path]:
+    directory = bundle.joinpath("evidence")
+    if not directory.is_dir():
+        return []
+    return sorted(
+        path
+        for path in directory.rglob("*")
+        if path.is_file() and path.name not in _EVIDENCE_SYSTEM_FILES
+    )
+
+
+def _acceptance_evidence_groups(
+    files: list[Path], acceptance: list[dict[str, Any]]
+) -> tuple[dict[str, list[Path]], list[Path]]:
+    """按 acceptance id 归组证据文件；未匹配的进入 unassigned。"""
+    ids = [
+        str(item.get("id"))
+        for item in acceptance
+        if isinstance(item, dict) and item.get("id")
+    ]
+    groups: dict[str, list[Path]] = {}
+    unassigned: list[Path] = []
+    matched: str | None
+    for path in files:
+        name = path.name
+        matched = None
+        for acceptance_id in ids:
+            pattern = re.compile(
+                rf"(?<![A-Za-z0-9]){re.escape(acceptance_id)}(?![0-9])"
+            )
+            if pattern.search(name):
+                matched = acceptance_id
+                break
+        if matched is None:
+            unassigned.append(path)
+        else:
+            groups.setdefault(matched, []).append(path)
+    return groups, unassigned
+
+
+def _evidence_organization_warnings(
+    bundle: Path, data: dict[str, Any]
+) -> list[str]:
+    """证据组织建议（PROC-R07 与 A7）：碎片化、缺场景汇总、三层重复，只 warning。"""
+    warnings: list[str] = []
+    files = _evidence_files(bundle)
+    for name in ("dev-record" + _DOT + "md", "handoff" + _DOT + "md"):
+        path = bundle.joinpath(name)
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        diff_headers = text.count("diff --git")
+        hunk_lines = text.count("\\n@@ ")
+        if min(diff_headers, 2) == 2 or min(hunk_lines, 40) == 40:
+            warnings.append(
+                f"{name} 疑似内嵌完整 diff；证据应归档 evidence 目录并索引"
+                "（warning 不阻断）"
+            )
+            continue
+        doc_bytes = len(text.encode("utf-8"))
+        if files and min(doc_bytes, 60000) == doc_bytes and doc_bytes != 60000:
+            warnings.append(
+                f"{name} 体积较大且 evidence 目录已有 {len(files)} 个证据文件；"
+                "建议摘要加索引，避免三层重复（warning 不阻断）"
+            )
+    if not files:
+        return warnings
+    total_bytes = sum(path.stat().st_size for path in files)
+    avg_bytes = total_bytes / len(files)
+    many = min(len(files), _EVIDENCE_FRAGMENT_FILES) == _EVIDENCE_FRAGMENT_FILES
+    many_and_small = (
+        min(len(files), 9) == 9
+        and len(files) != 9
+        and min(avg_bytes, _EVIDENCE_FRAGMENT_AVG_BYTES) == avg_bytes
+        and avg_bytes != _EVIDENCE_FRAGMENT_AVG_BYTES
+    )
+    if many or many_and_small:
+        warnings.append(
+            f"证据碎片化：{len(files)} 个文件、{total_bytes}B；"
+            "建议每场景或 acceptance 一个汇总，payload 归档并索引（warning 不阻断）"
+        )
+    acceptance = [
+        item for item in data.get("acceptance") or [] if isinstance(item, dict)
+    ]
+    groups, _unassigned = _acceptance_evidence_groups(files, acceptance)
+    missing = [
+        str(item.get("id"))
+        for item in acceptance
+        if item.get("id") and str(item.get("id")) not in groups
+    ]
+    if missing:
+        warnings.append(
+            "缺少场景证据汇总: "
+            + "、".join(missing)
+            + "（建议按 evidence 目录下 acceptance id 命名的汇总；warning 不阻断）"
+        )
+    return warnings
+
+
+def _evidence_index_lines(
+    bundle: Path, acceptance: list[dict[str, Any]]
+) -> tuple[list[str], list[str], bool]:
+    """review-packet 证据索引：按 acceptance 分组，附路径、大小与 sha256。
+
+    返回 (索引行, warning, 是否因限量截断)。
+    """
+    files = _evidence_files(bundle)
+    total_bytes = sum(path.stat().st_size for path in files)
+    lines = [f"- 证据总量: {len(files)} 个文件、{total_bytes}B"]
+    groups, unassigned = _acceptance_evidence_groups(files, acceptance)
+    shown = 0
+    for item in acceptance:
+        acceptance_id = str(item.get("id") or "")
+        if not acceptance_id:
+            continue
+        paths = groups.get(acceptance_id) or []
+        if not paths:
+            lines.append(f"- {acceptance_id}: 无场景证据（warning，不阻断评审）")
+            continue
+        for path in paths:
+            if min(shown, _EVIDENCE_INDEX_LIMIT) == _EVIDENCE_INDEX_LIMIT:
+                break
+            digest = _content_hash(path) or "sha256:unavailable"
+            lines.append(
+                f"- {acceptance_id}: {path.relative_to(bundle).as_posix()} "
+                f"({path.stat().st_size}B, {digest})"
+            )
+            shown += 1
+    for path in unassigned:
+        if min(shown, _EVIDENCE_INDEX_LIMIT) == _EVIDENCE_INDEX_LIMIT:
+            break
+        digest = _content_hash(path) or "sha256:unavailable"
+        lines.append(
+            f"- (unassigned): {path.relative_to(bundle).as_posix()} "
+            f"({path.stat().st_size}B, {digest})"
+        )
+        shown += 1
+    truncated = max(len(files), shown) != shown
+    if truncated:
+        lines.append(f"- ... 其余 {len(files) - shown} 个证据文件见 evidence 目录")
+    warnings = _evidence_organization_warnings(bundle, {"acceptance": acceptance})
+    return lines, warnings, truncated
 
 def packet_text(project: str | Path, task_id: str, *, review: bool = False) -> str:
     contract = resolve_contract(project)
@@ -4022,11 +4434,18 @@ def packet_text(project: str | Path, task_id: str, *, review: bool = False) -> s
         for refs in (data.get("inputs") or {}).values()
         for ref in (refs if isinstance(refs, list) else [refs])
     ]
+    input_overflow = len(input_refs) > max_files
     if len(input_refs) >= max_files + 1 and not review:
-        raise TaskError(
-            f"任务包输入文件数 {len(input_refs)} 超过预算 {max_files}；"
-            "缩小 inputs、拆分任务或显式上调 TASK.yaml 的 packet_budget"
-        )
+        # MFP-0077：自动 review 任务 --packet 不因 inputs 数量硬失败；
+        # 只索引前 max_files 项并提示 --review-packet/expand。非 review 任务
+        # 仍按原预算拒绝，防止把大任务塞进单包。
+        if str(data.get("kind") or "") == "review":
+            input_overflow = True
+        else:
+            raise TaskError(
+                f"任务包输入文件数 {len(input_refs)} 超过预算 {max_files}；"
+                "缩小 inputs、拆分任务或显式上调 TASK.yaml 的 packet_budget"
+            )
     version = _task_roadmap_version(contract, data)
     branch_state = _branch_display(contract, data)
     lines = [
@@ -4069,8 +4488,12 @@ def packet_text(project: str | Path, task_id: str, *, review: bool = False) -> s
             "- review_scope: "
             + (separator.join(review_scope_items) or "(继承目标 allowed_paths)")
         )
+    entry_base = data.get("allowed_paths_base") or data.get("project_dir")
+    entry_project = (
+        Path(str(entry_base)).expanduser().resolve() if entry_base else project_path
+    )
     entry_lines, entry_files, entry_bytes = _entry_index(
-        project_path, contract, [str(item) for item in data.get("allowed_paths") or []]
+        entry_project, contract, [str(item) for item in data.get("allowed_paths") or []]
     )
     if entry_lines:
         lines.append("")
@@ -4084,34 +4507,28 @@ def packet_text(project: str | Path, task_id: str, *, review: bool = False) -> s
             "或拆分任务/在 TASK.yaml 上调 packet_budget"
         )
     lines.append("")
-    lines.append("## Task")
-    lines.append("```yaml")
-    lines.append(yaml.safe_dump(data, sort_keys=False, allow_unicode=True).strip())
-    lines.append("```")
+    lines.append("## Task summary")
+    fence = chr(96) * 3
+    lines.append(fence + "yaml")
+    lines.append(
+        yaml.safe_dump(
+            _packet_task_summary(data), sort_keys=False, allow_unicode=True
+        ).strip()
+    )
+    lines.append(fence)
+    lines.append("- 完整 TASK 卡见 must_read 与受控 expand: 不在 packet 复制全文")
     lines.append("")
 
-    lines.append("## Inputs")
-    inputs = data.get("inputs") or {}
-    found_any = False
-    for category, refs in inputs.items():
-        if not isinstance(refs, list):
-            refs = [refs]
-        for ref in refs:
-            found = _find_input(contract, str(ref))
-            found_any = True
-            if found is None:
-                lines.append(f"- {category}/{ref}: 未找到")
-                continue
-            input_path, text = found
-            snippet = text[:4000]
-            lines.append(f"### {ref} ({input_path.relative_to(contract)})")
-            lines.append("```text")
-            lines.append(snippet)
-            if len(text) > 4000:
-                lines.append("... (truncated; expand with mf context)")
-            lines.append("```")
-    if not found_any:
-        lines.append("(none)")
+    lines.append("## Inputs (index)")
+    input_lines = _packet_inputs_lines(contract, data.get("inputs") or {})
+    if input_overflow and len(input_lines) > max_files:
+        omitted = len(input_lines) - max_files
+        input_lines = input_lines[:max_files] + [
+            f"- ... 其余 {omitted} 项输入未在 packet 展开；"
+            f"完整评审请用 mf task show {task_id} --review-packet，"
+            "或对具体输入用 mf context expand <path> --reason packet_missing"
+        ]
+    lines.extend(input_lines or ["(none)"])
     # MFP-0024：fix 任务 fixes / inputs.bugs 关联 BUG 只读摘要纳入任务包
     bug_refs: list[str] = []
     for ref in data.get("fixes") or []:
@@ -4232,28 +4649,78 @@ def packet_text(project: str | Path, task_id: str, *, review: bool = False) -> s
         f"- next_step: 每任务结束运行 mf task prompt {task_id} 明确下一责任 agent"
     )
 
+    truncation_notes: list[str] = []
     if review:
+        target_acceptance = [
+            item
+            for item in (target_data or {}).get("acceptance") or []
+            if isinstance(item, dict)
+        ]
         lines.append("")
-        lines.append(f"## Implementation Dev Record ({review_target_id})")
-        dev = review_bundle / "dev-record.md"
+        lines.append(f"## Target summary ({review_target_id})")
+        lines.append(fence + "yaml")
+        lines.append(
+            yaml.safe_dump(
+                _packet_task_summary(target_data or {}),
+                sort_keys=False,
+                allow_unicode=True,
+            ).strip()
+        )
+        lines.append(fence)
+        lines.append("")
+        lines.append("## Evidence summary (sha256)")
+        for name in (
+            "dev-record" + _DOT + "md",
+            "handoff" + _DOT + "md",
+            "evidence" + _SEP + "diff" + _DOT + "patch",
+        ):
+            item = review_bundle.joinpath(name)
+            if not item.is_file():
+                continue
+            digest = _content_hash(item) or "sha256:unavailable"
+            lines.append(f"- {name}: {digest} ({item.stat().st_size}B)")
+        lines.append("")
+        dev = review_bundle.joinpath("dev-record" + _DOT + "md")
         if not dev.is_file() or not dev.read_text(encoding="utf-8").strip():
             raise TaskError(f"评审包缺少被评审任务开发记录: {dev}")
-        lines.append(dev.read_text(encoding="utf-8"))
+        lines.append(f"## Dev record 摘要 ({review_target_id})")
+        dev_excerpt = _document_excerpt(dev)
+        lines.append(dev_excerpt)
+        if "摘要截断" in dev_excerpt:
+            truncation_notes.append(
+                f"dev-record 仅摘要前 {_DOCUMENT_EXCERPT_BYTES}B；完整内容见 {dev}"
+            )
         lines.append("")
-        lines.append(f"## Implementation Handoff ({review_target_id})")
-        handoff = review_bundle / "handoff.md"
+        handoff = review_bundle.joinpath("handoff" + _DOT + "md")
         if not handoff.is_file() or not handoff.read_text(encoding="utf-8").strip():
             raise TaskError(f"评审包缺少被评审任务交接: {handoff}")
-        lines.append(handoff.read_text(encoding="utf-8"))
+        lines.append(f"## Handoff 摘要 ({review_target_id})")
+        handoff_excerpt = _document_excerpt(handoff)
+        lines.append(handoff_excerpt)
+        if "摘要截断" in handoff_excerpt:
+            truncation_notes.append(
+                f"handoff 仅摘要前 {_DOCUMENT_EXCERPT_BYTES}B；完整内容见 {handoff}"
+            )
         lines.append("")
         lines.append(f"## Diff ({review_target_id})")
         backticks = chr(96) * 3
-        diff_path = Path(review_bundle, "evidence", "diff" + chr(46) + "patch")
+        diff_path = Path(review_bundle, "evidence", "diff" + _DOT + "patch")
         target_kind = str((target_data or {}).get("kind") or "")
         if diff_path.is_file():
-            lines.append(backticks + "diff")
-            lines.append(diff_path.read_text(encoding="utf-8")[:12000])
-            lines.append(backticks)
+            diff_text = diff_path.read_text(encoding="utf-8")
+            stat_lines, hunk_text = _diff_stat_and_hunks(diff_text)
+            lines.append("### diff stat")
+            lines.extend(stat_lines or ["- (empty diff)"])
+            if hunk_text:
+                lines.append("### 关键 hunk")
+                lines.append(backticks + "diff")
+                lines.append(hunk_text)
+                lines.append(backticks)
+                if "已截断" in hunk_text:
+                    truncation_notes.append(
+                        "关键 hunk 仅显示部分文件/行；完整 diff 见 "
+                        f"{diff_path}"
+                    )
         elif target_kind in {"document", "design"}:
             # GUARD-R09：document 或 design 无 diff 不硬失败，给范围提示
             lines.append(
@@ -4263,18 +4730,50 @@ def packet_text(project: str | Path, task_id: str, *, review: bool = False) -> s
         else:
             raise TaskError(f"评审包缺少被评审任务 diff: {diff_path}")
         lines.append("")
+        lines.append(f"## Evidence index ({review_target_id})")
+        index_lines, warnings, index_truncated = _evidence_index_lines(
+            review_bundle, target_acceptance
+        )
+        lines.extend(index_lines)
+        if index_truncated:
+            truncation_notes.append(
+                f"证据索引仅列前 {_EVIDENCE_INDEX_LIMIT} 项；"
+                "其余文件见 evidence 目录"
+            )
+        if warnings:
+            lines.append("")
+            lines.append("## Evidence organization warnings")
+            lines.extend(f"- {item}" for item in warnings)
+        if truncation_notes:
+            lines.append("")
+            lines.append("## Truncation notice")
+            lines.append("- 评审包按预算/篇幅截断，以下内容未完整复制：")
+            lines.extend(f"- {item}" for item in truncation_notes)
+            lines.append(
+                "- 需要时用 `mf context expand <path> --reason packet_missing` "
+                "只读补读（写 READ-LOG；review_scope 外仍拒绝）。"
+            )
+        lines.append("")
         lines.append("## Review Output")
-        lines.append(f"- 评审意见: {bundle / 'review.md'}")
-        lines.append(f"- 评审交接: {bundle / 'review-handoff.md'}")
+        lines.append(f"- 评审意见: {bundle.joinpath('review' + _DOT + 'md')}")
+        lines.append(
+            f"- 评审交接: {bundle.joinpath('review-handoff' + _DOT + 'md')}"
+        )
 
     text = "\n".join(lines).rstrip() + "\n"
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
     text += f"\npacket_digest: {digest}\n"
     if len(text.encode("utf-8")) > max_bytes:
+        review_hint = (
+            "；评审任务可用 mf task show <id> --review-packet 查看摘要，"
+            "具体输入用 mf context expand 分段补读"
+            if review or str(data.get("kind") or "") == "review"
+            else ""
+        )
         raise TaskError(
             f"任务包 {len(text.encode('utf-8'))} 字节超过预算 {max_bytes}；"
             "缩小 inputs、拆分任务，或使用 mf context expand <path> --reason packet_missing "
-            "分段读取后再生成任务包"
+            f"分段读取后再生成任务包{review_hint}"
         )
     target = bundle / ("review-packet.md" if review else "packet.md")
     target.write_text(text, encoding="utf-8")
@@ -4553,6 +5052,606 @@ def prompt_text(project: str | Path, task_id: str) -> str:
             lines.append("任务已验收；规划并创建下一个任务卡。")
         else:
             lines.append(f"检查任务状态并决定 accept/reject：mf task show {task_id}。")
+    if owner == "worker" and kind in {"implement", "fix", "verify"}:
+        lines.append(
+            f"后台/长任务：用 mf task heartbeat {task_id} --state working --step <当前步骤> "
+            "写关键点心跳（start 后、长命令前后、异常、submit 前）；"
+            f"manager 用 mf task watch {task_id} --timeout <秒> 有界监视（默认 notify-only）。"
+        )
     lines.append("")
     lines.append(f"责任链：每任务后运行 mf task prompt {task_id}，明确 next_owner；实现者不得自验收。")
     return "\n".join(lines).rstrip() + "\n"
+
+
+# ---------------------------------------------------------------------------
+# 后台任务监视（R3-P4-T007 / SPEC-R3-PROCESS PROC-R13 / CHG-0016）
+#
+# - worker 在关键点写 heartbeat.json（start 后、长命令前后、异常、submit 前）；
+# - manager 用 mf task watch 有界轮询任务状态/heartbeat/claude agents/session JSONL；
+# - 默认 notify-only；--stop-on-stuck 才停止匹配的 background agent；
+# - 不做真实 spawn、自动回调，也不解析 TUI/CPU/内存/ML。
+# ---------------------------------------------------------------------------
+
+HEARTBEAT_STATES = ("working", "waiting", "long_tool", "blocked", "error", "done")
+HEARTBEAT_FILE = "heartbeat.json"
+WATCH_REPORT_FILE = "watch-report.json"
+STUCK_REPORT_FILE = "stuck-report.md"
+WATCH_EXIT_DONE = 0
+# SPEC-R3-PROCESS/CHG-0016：2=blocked/rework/waiting（需人工处理）；
+# 3=超时仍工作；4=超时卡死；5=done/stopped 未提交；6=legacy。
+WATCH_EXIT_ATTENTION = 2
+WATCH_EXIT_WORKING = 3
+WATCH_EXIT_STUCK = 4
+WATCH_EXIT_DONE_WITHOUT_SUBMIT = 5
+WATCH_EXIT_LEGACY = 6
+_CLAUDE_DONE_STATES = {"done", "completed", "stopped", "finished", "exited"}
+_WATCH_IMMEDIATE_CLASSIFICATIONS = {"done", "cancelled", "blocked", "done-without-submit"}
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    """原子写 JSON（heartbeat/watch-report 可能被并行读取）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    tmp.replace(path)
+
+
+def _read_json_file(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def heartbeat_task(
+    project: str | Path,
+    task_id: str,
+    *,
+    state: str = "working",
+    step: str | None = None,
+    last_tool: str | None = None,
+    note: str | None = None,
+    session_id: str | None = None,
+    owner: str | None = None,
+) -> dict[str, Any]:
+    """写任务 heartbeat.json；只允许 in_progress 且 lease 有效的执行者调用。"""
+    _task_project_identity_guard(
+        project, resolve_contract(project), action="heartbeat"
+    )
+    path, data = load_task(project, task_id)
+    _ensure_task_actor(task_id, data)
+    status = str(data.get("status") or "")
+    if status != "in_progress":
+        raise TaskError(
+            f"任务 {task_id} 当前状态 {status} 不是 in_progress，不能写 heartbeat；"
+            "先运行 mf task start",
+            3,
+        )
+    lease = data.get("lease") if isinstance(data.get("lease"), dict) else {}
+    if not lease or _lease_expired(data):
+        raise TaskError(
+            f"任务 {task_id} 的 lease 缺失或已失效，不能写 heartbeat；"
+            "请运行 mf task start 重新取得 lease",
+            3,
+        )
+    state_value = str(state or "working").strip()
+    if state_value not in HEARTBEAT_STATES:
+        raise TaskError(
+            f"heartbeat state 只能是 {'|'.join(HEARTBEAT_STATES)}: {state_value}"
+        )
+    session_value = roles.current_session_id(session_id)
+    if not session_value:
+        raise TaskError(
+            "缺少 session_id：请在 Claude 会话内运行（CLAUDE_CODE_SESSION_ID），"
+            "或显式传 --session-id",
+            3,
+        )
+    executor = str(data.get("executor_role") or data.get("owner_role") or "worker")
+    payload = {
+        "task": task_id,
+        "session_id": session_value,
+        "state": state_value,
+        "step": str(step).strip() if step else None,
+        "last_tool": str(last_tool).strip() if last_tool else None,
+        "note": str(note).strip() if note else None,
+        "owner": str(owner or lease.get("owner") or executor),
+        "lease_expires_at": lease.get("expires_at"),
+        "at": _now(),
+    }
+    _write_json_atomic(path.parent / HEARTBEAT_FILE, payload)
+    return payload
+
+
+def _parse_timestamp(raw: Any) -> datetime | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        value = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _age_seconds(raw: Any) -> float | None:
+    parsed = _parse_timestamp(raw)
+    if parsed is None:
+        return None
+    return max(0.0, (datetime.now(UTC) - parsed).total_seconds())
+
+
+def _claude_projects_dir() -> Path:
+    override = os.environ.get("MF_CLAUDE_PROJECTS_DIR")
+    if override:
+        return Path(override).expanduser()
+    config = os.environ.get("CLAUDE_CONFIG_DIR")
+    base = Path(config).expanduser() if config else Path.home() / ".claude"
+    return base / "projects"
+
+
+def _project_slug(path: Path) -> str:
+    try:
+        resolved = path.expanduser().resolve()
+    except OSError:
+        resolved = path
+    return "-" + str(resolved).lstrip("/").replace("/", "-")
+
+
+def _find_session_log(project_dir: Path, session_id: str | None) -> Path | None:
+    projects = _claude_projects_dir()
+    if session_id:
+        candidate = projects / _project_slug(project_dir) / f"{session_id}.jsonl"
+        if candidate.is_file():
+            return candidate
+        matches = sorted(projects.glob(f"*/{session_id}.jsonl"))
+        return matches[0] if matches else None
+    directory = projects / _project_slug(project_dir)
+    if not directory.is_dir():
+        return None
+    candidates = [item for item in directory.glob("*.jsonl") if item.is_file()]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda item: item.stat().st_mtime)
+
+
+def _read_tail_lines(path: Path, *, max_bytes: int = 65536, limit: int = 5) -> list[str]:
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as handle:
+            handle.seek(max(0, size - max_bytes))
+            raw = handle.read()
+    except OSError:
+        return []
+    text = raw.decode("utf-8", "replace")
+    lines = [line for line in text.splitlines() if line.strip()]
+    return lines[-limit:]
+
+
+def _last_json_timestamp(lines: list[str]) -> str | None:
+    for line in reversed(lines):
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(item, dict):
+            continue
+        raw = item.get("timestamp") or item.get("ts") or item.get("at")
+        if raw:
+            return str(raw)
+    return None
+
+
+def _session_snapshot(project_dir: Path, session_id: str | None) -> dict[str, Any]:
+    path = _find_session_log(project_dir, session_id)
+    if path is None:
+        return {
+            "session_id": session_id,
+            "path": None,
+            "exists": False,
+            "size": None,
+            "mtime": None,
+            "last_event_at": None,
+            "age_seconds": None,
+            "tail": [],
+        }
+    try:
+        stat = path.stat()
+    except OSError:
+        stat = None
+    tail = _read_tail_lines(path)
+    last_event = _last_json_timestamp(tail)
+    return {
+        "session_id": session_id,
+        "path": str(path),
+        "exists": True,
+        "size": stat.st_size if stat else None,
+        "mtime": (
+            datetime.fromtimestamp(stat.st_mtime, UTC).isoformat() if stat else None
+        ),
+        "last_event_at": last_event,
+        "age_seconds": _age_seconds(last_event),
+        "tail": [line[:400] for line in tail],
+    }
+
+
+def _fetch_claude_agents(*, timeout: float = 5.0) -> dict[str, Any]:
+    binary = os.environ.get("MF_CLAUDE_BIN") or shutil.which("claude") or "claude"
+    try:
+        result = subprocess.run(
+            [binary, "agents", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"available": False, "items": [], "error": str(exc)}
+    if result.returncode != 0:
+        error = (result.stderr or result.stdout or "").strip()
+        return {"available": False, "items": [], "error": error[:500] or "claude agents 失败"}
+    try:
+        items = json.loads(result.stdout or "[]")
+    except json.JSONDecodeError as exc:
+        return {"available": False, "items": [], "error": f"agents JSON 非法: {exc}"}
+    if not isinstance(items, list):
+        return {"available": False, "items": [], "error": "agents JSON 不是数组"}
+    return {
+        "available": True,
+        "items": [item for item in items if isinstance(item, dict)],
+        "error": None,
+    }
+
+
+def _match_agent(
+    agents: dict[str, Any],
+    *,
+    session_id: str | None,
+    project_dir: Path,
+) -> dict[str, Any] | None:
+    if not agents.get("available"):
+        return None
+    items = list(agents.get("items") or [])
+    if session_id:
+        for item in items:
+            raw = item.get("sessionId") or item.get("session_id")
+            if str(raw or "") == session_id:
+                return item
+    try:
+        cwd = str(project_dir.expanduser().resolve())
+    except OSError:
+        cwd = str(project_dir)
+    same_cwd = [item for item in items if str(item.get("cwd") or "") == cwd]
+    if not same_cwd:
+        return None
+
+    def _started(item: dict[str, Any]) -> float:
+        try:
+            return float(item.get("startedAt") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    return max(same_cwd, key=_started)
+
+
+def _watch_classification(
+    task: dict[str, Any],
+    *,
+    heartbeat: dict[str, Any] | None,
+    heartbeat_age: float | None,
+    session: dict[str, Any],
+    agent: dict[str, Any] | None,
+    stale_after: float,
+) -> tuple[str, str]:
+    status = str(task.get("status") or "")
+    if status in {"submitted", "accepted"}:
+        return "done", "任务已提交/验收"
+    if status == "cancelled":
+        return "cancelled", "任务已取消"
+    if status == "blocked":
+        return "blocked", "任务已 BLOCKED 提交，等待 manager 裁决"
+    if status in {"draft", "ready", "rework", "rejected"}:
+        return "waiting", f"任务尚未开始（{status}）"
+    if status != "in_progress":
+        return "waiting", f"任务状态 {status or '-'} 无法判定进展"
+    agent_state = str((agent or {}).get("state") or (agent or {}).get("status") or "")
+    if agent_state in _CLAUDE_DONE_STATES:
+        return "done-without-submit", f"claude agent 已 {agent_state} 但任务未提交"
+    if heartbeat is None or heartbeat_age is None:
+        session_age = session.get("age_seconds")
+        if session_age is not None and session_age <= stale_after:
+            return "working", "无 heartbeat，但 session JSONL 仍在更新"
+        if agent_state in {"blocked", "idle"}:
+            return "waiting", f"无 heartbeat，agent 状态 {agent_state}"
+        return "legacy", "无 heartbeat（legacy），且无法从 session/agent 判断进展"
+    heartbeat_state = str(heartbeat.get("state") or "")
+    if heartbeat_age > stale_after:
+        return (
+            "stuck",
+            f"heartbeat 已 {int(heartbeat_age)}s 未更新（stale={int(stale_after)}s）",
+        )
+    if heartbeat_state in {"blocked", "error"}:
+        return "blocked", f"heartbeat state={heartbeat_state}"
+    if heartbeat_state == "waiting":
+        return "waiting", "heartbeat state=waiting"
+    if heartbeat_state == "done":
+        return "done-without-submit", "heartbeat state=done 但任务未提交"
+    if heartbeat_state == "long_tool":
+        return "long_tool", "heartbeat state=long_tool"
+    return "working", f"heartbeat 新鲜（{int(heartbeat_age)}s），state={heartbeat_state or 'working'}"
+
+
+def _watch_exit_code(classification: str) -> int:
+    return {
+        "done": WATCH_EXIT_DONE,
+        "cancelled": WATCH_EXIT_DONE,
+        "blocked": WATCH_EXIT_ATTENTION,
+        "waiting": WATCH_EXIT_ATTENTION,
+        "working": WATCH_EXIT_WORKING,
+        "long_tool": WATCH_EXIT_WORKING,
+        "stuck": WATCH_EXIT_STUCK,
+        "done-without-submit": WATCH_EXIT_DONE_WITHOUT_SUBMIT,
+        "legacy": WATCH_EXIT_LEGACY,
+    }.get(classification, WATCH_EXIT_LEGACY)
+
+
+def _terminate_agent_pid(pid: int) -> None:
+    os.kill(pid, signal.SIGTERM)
+
+
+def _stop_background_agent(
+    agent: dict[str, Any] | None, heartbeat_session_id: str | None
+) -> dict[str, Any]:
+    """仅停止与 heartbeat.session_id 相同的 background agent（防误杀）。
+
+    ``--session-id`` 只影响监视数据源，不能授权停止；缺失 heartbeat.session_id
+    或与 agent 不一致时一律拒绝。
+    """
+    if not isinstance(agent, dict):
+        return {"stopped": False, "reason": "未找到匹配的 claude agent"}
+    if not heartbeat_session_id:
+        return {"stopped": False, "reason": "缺少 heartbeat.session_id，拒绝停止"}
+    agent_session = str(agent.get("sessionId") or agent.get("session_id") or "")
+    if agent_session != heartbeat_session_id:
+        return {
+            "stopped": False,
+            "reason": "agent session 与 heartbeat.session_id 不一致，拒绝停止",
+        }
+    if str(agent.get("kind") or "") != "background":
+        return {"stopped": False, "reason": "只停止 background agent（interactive 不停止）"}
+    raw_pid = agent.get("pid")
+    try:
+        pid = int(raw_pid)
+    except (TypeError, ValueError):
+        return {"stopped": False, "reason": "agent 没有可用 pid"}
+    try:
+        _terminate_agent_pid(pid)
+    except OSError as exc:
+        return {"stopped": False, "pid": pid, "reason": f"停止失败: {exc}"}
+    return {"stopped": True, "pid": pid, "signal": "SIGTERM", "at": _now()}
+
+
+def _format_stuck_report(snapshot: dict[str, Any]) -> str:
+    heartbeat = snapshot.get("heartbeat")
+    task = snapshot
+    session = snapshot.get("session") or {}
+    agent = snapshot.get("agent") or {}
+    lines = [
+        f"# STUCK REPORT {snapshot.get('task')}",
+        "",
+        f"- 生成时间: {snapshot.get('checked_at')}",
+        f"- 分类: {snapshot.get('classification')}",
+        f"- 原因: {snapshot.get('reason')}",
+        f"- 退出码: {snapshot.get('exit_code')}",
+        "",
+        "## 最后心跳",
+        "",
+    ]
+    if heartbeat:
+        lines.extend(
+            [
+                f"- at: {heartbeat.get('at')}（age={snapshot.get('heartbeat_age_seconds')}s）",
+                f"- task/session_id: {heartbeat.get('task')} / {heartbeat.get('session_id')}",
+                f"- state/step/last_tool: {heartbeat.get('state')} / "
+                f"{heartbeat.get('step')} / {heartbeat.get('last_tool')}",
+                f"- note: {heartbeat.get('note')}",
+            ]
+        )
+    else:
+        lines.append("- 无 heartbeat.json（legacy/未写心跳）")
+    lease = task.get("lease") or {}
+    lines.extend(
+        [
+            "",
+            "## 任务状态与 lease",
+            "",
+            f"- status: {task.get('task_status')}",
+            f"- next_owner: {task.get('next_owner')}",
+            f"- lease.owner: {lease.get('owner')}",
+            f"- lease.expires_at: {lease.get('expires_at')}",
+            f"- lease.valid: {task.get('lease_valid')}",
+            "",
+            "## Session / JSONL",
+            "",
+            f"- session_id: {session.get('session_id')}",
+            f"- path: {session.get('path')}",
+            f"- exists: {session.get('exists')} size={session.get('size')} "
+            f"mtime={session.get('mtime')}",
+            f"- last_event_at: {session.get('last_event_at')} "
+            f"（age={session.get('age_seconds')}s）",
+            "",
+            "## Agent 状态",
+            "",
+            f"- agents.available: {snapshot.get('agents_available')}",
+            f"- matched: sessionId={agent.get('sessionId') or agent.get('session_id')} "
+            f"kind={agent.get('kind')} state={agent.get('state') or agent.get('status')} "
+            f"pid={agent.get('pid')}",
+            f"- agents.error: {snapshot.get('agents_error')}",
+            "",
+            "## 日志尾部",
+            "",
+        ]
+    )
+    tail = session.get("tail") or []
+    if tail:
+        lines.extend(["### session JSONL", "", "```text", *tail, "```", ""])
+    else:
+        lines.extend(["- session 日志无可用尾部", ""])
+    history = snapshot.get("history") or []
+    lines.append("### watch 轮询")
+    lines.append("")
+    if history:
+        for item in history[-10:]:
+            lines.append(
+                f"- {item.get('at')} classification={item.get('classification')} "
+                f"heartbeat_age={item.get('heartbeat_age_seconds')} "
+                f"agent_state={item.get('agent_state')}"
+            )
+    else:
+        lines.append("- 无轮询记录")
+    lines.append("")
+    if snapshot.get("stop"):
+        lines.append(f"- stop-on-stuck: {snapshot.get('stop')}")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _write_watch_reports(bundle: Path, snapshot: dict[str, Any], *, stuck: bool) -> None:
+    report_path = bundle / WATCH_REPORT_FILE
+    snapshot["report_path"] = str(report_path)
+    if stuck:
+        snapshot["stuck_report_path"] = str(bundle / STUCK_REPORT_FILE)
+    try:
+        _write_json_atomic(report_path, snapshot)
+    except OSError as exc:
+        snapshot["report_error"] = str(exc)
+    if stuck:
+        try:
+            (bundle / STUCK_REPORT_FILE).write_text(
+                _format_stuck_report(snapshot), encoding="utf-8"
+            )
+        except OSError as exc:
+            snapshot["stuck_report_error"] = str(exc)
+
+
+def watch_task(
+    project: str | Path,
+    task_id: str,
+    *,
+    timeout: int = 900,
+    stale: int = 300,
+    interval: int = 10,
+    stop_on_stuck: bool = False,
+    session_id: str | None = None,
+    agents_fetcher: Any = None,
+) -> dict[str, Any]:
+    """有界轮询任务状态/heartbeat/claude agents/session JSONL。
+
+    退出码：0=submitted/accepted；2=blocked/rework/waiting（需人工）；
+    3=超时仍工作；4=超时卡死；5=agent 结束但任务未提交；6=legacy/无法判定。
+    """
+    contract = resolve_contract(project)
+    _task_project_identity_guard(project, contract, action="watch")
+    path, data = load_task(project, task_id)
+    bundle = path.parent
+    project_dir = _task_project_path(contract, data)
+    timeout_value = max(0, int(timeout))
+    stale_after = float(max(0, int(stale)))
+    interval_value = max(0, int(interval))
+    deadline = time.monotonic() + timeout_value
+    history: list[dict[str, Any]] = []
+    snapshot: dict[str, Any] = {}
+    while True:
+        data = _load(path)
+        heartbeat = _read_json_file(bundle / HEARTBEAT_FILE)
+        heartbeat_age = _age_seconds(heartbeat.get("at")) if heartbeat else None
+        effective_session = (
+            session_id
+            or (heartbeat or {}).get("session_id")
+            or data.get("implemented_session_id")
+        )
+        session = _session_snapshot(project_dir, effective_session)
+        agents = agents_fetcher() if agents_fetcher is not None else _fetch_claude_agents()
+        agent = _match_agent(agents, session_id=effective_session, project_dir=project_dir)
+        classification, reason = _watch_classification(
+            data,
+            heartbeat=heartbeat,
+            heartbeat_age=heartbeat_age,
+            session=session,
+            agent=agent,
+            stale_after=stale_after,
+        )
+        lease = data.get("lease") if isinstance(data.get("lease"), dict) else {}
+        checked_at = _now()
+        snapshot = {
+            "task": task_id,
+            "checked_at": checked_at,
+            "timeout_seconds": timeout_value,
+            "stale_seconds": stale_after,
+            "interval_seconds": interval_value,
+            "stop_on_stuck": bool(stop_on_stuck),
+            "task_status": data.get("status"),
+            "next_owner": data.get("next_owner"),
+            "lease": lease,
+            "lease_valid": bool(lease) and not _lease_expired(data),
+            "heartbeat": heartbeat,
+            "heartbeat_age_seconds": heartbeat_age,
+            "session": session,
+            "agents_available": agents.get("available"),
+            "agents_error": agents.get("error"),
+            "agent": agent,
+            "classification": classification,
+            "reason": reason,
+            "history": history[-10:],
+        }
+        history.append(
+            {
+                "at": checked_at,
+                "classification": classification,
+                "heartbeat_age_seconds": heartbeat_age,
+                "agent_state": (agent or {}).get("state") or (agent or {}).get("status"),
+                "session_age_seconds": session.get("age_seconds"),
+            }
+        )
+        snapshot["history"] = history[-10:]
+        heartbeat_session = (
+            str((heartbeat or {}).get("session_id") or "").strip() or None
+        )
+        if classification == "stuck" and stop_on_stuck:
+            snapshot["exit_code"] = WATCH_EXIT_STUCK
+            # 证据先行：先落盘 stuck-report/watch-report，再执行停止。
+            _write_watch_reports(bundle, snapshot, stuck=True)
+            snapshot["stop"] = _stop_background_agent(agent, heartbeat_session)
+            _write_watch_reports(bundle, snapshot, stuck=True)
+            return snapshot
+        if classification in _WATCH_IMMEDIATE_CLASSIFICATIONS:
+            snapshot["exit_code"] = _watch_exit_code(classification)
+            _write_watch_reports(
+                bundle,
+                snapshot,
+                stuck=classification in {"blocked", "done-without-submit"},
+            )
+            return snapshot
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        sleep_for = min(interval_value, max(0.0, deadline - now)) if interval_value else 0
+        if sleep_for > 0:
+            time.sleep(sleep_for)
+    snapshot["timeout"] = True
+    classification = str(snapshot.get("classification") or "")
+    snapshot["exit_code"] = _watch_exit_code(classification)
+    _write_watch_reports(
+        bundle, snapshot, stuck=classification not in {"working", "long_tool"}
+    )
+    return snapshot

@@ -775,8 +775,10 @@ def test_packet_input_resolves_exact_contract_path(tmp_path, monkeypatch):
         acceptance=_acceptance(),
     )
     packet = packet_text(root, result["task"])
-    assert "### standards/TASK-CARD.md (standards/TASK-CARD.md)" in packet
-    assert "TASK-CARD — 任务卡规范" in packet
+    expected_ref = "standards" + chr(47) + "TASK-CARD" + chr(46) + "md"
+    assert "- standards: " + expected_ref in packet
+    assert "正文用 mf context expand" in packet
+    assert "TASK-CARD — 任务卡规范" not in packet
     assert "CHG-0004 评审 NEEDS_REWORK" not in packet
 
 

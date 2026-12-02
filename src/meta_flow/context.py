@@ -102,6 +102,49 @@ def _in_progress_tasks(contract: Path, delivery: str | None) -> list[dict[str, A
     return tasks
 
 
+def _task_session_ids(task: dict[str, Any]) -> list[str]:
+    ids: list[str] = []
+    lease = task.get("lease") if isinstance(task.get("lease"), dict) else {}
+    review = task.get("review") if isinstance(task.get("review"), dict) else {}
+    independence = (
+        review.get("independence") if isinstance(review.get("independence"), dict) else {}
+    )
+    for value in (
+        lease.get("session_id"),
+        independence.get("session_id"),
+        task.get("implemented_session_id"),
+    ):
+        text = str(value or "").strip()
+        if text and text not in ids:
+            ids.append(text)
+    return ids
+
+
+def _task_started_key(task: dict[str, Any]) -> str:
+    lease = task.get("lease") if isinstance(task.get("lease"), dict) else {}
+    return str(lease.get("started_at") or task.get("started_at") or "")
+
+
+def _current_tasks(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """R3-P4-T012：只认当前会话的最新 in_progress 任务，避免错误继承。
+
+    M1（BUG-0030）：任务已记录 session_id 且与当前会话不一致时 fail-closed；
+    仅 legacy（未记录 session_id）的唯一活动任务可回退。
+    """
+    if not tasks:
+        return []
+    from . import roles
+
+    sid = roles.current_session_id()
+    if sid:
+        matched = [task for task in tasks if sid in _task_session_ids(task)]
+        if matched:
+            return [max(matched, key=_task_started_key)]
+    if len(tasks) == 1 and not _task_session_ids(tasks[0]):
+        return tasks
+    return []
+
+
 def _task_bundle_prefix(task: dict[str, Any]) -> str:
     task_id = str(task.get("id") or "")
     parts = task_id.split("-")
@@ -122,6 +165,11 @@ def _path_in_prefix(relative: str, prefix: str) -> bool:
         return False
     rel = relative.replace("\\", "/").lstrip("/")
     return rel == prefix.rstrip("/") or rel.startswith(prefix)
+
+
+def _impl_wt_path(path: Path) -> bool:
+    """旧 .impl-wt 工作副本不得进入 expand 白名单（R3-P4-T012）。"""
+    return ".impl-wt" in path.parts
 
 
 def _bundle_allowed(relative: str, tasks: list[dict[str, Any]]) -> bool:
@@ -292,8 +340,13 @@ def expand(
         delivery = _worker_delivery(worker_root)
         if not delivery:
             raise ContextError(f"交付库缺少 delivery.yaml，无法确定作用域: {worker_root}")
-        tasks = _in_progress_tasks(contract, delivery)
+        tasks = _current_tasks(_in_progress_tasks(contract, delivery))
     target, display = _resolve_expand_target(project_path, contract, relative_path)
+    if _impl_wt_path(target):
+        raise ContextError(
+            "旧 .impl-wt 工作副本路径不可读（fail-closed）；"
+            "请使用当前交付库路径"
+        )
     if target.is_relative_to(contract):
         relative = target.relative_to(contract).as_posix()
         if relative.startswith("archive/") and role != "maintainer":
@@ -357,6 +410,11 @@ def expand(
             f"请求区间 {begin}..{finish} 共 {finish - begin} 字节，超过 --max-bytes {max_bytes}；"
             "请缩小区间"
         )
+    if finish - begin > MAX_READ_BYTES:
+        raise ContextError(
+            f"单段 {begin}..{finish} 共 {finish - begin} 字节，超过 expand 上限 "
+            f"{MAX_READ_BYTES}；请用 --start 与 --end 或 --max-bytes 分段读取"
+        )
     if begin > size:
         raise ContextError(f"--start {begin} 超出文件大小 {size}")
     data = target.read_bytes()
@@ -417,7 +475,7 @@ def hot_files(project: str | Path) -> dict[str, Any]:
         delivery = _worker_delivery(detected_root)
         if detected_root is None or not delivery:
             raise ContextError("worker 无交付根绑定；请用 --project-dir 指定交付库")
-        tasks = _in_progress_tasks(contract, delivery)
+        tasks = _current_tasks(_in_progress_tasks(contract, delivery))
         files = []
         total_bytes = 0
         for task in tasks:

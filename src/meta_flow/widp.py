@@ -46,6 +46,9 @@ DISPATCH_STATUSES = frozenset(
 # IT（实施任务）类型；design/review 不引用 SP，release task 单独计数。
 IT_KINDS = frozenset({"implement", "fix", "verify"})
 IT_PHASES = frozenset({"P3", "P4", "P5"})
+# P4/P5 轻量 IT 可用 spec_package: null + spec_lite；P2/P3 仍强制 accepted SP。
+DP_LITE_PHASES = frozenset({"P4", "P5"})
+SPEC_LITE_FIELDS = ("scope", "interfaces", "acceptance", "dependencies")
 ACTIVE_STATUSES = frozenset(
     {"draft", "ready", "in_progress", "submitted", "blocked", "rework", "rejected"}
 )
@@ -160,6 +163,91 @@ def design_meta_list(
     return items
 
 
+def _dp_lite_dirs(contract: Path, roadmap_id: str) -> list[Path]:
+    """P4 与 P5 的 DP-lite 来源：阶段 design 目录与 R2 P4 先例的 specs 目录。
+
+    P2 冻结设计仍只从 P2 design 目录读取（design_meta_list 不变）。
+    """
+    dirs = [
+        contract / "roadmap" / roadmap_id / "phases" / phase / "design"
+        for phase in sorted(DP_LITE_PHASES)
+    ]
+    dirs.append(contract / "specs")
+    return dirs
+
+
+def dp_lite_meta_list(
+    contract: Path, roadmap_id: str, *, accepted_only: bool = False
+) -> list[tuple[Path, dict[str, Any]]]:
+    """读取本 R 的 P4 与 P5 DP-lite（阶段 design 或 specs，只读）。"""
+    from . import design as design_module
+
+    items: list[tuple[Path, dict[str, Any]]] = []
+    seen: set[Path] = set()
+    for directory in _dp_lite_dirs(contract, roadmap_id):
+        for path in sorted(directory.glob("DP-*.md")):
+            resolved = path.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            try:
+                meta = design_module.read_design(path)
+            except Exception:
+                continue
+            if str(meta.get("roadmap") or roadmap_id) != roadmap_id:
+                continue
+            if str(meta.get("phase") or "") not in DP_LITE_PHASES:
+                continue
+            if accepted_only and meta.get("status") != "accepted":
+                continue
+            items.append((path, meta))
+    return items
+
+
+def find_dp_lite(
+    contract: Path, roadmap_id: str, dp_id: str
+) -> tuple[Path, dict[str, Any]] | None:
+    """按 id 查找 P4 与 P5 DP-lite，供 mf design 命令兜底。"""
+    for path, meta in dp_lite_meta_list(contract, roadmap_id):
+        if str(meta.get("id") or path.stem) == dp_id:
+            return path, meta
+    return None
+
+
+def task_scope_mode(task: dict[str, Any]) -> str:
+    scope = task.get("scope")
+    scope = scope if isinstance(scope, dict) else {}
+    return str(scope.get("mode") or "single_subproject")
+
+
+def spec_lite_issues(task: dict[str, Any]) -> list[str]:
+    """校验 P4 与 P5 轻量 IT 的任务内规格（scope、interfaces、acceptance、dependencies）。"""
+    raw = task.get("spec_lite")
+    if raw is None:
+        return []
+    if not isinstance(raw, dict):
+        return ["spec_lite 必须是映射（scope、interfaces、acceptance、dependencies）"]
+    errors: list[str] = []
+    scope = raw.get("scope")
+    if not isinstance(scope, str) or not scope.strip():
+        errors.append("spec_lite.scope 必须是非空字符串")
+    for key in SPEC_LITE_FIELDS:
+        if key == "scope":
+            continue
+        value = raw.get(key)
+        if value is None:
+            errors.append(f"spec_lite.{key} 缺失")
+            continue
+        if not isinstance(value, list):
+            errors.append(f"spec_lite.{key} 必须是列表")
+            continue
+        if key == "acceptance" and not [
+            item for item in value if str(item).strip()
+        ]:
+            errors.append("spec_lite.acceptance 不能为空")
+    return errors
+
+
 def spec_packages(meta: dict[str, Any]) -> list[dict[str, Any]]:
     raw = meta.get("spec_packages")
     if not isinstance(raw, list):
@@ -232,28 +320,49 @@ def validate_spec_packages(meta: dict[str, Any]) -> list[str]:
 
 
 def collect_spec_packages(
-    contract: Path, roadmap_id: str, *, accepted_designs_only: bool = True
+    contract: Path,
+    roadmap_id: str,
+    *,
+    accepted_designs_only: bool = True,
+    include_dp_lite: bool = True,
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
-    """合并本 R 全部 DP 的 SP；重复 id 视为错误（SPM 无孤儿/无重复）。"""
+    """合并本 R 的 SP（P2 设计加 P4 与 P5 DP-lite）；重复 id 视为错误。"""
     packages: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
-    for path, meta in design_meta_list(
-        contract, roadmap_id, accepted_only=accepted_designs_only
-    ):
-        for entry in spec_packages(meta):
-            sp_id = str(entry.get("id") or "").strip()
-            if not sp_id:
-                continue
-            if sp_id in packages:
-                errors.append(
-                    f"SP {sp_id} 在多个设计包重复定义: "
-                    f"{packages[sp_id]['_design']} / {path.name}"
-                )
-                continue
-            record = dict(entry)
-            record["_design"] = path.name
-            record["_design_status"] = meta.get("status")
-            packages[sp_id] = record
+    sources = [
+        (
+            "p2",
+            design_meta_list(
+                contract, roadmap_id, accepted_only=accepted_designs_only
+            ),
+        )
+    ]
+    if include_dp_lite:
+        sources.append(
+            (
+                "dp_lite",
+                dp_lite_meta_list(
+                    contract, roadmap_id, accepted_only=accepted_designs_only
+                ),
+            )
+        )
+    for source, designs in sources:
+        for path, meta in designs:
+            for entry in spec_packages(meta):
+                sp_id = str(entry.get("id") or "").strip()
+                if not sp_id:
+                    continue
+                if sp_id in packages:
+                    errors.append(
+                        f"SP {sp_id} 在多个设计包重复定义: "
+                        f"{packages[sp_id]['_design']} 与 {path.name}"
+                    )
+                    continue
+                record = dict(entry)
+                record["_design"] = f"{source}:{path.name}"
+                record["_design_status"] = meta.get("status")
+                record["_source"] = source
+                packages[sp_id] = record
     return packages, errors
 
 
@@ -288,7 +397,9 @@ def freeze_spm(
 ) -> Path | None:
     """P2 退出冻结 SPM；无 SP 时不写文件（空 P2 由 --empty 表达）。"""
     if packages is None:
-        packages, _errors = collect_spec_packages(contract, roadmap_id)
+        packages, _errors = collect_spec_packages(
+            contract, roadmap_id, include_dp_lite=False
+        )
     if not packages:
         return None
     entries = []
@@ -349,7 +460,9 @@ def validate_p2_exit(contract: Path, roadmap_id: str) -> dict[str, Any]:
     structural: list[str] = []
     for path, meta in accepted:
         structural.extend(f"{path.name}: {error}" for error in validate_spec_packages(meta))
-    packages, duplicates = collect_spec_packages(contract, roadmap_id)
+    packages, duplicates = collect_spec_packages(
+        contract, roadmap_id, include_dp_lite=False
+    )
     structural.extend(duplicates)
     if not packages:
         structural.append("P2 退出需要 SPM 中至少一个 SP")
@@ -406,7 +519,7 @@ def dispatch_issues(
     *,
     require_missing: bool = True,
 ) -> dict[str, list[str]]:
-    """IT 引用 SP 的派发校验；返回 errors/warnings（不抛异常）。"""
+    """IT 引用 SP 或 P4 与 P5 轻量 spec_lite 的派发校验；返回 errors 与 warnings。"""
     result: dict[str, list[str]] = {"errors": [], "warnings": []}
     kind = str(task.get("kind") or "")
     if kind in {"design", "review"} or kind not in IT_KINDS:
@@ -417,18 +530,71 @@ def dispatch_issues(
     if task.get("release_version"):
         # release task 独立计数，不要求 spec_package（DP-R2-01 §16.5）。
         return result
-    if str(task.get("phase") or "") not in IT_PHASES:
-        return result
+    phase = str(task.get("phase") or "")
     raw = task.get("spec_package")
+    lite = task.get("spec_lite")
+    if lite is not None and phase not in DP_LITE_PHASES:
+        # INV-1：spec_lite 仅 P4/P5 放行；其余阶段（P2/P3、P1/P6、未指定）
+        # 一律 fail-closed，避免在 IT_PHASES 早退前漏检。
+        lite_errors = spec_lite_issues(task)
+        if phase in {"P2", "P3"}:
+            lite_errors.append(
+                "P2 与 P3 IT 不得使用 spec_lite；必须引用 accepted SP"
+                "（TASK.yaml spec_package: SP-xx）"
+            )
+        else:
+            lite_errors.append(
+                "spec_lite 仅限 P4 与 P5 轻量 IT；当前 phase="
+                + (phase or "未指定")
+                + " 不得使用 spec_lite"
+            )
+        result["errors"].extend(lite_errors)
+        return result
+    if phase not in IT_PHASES:
+        return result
     if isinstance(raw, (list, tuple, dict)):
         result["errors"].append(
             "spec_package 必须是单个 SP id 字符串（一个 IT 只引用一个 SP）"
         )
         return result
+    if lite is not None:
+        lite_errors = spec_lite_issues(task)
+        if lite_errors:
+            result["errors"].extend(lite_errors)
+            return result
     sp_id = str(raw or "").strip()
     if not sp_id:
+        if phase in DP_LITE_PHASES:
+            if lite is None:
+                message = (
+                    "P4 与 P5 IT 必须引用 accepted SP 或提供 spec_lite"
+                    "（单子项目轻量 IT）"
+                )
+                (result["errors"] if require_missing else result["warnings"]).append(
+                    message
+                )
+                return result
+            if task_scope_mode(task) != "single_subproject":
+                result["errors"].append(
+                    "spec_lite 仅限单子项目轻量 IT；"
+                    "cross_subproject 与 workspace 必须引用 accepted SP"
+                )
+                return result
+            if not str(task.get("delivery") or "").strip():
+                result["errors"].append("spec_lite 任务必须绑定 delivery 子项目")
+                return result
+            result["warnings"].append(
+                "P4 与 P5 轻量 IT 使用 spec_lite（无 accepted SP）；"
+                "限单子项目，start 与 validate 记录 warning"
+            )
+            return result
         message = "IT 必须引用 accepted SP（TASK.yaml spec_package: SP-xx）"
         (result["errors"] if require_missing else result["warnings"]).append(message)
+        return result
+    if lite is not None:
+        result["errors"].append(
+            "spec_package 与 spec_lite 只能二选一；P4 与 P5 轻量 IT 使用 spec_lite"
+        )
         return result
     if not SP_ID_RE.fullmatch(sp_id):
         result["errors"].append(f"spec_package 非法: {sp_id}；应形如 SP-01")
@@ -438,7 +604,7 @@ def dispatch_issues(
     package = packages.get(sp_id)
     if package is None:
         result["errors"].append(
-            f"spec_package {sp_id} 未找到 accepted SP（DP spec_packages/SPM）"
+            f"spec_package {sp_id} 未找到 accepted SP（DP spec_packages 与 SPM）"
         )
         return result
     status = str(package.get("status") or "draft")
@@ -459,9 +625,15 @@ def dispatch_issues(
             for item in frozen.get("spec_packages") or []
             if isinstance(item, dict)
         }
+        source = str(package.get("_source") or "")
         if sp_id not in frozen_map:
+            if source == "p2":
+                result["errors"].append(
+                    f"SP {sp_id} 在 P2 SPM 冻结后新增；需 CHG 重新基线后再派发"
+                )
+        elif source == "dp_lite":
             result["errors"].append(
-                f"SP {sp_id} 在 P2 SPM 冻结后新增；需 CHG 重新基线后再派发"
+                f"SP {sp_id} 已在 P2 SPM 冻结；不得以 P4 与 P5 DP-lite 重新定义"
             )
         elif _normalized_identity(frozen_map[sp_id]) != _normalized_identity(package):
             result["errors"].append(
@@ -554,7 +726,7 @@ def p2_empty_p3_consistency(contract: Path, roadmap_id: str) -> list[str]:
 
 
 def check(contract: Path, roadmap_id: str) -> list[str]:
-    """docmodel/doctor 非阻断检查（WIDP 结构与派发一致性）。"""
+    """docmodel 与 doctor 非阻断检查（WIDP 结构与派发一致性）。"""
     if not structured_roadmap(contract, roadmap_id):
         return []
     issues: list[str] = []
@@ -569,7 +741,15 @@ def check(contract: Path, roadmap_id: str) -> list[str]:
                 f"WIDP {path.name}: {error}"
                 for error in validate_spec_packages(meta)
             )
-    packages, duplicates = collect_spec_packages(contract, roadmap_id)
+    for path, meta in dp_lite_meta_list(contract, roadmap_id):
+        if meta.get("status") == "accepted" or str(
+            meta.get("pipeline") or ""
+        ).upper() == "WIDP":
+            issues.extend(
+                f"WIDP {path.name}: {error}"
+                for error in validate_spec_packages(meta)
+            )
+    _packages, duplicates = collect_spec_packages(contract, roadmap_id)
     issues.extend(f"WIDP SPM: {error}" for error in duplicates)
     number = roadmap_number(roadmap_id)
     from .state import read_current
@@ -585,21 +765,10 @@ def check(contract: Path, roadmap_id: str) -> list[str]:
         if not isinstance(data, dict) or data.get("kind") in {"design", "review"}:
             continue
         task_id = str(data.get("id") or path.parent.name)
-        spec_package = str(data.get("spec_package") or "").strip()
-        if spec_package:
-            result = dispatch_issues(contract, data, require_missing=False)
-            issues.extend(f"WIDP {task_id}: {error}" for error in result["errors"])
-        elif (
-            number is not None
-            and number >= 3
-            and str(data.get("status") or "") in ACTIVE_STATUSES
-            and data.get("kind") in IT_KINDS
-            and str(data.get("phase") or "") in IT_PHASES
-            and not data.get("release_version")
-        ):
-            issues.append(
-                f"WIDP {task_id}: IT 必须引用 accepted SP（spec_package）"
-            )
+        active = str(data.get("status") or "") in ACTIVE_STATUSES
+        require_missing = number is not None and number >= 3 and active
+        result = dispatch_issues(contract, data, require_missing=require_missing)
+        issues.extend(f"WIDP {task_id}: {error}" for error in result["errors"])
     if str(state.get("roadmap") or "") == roadmap_id:
         issues.extend(p2_empty_p3_consistency(contract, roadmap_id))
     return issues

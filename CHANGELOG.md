@@ -1,5 +1,65 @@
 # Changelog
 
+## 1.3.1 — 2026-12-02
+
+R3 P4 维护发布（REQ-0030：R3 上下文与文档冗余治理；SP-06 W1–W3）。完整内容见
+[RELEASE-NOTES](RELEASE-NOTES.md)。
+
+### Added
+
+- `mf task heartbeat` / `mf task watch`：任务心跳（`heartbeat.json`，state
+  working/waiting/long_tool/blocked/error/done，默认 working）与有界轮询
+  （默认 notify-only；`--stop-on-stuck` 只停止 heartbeat.session_id 匹配的
+  background agent）；`watch-report.json`/`stuck-report.md`；退出码 0/2/3/4/5/6。
+- 后台派发卡模板 `templates/DISPATCH-CARD.md`；manager/worker/reviewer 会话边界与
+  阶段点交接提示词/技能同步。
+- P4/P5 单子项目轻量任务 spec_lite 派发（MFP-0068）：`spec_package: null` +
+  `spec_lite`；`mf task create --spec-lite`；`mf design list/show/accept` 对
+  P4/P5 DP-lite 兜底。
+- 任务包 >64KB 大文件入口索引（行号/字节偏移）；`mf context expand`
+  `--start/--end/--max-bytes` 分段与 READ-LOG。
+
+### Changed
+
+- task packet / review-packet 瘦身与证据组织 warning（不阻断提交/验证）。
+- 读取策略：`.impl-wt` fail-closed；review_scope 继承目标任务 allowed_paths；
+  review-packet 超预算输出 `## Truncation notice`。
+- 角色提示词“工具输出与命令速查”；输出压缩规范与 W4 baseline/after 统计口径。
+- 新增 1.3.1 专题文档（READ-POLICY/TOOL-OUTPUT/HEARTBEAT-WATCH/MAINTENANCE）；
+  README/USER-MANUAL/CHANGELOG 与发布说明同步。
+
+### Fixed
+
+- F3：`docs/RELEASE-NOTES-1.3.0-DRAFT.md` 更正为 26 个工作项（32 个有效 MFP 记录
+  合并），并标注历史草稿。
+- F6：heartbeat `state=error` 归入 watch `blocked`（退出码 2）已文档化，与实现一致。
+
+### Residual risks
+
+- W4 独立验证 PASS_WITH_RISK；F1/F2 由发布门确认/接受；1.3.0 已接受风险
+  （BUG-0026/0019/0020、F5/F7/F9、T014 R1–R4）不变。
+
+## 1.3.0 — 2026-12-02
+
+R3 首发：角色职责与流程可用性治理（REQ-0029；SP-01..SP-05）。完整内容见
+[RELEASE-NOTES](RELEASE-NOTES.md)。
+
+### Added
+
+- 项目身份（project_id/project_kind）贯穿安装/任务/角色锚点；task kind→owner；
+  review 独立性（不同 owner/session）；外部动作授权；designer grant。
+- SP-02 GUARD / SP-03 STATE / SP-05 PROCESS 的路径解析、提交快照、submit/blocked
+  与 review rework 规则。
+
+### Changed
+
+- install/upgrade 绑定回填与真实 contract 同步门禁；发布步骤表与 next_owner；
+  会话内外部授权；生产 maintainer 隔离与 MFP 同步；READ-LOG 去 dirty。
+
+### Fixed
+
+- BUG-0021/0022/0023/0024/0025/0027 closed；W1 回归 11 项通过。
+
 ## 1.2.3 — 2026-11-29
 
 ### Added

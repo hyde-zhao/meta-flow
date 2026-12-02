@@ -1,5 +1,101 @@
 # 发布说明
 
+## 1.3.1（V1/R3 P4：R3 上下文与文档冗余治理）
+
+- 版本：1.3.1（V1/R3）
+- 日期：2026-12-02
+- 状态：**P4 发布候选（准备完成，未发布）**。版本单源同步
+  `pyproject.toml`、`src/meta_flow/__init__.py`、`delivery.yaml` 与本节；
+  正式 freeze、安装升级 smoke、tag、push 与安装面发布由 maintainer 在用户授权后
+  执行；RELEASE-1.3.1 manifest 与真实 contract 同步同由 maintainer 完成。
+- 范围：REQ-0030（R3 上下文与文档冗余治理）；SP-06 W1–W3 工作项与 W4 独立验证。
+  1.3.1 不新增安全硬化承诺；branch guard/外部动作绕过等残余风险继续按 R4 处理。
+
+### Added
+
+- **后台任务监视与派发（W1，T007/T010，CHG-0015/0016）**：
+  - `mf task heartbeat <task> --state ...`：仅 `in_progress` 且 lease 有效的执行者
+    可写，落盘任务 bundle 的 `heartbeat.json`（`task/session_id/state/step/
+    last_tool/note/owner/lease_expires_at/at`）；state 取值
+    `working`（默认）/`waiting`/`long_tool`/`blocked`/`error`/`done`；
+    缺少 session_id 拒绝。
+  - `mf task watch <task> --timeout/--stale/--interval`：有界轮询任务状态/lease、
+    heartbeat、`claude agents --json` 与 session JSONL；默认 **notify-only**，
+    仅在 `--stop-on-stuck` 时停止 heartbeat.session_id 匹配的 background agent；
+    写 `watch-report.json`，告警时另写 `stuck-report.md`；退出码 0 done/cancelled、
+    2 blocked/waiting、3 working/long_tool、4 stuck、5 done-without-submit、
+    6 legacy。
+  - 会话边界与后台派发卡：`templates/DISPATCH-CARD.md`
+    （task/role/cwd/agent/owner/session_id/spawn_state/log/next_owner/fallback/
+    check_command/heartbeat/watch）；manager/worker/reviewer 提示词与技能同步
+    “一次会话一个任务、阶段点交接、`submitted` 是唯一完成信号”。
+- **P4/P5 轻量派发（W1，T005，MFP-0068/BUG-0013）**：P4/P5 单子项目轻量任务允许
+  `spec_package: null` + `spec_lite`（scope/interfaces/acceptance/dependencies），
+  start/validate 记录 warning 不硬失败；`mf task create --spec-lite <yaml|json>`
+  支持文件或内联；`mf design list/show/accept` 对 P4/P5 DP-lite 兜底；P2/P3
+  冻结基线与 P2 SPM 不改写。
+- **大文件入口索引（W2，T012）**：任务包 `## Code entry index` 对 >64KB 文件追加
+  Top 入口（Python 顶层 class/def、Markdown 1–3 级标题，行号+起始字节偏移，
+  最多 5 个文件×12 入口），读取先索引后分段。
+
+### Changed
+
+- **packet 与证据组织（W2，T011，PROC-R05–R07/A5–A7）**：task packet 的 Task 段改为
+  任务摘要、Inputs 段只给索引；review-packet 不再复制完整 packet/dev-record/handoff，
+  改为 target 摘要、流程文件摘要、diff stat 与关键 hunk、证据 sha256 与按 acceptance
+  归组索引；document/design 无 diff 不硬失败；submit/verify 对证据碎片化、
+  缺场景汇总、三层重复写 warning 与 ledger（不阻断）。
+- **读取策略（W2，T012，PROC-R08/A8）**：`mf context expand --start/--end/--max-bytes`
+  分段读取并写 READ-LOG，非法区间、非 UTF-8 边界、超 256KB 单段拒绝；
+  `.impl-wt` 路径 fail-closed（即使 allowed_paths 显式包含）；review 任务 start 把
+  目标 allowed_paths 继承到 `review.scope`（记录 `scope_inherited_from`），
+  guard/context 只认当前会话最新 in_progress 任务；review-packet 超预算不再硬失败，
+  输出 `## Truncation notice` 与 `--review-packet`/expand 提示。
+- **工具输出压缩（W2，T015，PROC-R09/A8）**：角色提示词增加“工具输出与命令速查”；
+  pytest `-q` + 摘要/尾部、git `--stat/--name-only`、grep 限定路径 + `-n`、
+  Bash 只回传退出码/关键行/证据路径，全量日志落 evidence；`docs/TOOL-OUTPUT-1.3.1.md`
+  固定 W4 baseline/after 统计口径（Bash tool_result 字符降幅目标 ≥30%，证据完整性
+  不降低）。
+- **文档治理（W3）**：新增 `docs/READ-POLICY-1.3.1.md`、`docs/TOOL-OUTPUT-1.3.1.md`、
+  `docs/HEARTBEAT-WATCH-1.3.1.md`、`docs/MAINTENANCE-1.3.1.md`；
+  `RELEASE-NOTES.md`/`USER-MANUAL.md`/`README.md`/`CHANGELOG.md` 同步 1.3.1 范围。
+
+### Fixed
+
+- **F3**：交付库 `docs/RELEASE-NOTES-1.3.0-DRAFT.md` 陈旧“31 个工作项（37 项有效
+  MFP）”清零：标注为历史草稿，并更正为正式 1.3.0 发布说明的“26 个工作项
+  （32 个有效 MFP 记录合并）”。
+- **F6**：heartbeat state 文档与实现一致：state 取值、默认 `working`、
+  `owner/lease_expires_at` 字段与 CLI 实测一致；`state=error` 由 `mf task watch`
+  归类为 `blocked`（退出码 2），已写入 `docs/HEARTBEAT-WATCH-1.3.1.md`。
+
+### Residual risks（发布门由用户确认）
+
+- **W4 独立验证结论 PASS_WITH_RISK；F1、F2 为已记录风险，由发布门确认/接受**
+  （具体内容与证据见 W4 验证记录）。本发布说明不把 F1/F2 表述为已修复。
+- BUG-0026（F4）与 BUG-0019/0020（branch guard/外部动作绕过硬化）继续按 R4 安全
+  阶段处理；F5/F7/F9 与 T014 R1–R4 的 1.3.0 结论不变。
+- REQ-0014/0022（DSH Web/非 CLI 确认渠道）保留长远目标。
+
+### Upgrade notes
+
+- 从 1.3.0 升级：`mf dev install --yes` 后对项目根/contract/子项目执行
+  `mf upgrade --dry-run` 预检，处理 `.new`/`custom_skipped` 后执行实际 upgrade；
+  `mf doctor`/`mf skill validate` 应通过。
+- 1.3.1 无安装面变更；新增 `mf task heartbeat/watch` 与 `mf task create --spec-lite`
+  无需迁移，按需使用；后台派发卡模板随 `mf upgrade` 分发。
+
+### Evidence
+
+- 版本一致性（A1）：`pyproject.toml`、`src/meta_flow/__init__.py`、`delivery.yaml`
+  与本节均为 1.3.1。
+- 文档检查（A2/A3）：F3/F6 修正见任务 bundle 与
+  `docs/RELEASE-NOTES-1.3.0-DRAFT.md`、`docs/HEARTBEAT-WATCH-1.3.1.md`。
+- 任务卡 A4 命令（`mf dev install --yes`、`mf upgrade --dry-run`、`mf doctor`、
+  `mf skill validate`）与 A5（RELEASE-1.3.1 manifest、`mf release check
+  --require-tag`、tag/push）按发布步骤由 worker 提供可复核证据、由
+  manager/maintainer 在用户 2026-12-02 授权后执行终验。
+
 ## 1.3.0（V1/R3 首发：角色职责与流程可用性治理）
 
 - 版本：1.3.0（V1/R3）

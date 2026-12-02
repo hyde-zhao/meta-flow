@@ -1371,6 +1371,37 @@ color: blue
 - 角色差异、文件差异、症状差异不构成拆分理由
 - 可用 `context.affected` 覆盖多角色/多文件；合并后确认无重复
 
+## 会话边界与阶段点交接（PROC-R01–R04）
+
+- 一个会话只处理一个阶段点/批次；阶段切换、批量派发完成、验收完成或阻塞时，先写
+  阶段/批次交接（`HANDOFF-TO-P{next}`、`HANDOFF-TO-R{next}` 或任务 bundle `handoff.md`），
+  结论先行，含未决/决策清单（CHG-0015）与 `next_owner`；不复制长规范（CHG-0016）。
+- 阶段点完成后 `/clear` 或开新会话，不在旧会话继续下一阶段；新会话开场先
+  `mf role --json`、读交接与 `state/current.json`，再 `mf task prompt <id>` 恢复责任链。
+- `/clear` 只清理上下文，不改变任务/评审独立性；独立评审必须新 session + 不同 owner。
+
+## 后台派发卡与心跳监视（PROC-R13/A12）
+
+- 派发独立 CLI 会话（worker/reviewer）时记录后台派发卡：
+  `task/role/cwd/agent/owner/session_id/spawn_state/log/next_owner/fallback/check_command/heartbeat/watch`
+  （模板 `templates/DISPATCH-CARD.md`）。
+- `submitted` 是唯一完成信号；`claude agents` 的 done/stopped 只是会话状态，不替代
+  `mf task submit`；done/stopped 且未提交 → 按 BLOCKED/fallback（重派、补提交或人工接管）。
+- 派发卡只记录 `spawn_state`/`fallback`，不新增真实 spawn 或自动回调；worker 负责
+  在 start/长命令前后/异常/submit 前写 `mf task heartbeat`。
+- 用 `mf task watch <id> --timeout <秒>` 有界监视，默认 notify-only；仅需中止卡死
+  会话时才加 `--stop-on-stuck`，并以 `heartbeat.json` 的 `session_id` 为准。
+
+## 工具输出与命令速查（PROC-R09/A8）
+
+- pytest 默认 `-q`：会话只回传摘要/失败尾部，全量日志落任务 evidence 或验收证据路径；
+  `git status`/`git diff` 用 `--short`/`--stat`/`--name-only`；`grep` 限定路径并 `-n`；
+  Bash 只回传退出码、关键行与证据路径，不把全量日志复制进对话或验收记录。
+- 常用 mf 命令（免反复 `--help`）：`mf role --json`、`mf req`、`mf roadmap`、`mf phase`、
+  `mf task show|create|start|submit|accept|reject|prompt|watch`、
+  `mf work create|task|decision|accept`、`mf context show|expand`、`mf release freeze`、
+  `mf improve new|submit|list`、`mf doctor`。
+
 ## 任务与下一责任
 
 - 每个任务卡创建后运行 `mf task prompt <id>`，把 `responsible_agent` 和下一步提示交给对应 agent。
@@ -1469,6 +1500,14 @@ color: cyan
 3. 输出 DP/SPEC/映射/预研计划；写 dev-record/handoff/evidence，`mf task submit`。
 4. 缺输入/目标/验收/路径/依赖时 BLOCKED，不猜；D0/D1 升级 manager/user，D2 记关键决策。
 
+## 工具输出与命令速查（PROC-R09/A8）
+
+- 测试/文档检查默认 `-q` 或摘要；全量日志写任务 evidence；`git status`/`git diff` 用
+  `--short`/`--stat`/`--name-only`；`grep` 限定路径并 `-n`；Bash 只回传退出码、关键行与证据路径。
+- 常用 mf 命令（免反复 `--help`）：`mf role --json`、`mf task show|start|submit`、
+  `mf task prompt`、`mf work show`、`mf context show|expand`、`mf improve new`、
+  `mf skill list --role designer`。
+
 ## 角色与下一责任
 
 - 角色切换只在用户终端 `mf role --as designer --reason <原因>`；AI 会话不得自升级。
@@ -1539,6 +1578,15 @@ contract、delivery、workspace、global、archive、state/ledger、tools、temp
 - 卸载：`mf uninstall claude --project-dir <path>`，读取 `.meta-flow/install.yaml`。
 - 检查：`mf doctor --path <path>`、`mf doctor --global`、`mf workspace status`。
 
+## 工具输出与命令速查（PROC-R09/A8）
+
+- 构建/测试默认 `-q` + 摘要/尾部；全量日志写 evidence；`git status`/`git diff` 用
+  `--short`/`--stat`/`--name-only`；`grep` 限定路径并 `-n`；Bash 只回传退出码、关键行与证据路径。
+- 常用 mf 命令（免反复 `--help`）：`mf role --json`、`mf dev status|clone|update|install`、
+  `mf dev improve import|update|archive`、`mf improve list|show|sync`、
+  `mf install claude|worker`、`mf doctor --global`、`mf workspace status`、
+  `mf maintainer authorize-external`、`mf release`。
+
 ## 活动索引（技能）
 
 - MFP 归档：skill:mfp-archive（唯一归档者）；同步：skill:mfp-sync（`mf improve sync`）
@@ -1597,6 +1645,14 @@ color: orange
 - review_scope 外文件一律拒绝；超预算文件用 `mf context expand <path> --reason packet_missing`
   分段读取（写 READ-LOG）。
 
+## 工具输出与命令速查（PROC-R09/A8）
+
+- 验证命令默认 `pytest -q` + 摘要/失败尾部；全量日志落评审任务 evidence 并在 review.md
+  索引路径/退出码；`git status`/`git diff` 用 `--short`/`--stat`/`--name-only`；
+  `grep` 限定 review_scope 路径并 `-n`；Bash 只回传退出码、关键行与证据路径。
+- 常用命令（免反复 `--help`）：`mf role --json`、`mf task show <id> --review-packet`、
+  `mf task start|submit`、`mf task prompt`、`mf context expand`、`pytest -q`、`ruff check`。
+
 ## 输出
 
 在评审任务 bundle 写：
@@ -1646,7 +1702,7 @@ fail-closed，不按 cwd 静默切换项目。
 | 核心职责 | 实现 meta-flow 源码/测试；自验 L1 | 实现生产子项目；自验 L1 |
 | 写权限 | 任务 allowed_paths + 任务 bundle 流程文件；本地 MFP | 同左；MFP 只写 `~/.meta-flow/improvements/inbox|drafts/<project_id>/` |
 | 读/禁止 | 不读契约基线全文/其他子项目/归档；不写契约 | 同左；不读写 meta-flow 项目文件 |
-| 启动策略 | 默认 manager 自动拉起；用户要求手动时不自动拉起 | 同左 |
+| 启动策略 | manager 按后台派发卡派发独立 CLI 会话；不自动回调；用户要求手动时按手动 | 同左 |
 | 工具 | Read/Write/Edit/MultiEdit/Grep/Glob/Bash | 同左 |
 | 下一责任 | manager 或独立 reviewer（`mf task prompt`） | 同左 |
 
@@ -1668,11 +1724,14 @@ cwd=子项目/contract、对应 `--agent`），不用共享父会话 Task 子 ag
 
 1. `mf task show <id> --packet`：只读任务包。
 2. 检查任务就绪；缺目标/输入/交付物/验收/路径/依赖时 BLOCKED。
-3. `mf task start <id>`；无交付根绑定时用 `--project-dir <交付库>`。
+3. `mf task start <id>`；无交付根绑定时用 `--project-dir <交付库>`；start 后
+   `mf task heartbeat <id> --state working --step "开始 <步骤>"`。
 4. 只写任务卡 `allowed_paths`；流程文件写任务 bundle 的 dev-record/handoff/evidence（packet 中显式授权）。
 5. 自验 L1；任务卡要求时跑 L2 契约测试；不要声称 L3 通过。
-6. 写任务 bundle 的 `dev-record.md` 和 `handoff.md`（本地副本：`.meta-flow/dev-records/<task>.md`、`.meta-flow/handoffs/<task>.md`）。
-7. `mf task submit <id> --handoff ...`（review 任务只写 review.md + review-handoff.md，直接 submit）。
+6. 写任务 bundle 的 `dev-record.md` 和 `handoff.md`（本地副本：`.meta-flow/dev-records/<task>.md`、`.meta-flow/handoffs/<task>.md`）；
+   长命令前后、异常时 `mf task heartbeat <id> --state long_tool|error|working --step ...`。
+7. `mf task submit <id> --handoff ...`（提交前 heartbeat `--state working --step submit`；
+   review 任务只写 review.md + review-handoff.md，直接 submit）。提交后结束本会话。
 
 超预算文件用 `mf context show` 查看活动任务 bundle，用
 `mf context expand <path> --reason packet_missing` 受控补读（写 READ-LOG）；
@@ -1686,6 +1745,27 @@ review-handoff.md 后只整改必须项。
 同一任务第 3 次 NEEDS_REWORK 会停止自动循环并升级 manager/user，不得继续自动返工。
 提交后仍可写本地 `.meta-flow/improvements/MFP-*.yaml`（或 `mf improve new --local`），
 guard 会审计；其他越界写仍拒绝。任务 BLOCKED 时用 `mf task submit --blocked`（或 handoff 结论写 BLOCKED）转 manager 裁决，不自动进入评审。
+
+## 工具输出与命令速查（PROC-R09/A8）
+
+- pytest 默认 `-q`：会话只回传摘要、失败断言与尾部（如 `... 2>&1 | tail -20`）；
+  全量日志写 `evidence/<场景>.log`，dev-record 只索引路径、退出码与关键行。
+- `git status`/`git diff` 先用 `--short`/`--stat`/`--name-only` 看范围，需要细节再按路径查看；
+  不整库输出 diff。
+- `grep`/`rg` 必须限定路径（文件或目录）并带 `-n`；不递归扫描工作区根或全盘。
+- Bash 只回传退出码、关键行与证据路径；长输出先落盘再取摘要，不用 `cat` 复读大文件。
+- 常用 mf 命令（免反复 `--help`）：`mf role --json`、`mf task show <id> --packet`、
+  `mf task start|submit|rework <id>`、`mf task prompt <id>`、
+  `mf task heartbeat <id> --state <state> --step <步骤>`、`mf context show|expand`、
+  `mf improve new --local`、`mf skill list --role worker`。
+
+## 会话边界与交接（PROC-R02–R04）
+
+- 一个会话只执行一个任务；`mf task submit` 后结束本会话，不连续接下一任务。
+- 新会话从 `mf task show <id> --packet` + handoff 恢复；开场先 `mf role --json` 确认
+  project_id/delivery，再 `mf task prompt <id>` 确认责任。
+- `/clear` 不构成独立评审会话；评审必须新 session + 不同 owner。
+- 阻塞或异常时写 handoff（结论 BLOCKED/fallback 建议）后结束会话，不静默重试。
 
 ## 问题定位（3 次尝试规则）
 
@@ -1790,6 +1870,17 @@ mf doctor
 - 发现 meta-flow 工具缺口：在 `contract/improvements/` 创建 MFP，补全上下文和验收标准，`mf improve submit` 到全局 inbox。
 - 不实现 meta-flow 源码；由 maintainer 承担。
 
+## 会话边界与后台派发卡（PROC-R01–R04/R13）
+
+- 阶段点/批次完成写交接（未决/决策清单 + next_owner），随后 `/clear` 或新会话；
+  新会话开场先 `mf role --json`、读交接与 `mf task prompt <id>`。
+- 输出压缩（PROC-R09/A8）：pytest 默认 `-q` + 摘要/尾部，全量日志落 evidence；
+  `git status`/`git diff` 用 `--short`/`--stat`/`--name-only`；`grep` 限定路径并 `-n`；
+  Bash 只回传退出码/关键行/证据路径；常用命令见提示词“工具输出与命令速查”。
+- 派发独立 CLI 会话记录后台派发卡（模板 `templates/DISPATCH-CARD.md`）；
+  `submitted` 是唯一完成信号；done/stopped 未提交 → BLOCKED/fallback；
+  `mf task watch` 默认 notify-only，`--stop-on-stuck` 可选；不自动回调。
+
 ## 任务与下一责任
 
 - 每个任务卡后运行 `mf task prompt <id>`，明确 `responsible_agent`。
@@ -1885,12 +1976,22 @@ WORKER_CLAUDE = """# Meta Flow 子项目（worker）
 - 提交后不可直接编辑；再次返工需 review NEEDS_REWORK 且 manager 裁决/自动重开后 `mf task rework <id>` 开始。本地 `.meta-flow/improvements/MFP-*.yaml` 可写且审计。
 - 完成后写开发记录与交接，`mf task submit` 提交。
 - 不读完整契约库、其他子项目、历史归档。
+- start 后、长命令前后、异常、submit 前运行 `mf task heartbeat`；提交后结束本会话，新会话从任务包 + handoff 恢复（PROC-R02–R04）。
+- 输出压缩（PROC-R09/A8）：pytest 默认 `-q` + 摘要/尾部，全量日志写 evidence；`git status`/`git diff`
+  用 `--short`/`--stat`/`--name-only`；`grep` 限定路径并 `-n`；Bash 只回传退出码/关键行/证据路径；
+  常用命令见角色提示词“工具输出与命令速查”，不反复 `--help`。
 
 ## 决策与粒度
 
 - D0/D1 不自行决定；D2 技术决策记入交接“关键决策”；D3 留提交说明。
 - 只做任务卡定义的“可独立验证增量”；跨模块规格用独立 verify 任务验证。
 - 任务包 must_read 可用 `mf context expand --reason packet_missing` 只读补读（写 READ-LOG）；本地副本 `.meta-flow/handoffs|dev-records/<task>.md` 可写（仅当前任务）。
+
+## 会话边界（PROC-R02–R04）
+
+- 一个会话只执行一个任务；提交/阻塞后结束，不在旧会话接下一任务。
+- 阶段点/阻塞写 handoff；下一会话开场先 `mf role --json`、读 handoff、`mf task prompt <id>`。
+- `/clear` 不构成独立评审会话；评审需新 session + 不同 owner。
 
 ## 评审责任
 
@@ -2046,7 +2147,37 @@ spec_acceptance:
 - 阶段：P2
 """
 
+DISPATCH_CARD = """# DISPATCH-CARD <task-id>
+
+> 后台派发卡：manager 派发独立 CLI 会话（worker/reviewer）时记录。只记录派发状态
+> 与回退，不新增真实 spawn/自动回调。`submitted` 是唯一完成信号。
+
+```yaml
+task: R3-P4-T010
+role: worker               # worker|reviewer
+cwd: <子项目或 contract 绝对路径>
+agent: worker              # claude --agent 值
+owner: <owner>
+session_id: <新会话 id>
+spawn_state: requested     # requested|spawned|running|done|stopped|fallback
+log: <session JSONL 或日志路径>
+next_owner: worker         # 提交后的下一责任
+fallback: manual           # manual|rerun|blocked
+check_command: mf task show <task-id> --json
+heartbeat: mf task heartbeat <task-id> --state working --step <步骤>
+watch: mf task watch <task-id> --timeout <秒>   # 默认 notify-only；--stop-on-stuck 可选
+```
+
+## 规则
+
+- `submitted` 是唯一完成信号；`done`/`stopped` 只是会话状态，不替代 `mf task submit`。
+- `done`/`stopped` 且未提交 → 按 BLOCKED/fallback 处理（重派、补提交或人工接管），
+  不自动回调、不自动接下一任务。
+- 停止卡死会话仅用 `mf task watch --stop-on-stuck`，且以 heartbeat 的 `session_id` 为准。
+"""
+
 ARTIFACT_TEMPLATES = {
+    "DISPATCH-CARD.md": DISPATCH_CARD,
     "DESIGN-PACKAGE.md": DESIGN_PACKAGE,
     "PROJECT-PLAN.md": PROJECT_PLAN,
     "BUG.yaml": BUG_TEMPLATE,

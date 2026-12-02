@@ -18,7 +18,7 @@ budget: 任务包
 ## 步骤
 
 1. 逐条验收项执行定向测试（targeted → compatibility → full），记录层级与范围。
-2. 记录命令、期望、实际、退出码；失败保留日志。
+2. 记录命令、期望、实际、退出码；pytest 默认 `-q` + 摘要/失败尾部，全量日志写 evidence，不在会话/交接复制全量输出；失败保留日志。
 3. 安全任务跑负向矩阵并记录正/负例表与攻击面矩阵。
 4. 生命周期/发布/关闭变更必须做 R0/R1 历史只读回归：历史 ROADMAP/VERSION/release/manifest 内容与 hash 不变，legacy 只读命令不报错。
 5. 结果写入 evidence/ 与 dev-record；不声称 L2/L3 通过。
@@ -34,8 +34,14 @@ budget: 任务包
 
 ## 证据
 
-- evidence/ 日志、pytest/ruff/doctor 输出、历史 hash 对比。
+- evidence/ 日志（pytest `-q` 全量）、ruff/doctor 输出、历史 hash 对比；只索引路径与结论。
 
 ## 反模式
 
 - 用高层结论代替命令输出；只跑全量不跑定向；伪造通过；改写历史基线。
+
+## 证据组织
+
+- 每个场景或 acceptance 一个汇总，记录命令、期望、实际、退出码与 payload 指针。
+- 大 payload 归档到任务 bundle 的 evidence 目录并索引路径与 sha256；dev-record 只写摘要与指针，不复制完整日志或 diff。
+- 证据碎片化（大量小文件、缺场景汇总）只产生 warning，不阻断合规证据提交；建议先汇总再提交。

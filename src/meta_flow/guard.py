@@ -82,6 +82,15 @@ BASH_RUNTIME_PARTS = {
 def _runtime_part(part: str) -> bool:
     """运行时/构建目录：清理或写入不视为源码越界（MFP-0030）。"""
     return part in BASH_RUNTIME_PARTS or part.endswith(".egg-info")
+
+
+# R3-P4-T012/PROC-R08：`.impl-wt` 是旧实现工作副本目录；不得作为读取/写入
+# 白名单或扩大边界。即使任务 allowed_paths 显式包含，也 fail-closed。
+IMPL_WT_PART = ".impl-wt"
+
+
+def _impl_wt_path(path: Path) -> bool:
+    return IMPL_WT_PART in path.parts
 BASH_SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 MAX_SHELL_DEPTH = 4
 PROCESS_SUBST_RE = re.compile(r"[<>]\(([^()]*)\)")
@@ -709,6 +718,26 @@ def _delivery_write_allowed(
     return False
 
 
+def _delivery_read_allowed(
+    relative: str,
+    tasks: list[dict[str, Any]],
+    *,
+    base: Path | None = None,
+    session_id: str | None = None,
+) -> bool:
+    """R3-P4-T012：worker 交付库读取只认当前任务的 allowed_paths/review_scope。
+
+    之前交付库读取一律 allow，导致 review 任务可读 scope 外小文件；这里改为
+    与任务授权一致，review_scope 只来自当前任务（继承目标 allowed_paths）。
+    """
+    for task in _current_tasks(tasks, session_id):
+        paths = [str(item) for item in task.get("allowed_paths") or []]
+        paths.extend(_review_scope_paths(task, None))
+        if _matches(relative, paths, base=base):
+            return True
+    return False
+
+
 def _path_under_known_delivery(path: Path, workspace_root: Path | None) -> bool:
     if workspace_root is None:
         return False
@@ -942,6 +971,51 @@ def _active_tasks(contract: Path, delivery: str | None) -> list[dict[str, Any]]:
     return items
 
 
+def _task_session_ids(task: dict[str, Any]) -> list[str]:
+    """任务绑定的会话 id：lease（新任务）、评审独立性、实现提交记录。"""
+    ids: list[str] = []
+    lease = task.get("lease") if isinstance(task.get("lease"), dict) else {}
+    review = task.get("review") if isinstance(task.get("review"), dict) else {}
+    independence = (
+        review.get("independence") if isinstance(review.get("independence"), dict) else {}
+    )
+    for value in (
+        lease.get("session_id"),
+        independence.get("session_id"),
+        task.get("implemented_session_id"),
+    ):
+        text = str(value or "").strip()
+        if text and text not in ids:
+            ids.append(text)
+    return ids
+
+
+def _task_started_key(task: dict[str, Any]) -> str:
+    lease = task.get("lease") if isinstance(task.get("lease"), dict) else {}
+    return str(lease.get("started_at") or task.get("started_at") or "")
+
+
+def _current_tasks(
+    tasks: list[dict[str, Any]], session_id: str | None = None
+) -> list[dict[str, Any]]:
+    """R3-P4-T012：只认当前会话的最新 in_progress 任务。
+
+    review_scope 只继承目标任务；不得用其他任务/其他会话的 scope 扩大读取。
+    M1（BUG-0030）：任务已记录 session_id 且与当前会话不一致时 fail-closed；
+    仅 legacy（未记录 session_id）的唯一活动任务可回退。
+    """
+    if not tasks:
+        return []
+    sid = roles.current_session_id(session_id)
+    if sid:
+        matched = [task for task in tasks if sid in _task_session_ids(task)]
+        if matched:
+            return [max(matched, key=_task_started_key)]
+    if len(tasks) == 1 and not _task_session_ids(tasks[0]):
+        return tasks
+    return []
+
+
 def _cross_project_read_allowed(
     path: Path,
     tasks: list[dict[str, Any]],
@@ -1133,9 +1207,13 @@ def _review_scope_match(
     contract: Path | None = None,
     *,
     base: Path | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any] | None:
-    """review 与 verify 任务可只读 review_scope 内文件（MFP-0027 与 ROLE-R14）。"""
-    for task in tasks:
+    """review 与 verify 任务可只读 review_scope 内文件（MFP-0027 与 ROLE-R14）。
+
+    R3-P4-T012：只检查当前会话/当前任务；不得用其他评审任务的 scope 放行。
+    """
+    for task in _current_tasks(tasks, session_id):
         if task.get("kind") not in {"review", "verify"}:
             continue
         scope = _review_scope_paths(task, contract)
@@ -3188,6 +3266,12 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
     for path in paths:
         if deny_reason is not None:
             break
+        if role == "worker" and _impl_wt_path(path):
+            deny_reason = (
+                "旧 .impl-wt 工作副本路径不可读/写（fail-closed）；"
+                "请使用当前交付库路径，不得用旧副本扩大读取边界"
+            )
+            break
         global_write = (
             _global_home_write_error(
                 path,
@@ -3285,7 +3369,12 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
                 own = _bundle_match(relative, tasks)
                 review_target = _review_target_match(relative, tasks)
                 review_output = _review_output_match(relative, tasks)
-                review_scope = _review_scope_match(relative, tasks, contract)
+                review_scope = _review_scope_match(
+                    relative,
+                    tasks,
+                    contract,
+                    session_id=payload.get("session_id"),
+                )
                 verifier_output = _verifier_bundle_match(relative, tasks)
                 if not (
                     own
@@ -3353,8 +3442,27 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
                 ):
                     deny_reason = f"worker Bash 写入不在任务 allowed_paths 内: {relative}"
                     continue
+                if (
+                    not write_all
+                    and read_like
+                    and not _delivery_read_allowed(
+                        relative,
+                        tasks,
+                        base=role_root,
+                        session_id=payload.get("session_id"),
+                    )
+                ):
+                    deny_reason = (
+                        "worker Bash 只能读当前任务 allowed_paths/review_scope "
+                        f"内的交付库文件: {relative}"
+                    )
+                    continue
                 reviewed = _review_scope_match(
-                    relative, tasks, contract, base=role_root
+                    relative,
+                    tasks,
+                    contract,
+                    base=role_root,
+                    session_id=payload.get("session_id"),
                 )
                 if (
                     read_like
@@ -3498,6 +3606,11 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
             target=display(path),
         )
 
+    if role == "worker" and _impl_wt_path(path):
+        return deny(
+            "旧 .impl-wt 工作副本路径不可读/写（fail-closed）；"
+            "请使用当前交付库路径，不得用旧副本扩大读取边界"
+        )
     if anchor_error is not None:
         return deny(anchor_error)
     if tool in READ_TOOLS:
@@ -3530,6 +3643,7 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
                         tasks,
                         contract,
                         base=role_root,
+                        session_id=payload.get("session_id"),
                     )
                     is not None
                 )
@@ -3715,7 +3829,15 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
                 return allow()
             if _review_target_match(relative, tasks) is not None:
                 return allow()
-            if _review_scope_match(relative, tasks, contract) is not None:
+            if (
+                _review_scope_match(
+                    relative,
+                    tasks,
+                    contract,
+                    session_id=payload.get("session_id"),
+                )
+                is not None
+            ):
                 return allow()
             if _verifier_bundle_match(relative, tasks) is not None:
                 return allow()
@@ -3746,7 +3868,18 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
         if not delivery:
             return deny(f"交付库缺少 delivery.yaml，无法确定任务作用域: {root}")
         if path.is_relative_to(root):
-            return allow()
+            relative = path.relative_to(root).as_posix()
+            if _delivery_read_allowed(
+                relative,
+                tasks,
+                base=root,
+                session_id=payload.get("session_id"),
+            ):
+                return allow()
+            return deny(
+                "worker 只能读当前任务 allowed_paths 或 review_scope 内的交付库文件；"
+                "review_scope 只继承目标任务，其他任务/其他会话范围仍拒绝"
+            )
         if _cross_project_read_allowed(path, tasks, workspace_root):
             return allow()
         return deny("worker 不读其他交付库")

@@ -19,16 +19,18 @@ budget: 任务包
 
 1. dev-record 写实现、测试、关键决策（D2）、残余风险。
 2. handoff 写结论、变更、证据、未决/阻塞、下一步与下一责任 agent；结论先行。
-3. 阻塞：写最小阻塞证据与 `needs: acceptance|bug|mfp|chg` 标注。
-4. release task 必写发布步骤表（step / executor / next_owner / evidence / gate）；每一步交接前 next_owner 必填，handoff“下一步责任”不得为空。
-5. P6 关闭交接写 `main_handoff`（to/branch/head/note）与归档索引；不自动激活下一 R。
-6. 运行 `mf task prompt <id>` 确认 next_owner；`mf task submit`。
+3. 阶段点/批次结束写阶段交接（`HANDOFF-TO-P{next}`/`HANDOFF-TO-R{next}` 或任务 bundle handoff），含未决/决策清单与 next_owner；交接后 `/clear` 或开新会话，下一会话开场先 `mf role --json`、读交接与 `mf task prompt <id>`。
+4. 阻塞：写最小阻塞证据与 `needs: acceptance|bug|mfp|chg` 标注。
+5. release task 必写发布步骤表（step / executor / next_owner / evidence / gate）；每一步交接前 next_owner 必填，handoff“下一步责任”不得为空。
+6. P6 关闭交接写 `main_handoff`（to/branch/head/note）与归档索引；不自动激活下一 R。
+7. 运行 `mf task prompt <id>` 确认 next_owner；`mf task submit`。
 
 ## 门禁
 
 - 结论先行、证据可复核；未记录的风险不得留在对话。
 - 实现者不自验收；评审结论只作 manager 决策输入。
 - 发布≠关闭：release task 在发布证据验收后结束；上一版本收尾/归档/close 归 P6。
+- 一个会话只处理一个任务/阶段点；提交或阻塞后结束会话；`/clear` 不改变评审独立性（评审需新 session + 不同 owner）。
 
 ## 失败/升级
 
@@ -41,4 +43,11 @@ budget: 任务包
 
 ## 反模式
 
-- 交接只写“完成”；遗漏失败/风险；next_owner 留空；在对话里闭环问题。
+- 交接只写“完成”；遗漏失败/风险；next_owner 留空；同一会话连续跨任务/阶段；在对话里闭环问题。
+
+## 证据组织
+
+- handoff 与 dev-record 写摘要、结论与证据指针，不复制完整 diff、日志或 payload。
+- 证据按场景或 acceptance 汇总，payload 归档到 evidence 目录并索引；评审包按索引读取，不重复全文。
+- 碎片化证据会得到 warning 但不阻断提交；建议按场景整理。
+- 会话/交接只写摘要与指针（退出码/关键行/证据路径）；不复制全量 pytest/git/grep 输出。

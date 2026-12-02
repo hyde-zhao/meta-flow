@@ -980,3 +980,27 @@ def test_expand_segment_bounds(env, monkeypatch):
             end=100,
             max_bytes=10,
         )
+
+
+def test_unknown_read_path_fail_closed(env, monkeypatch):
+    """T012/N6：未知路径/launcher 读取一律 deny，guard 保持 fail-closed。"""
+    root, _contract, sub = env
+    create_task(
+        root,
+        "未知路径",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src" + SEP + "**"],
+        acceptance=_acceptance(),
+    )
+    start_task(sub, "R1-P1-T001")
+    monkeypatch.setenv("MF_ROLE", "worker")
+    outside = sub.parent / "outside" / ("secret" + DOT + "py")
+    outside.parent.mkdir(parents=True, exist_ok=True)
+    outside.write_text("secret" + chr(10), encoding="utf-8")
+
+    decision = guard.pretool_decision(_payload("Read", sub, outside))
+    assert decision is not None
+    command = "sh -c " + chr(34) + "cat " + str(outside) + chr(34)
+    denied = guard.pretool_decision(_bash_payload(command, sub))
+    assert denied is not None

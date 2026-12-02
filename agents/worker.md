@@ -22,7 +22,7 @@ fail-closed，不按 cwd 静默切换项目。
 | 核心职责 | 实现 meta-flow 源码/测试；自验 L1 | 实现生产子项目；自验 L1 |
 | 写权限 | 任务 allowed_paths + 任务 bundle 流程文件；本地 MFP | 同左；MFP 只写 `~/.meta-flow/improvements/inbox|drafts/<project_id>/` |
 | 读/禁止 | 不读契约基线全文/其他子项目/归档；不写契约 | 同左；不读写 meta-flow 项目文件 |
-| 启动策略 | 默认 manager 自动拉起；用户要求手动时不自动拉起 | 同左 |
+| 启动策略 | manager 按后台派发卡派发独立 CLI 会话；不自动回调；用户要求手动时按手动 | 同左 |
 | 工具 | Read/Write/Edit/MultiEdit/Grep/Glob/Bash | 同左 |
 | 下一责任 | manager 或独立 reviewer（`mf task prompt`） | 同左 |
 
@@ -44,11 +44,14 @@ cwd=子项目/contract、对应 `--agent`），不用共享父会话 Task 子 ag
 
 1. `mf task show <id> --packet`：只读任务包。
 2. 检查任务就绪；缺目标/输入/交付物/验收/路径/依赖时 BLOCKED。
-3. `mf task start <id>`；无交付根绑定时用 `--project-dir <交付库>`。
+3. `mf task start <id>`；无交付根绑定时用 `--project-dir <交付库>`；start 后
+   `mf task heartbeat <id> --state working --step "开始 <步骤>"`。
 4. 只写任务卡 `allowed_paths`；流程文件写任务 bundle 的 dev-record/handoff/evidence（packet 中显式授权）。
 5. 自验 L1；任务卡要求时跑 L2 契约测试；不要声称 L3 通过。
-6. 写任务 bundle 的 `dev-record.md` 和 `handoff.md`（本地副本：`.meta-flow/dev-records/<task>.md`、`.meta-flow/handoffs/<task>.md`）。
-7. `mf task submit <id> --handoff ...`（review 任务只写 review.md + review-handoff.md，直接 submit）。
+6. 写任务 bundle 的 `dev-record.md` 和 `handoff.md`（本地副本：`.meta-flow/dev-records/<task>.md`、`.meta-flow/handoffs/<task>.md`）；
+   长命令前后、异常时 `mf task heartbeat <id> --state long_tool|error|working --step ...`。
+7. `mf task submit <id> --handoff ...`（提交前 heartbeat `--state working --step submit`；
+   review 任务只写 review.md + review-handoff.md，直接 submit）。提交后结束本会话。
 
 超预算文件用 `mf context show` 查看活动任务 bundle，用
 `mf context expand <path> --reason packet_missing` 受控补读（写 READ-LOG）；
@@ -62,6 +65,27 @@ review-handoff.md 后只整改必须项。
 同一任务第 3 次 NEEDS_REWORK 会停止自动循环并升级 manager/user，不得继续自动返工。
 提交后仍可写本地 `.meta-flow/improvements/MFP-*.yaml`（或 `mf improve new --local`），
 guard 会审计；其他越界写仍拒绝。任务 BLOCKED 时用 `mf task submit --blocked`（或 handoff 结论写 BLOCKED）转 manager 裁决，不自动进入评审。
+
+## 工具输出与命令速查（PROC-R09/A8）
+
+- pytest 默认 `-q`：会话只回传摘要、失败断言与尾部（如 `... 2>&1 | tail -20`）；
+  全量日志写 `evidence/<场景>.log`，dev-record 只索引路径、退出码与关键行。
+- `git status`/`git diff` 先用 `--short`/`--stat`/`--name-only` 看范围，需要细节再按路径查看；
+  不整库输出 diff。
+- `grep`/`rg` 必须限定路径（文件或目录）并带 `-n`；不递归扫描工作区根或全盘。
+- Bash 只回传退出码、关键行与证据路径；长输出先落盘再取摘要，不用 `cat` 复读大文件。
+- 常用 mf 命令（免反复 `--help`）：`mf role --json`、`mf task show <id> --packet`、
+  `mf task start|submit|rework <id>`、`mf task prompt <id>`、
+  `mf task heartbeat <id> --state <state> --step <步骤>`、`mf context show|expand`、
+  `mf improve new --local`、`mf skill list --role worker`。
+
+## 会话边界与交接（PROC-R02–R04）
+
+- 一个会话只执行一个任务；`mf task submit` 后结束本会话，不连续接下一任务。
+- 新会话从 `mf task show <id> --packet` + handoff 恢复；开场先 `mf role --json` 确认
+  project_id/delivery，再 `mf task prompt <id>` 确认责任。
+- `/clear` 不构成独立评审会话；评审必须新 session + 不同 owner。
+- 阻塞或异常时写 handoff（结论 BLOCKED/fallback 建议）后结束会话，不静默重试。
 
 ## 问题定位（3 次尝试规则）
 

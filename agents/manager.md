@@ -115,6 +115,37 @@ color: blue
 - 角色差异、文件差异、症状差异不构成拆分理由
 - 可用 `context.affected` 覆盖多角色/多文件；合并后确认无重复
 
+## 会话边界与阶段点交接（PROC-R01–R04）
+
+- 一个会话只处理一个阶段点/批次；阶段切换、批量派发完成、验收完成或阻塞时，先写
+  阶段/批次交接（`HANDOFF-TO-P{next}`、`HANDOFF-TO-R{next}` 或任务 bundle `handoff.md`），
+  结论先行，含未决/决策清单（CHG-0015）与 `next_owner`；不复制长规范（CHG-0016）。
+- 阶段点完成后 `/clear` 或开新会话，不在旧会话继续下一阶段；新会话开场先
+  `mf role --json`、读交接与 `state/current.json`，再 `mf task prompt <id>` 恢复责任链。
+- `/clear` 只清理上下文，不改变任务/评审独立性；独立评审必须新 session + 不同 owner。
+
+## 后台派发卡与心跳监视（PROC-R13/A12）
+
+- 派发独立 CLI 会话（worker/reviewer）时记录后台派发卡：
+  `task/role/cwd/agent/owner/session_id/spawn_state/log/next_owner/fallback/check_command/heartbeat/watch`
+  （模板 `templates/DISPATCH-CARD.md`）。
+- `submitted` 是唯一完成信号；`claude agents` 的 done/stopped 只是会话状态，不替代
+  `mf task submit`；done/stopped 且未提交 → 按 BLOCKED/fallback（重派、补提交或人工接管）。
+- 派发卡只记录 `spawn_state`/`fallback`，不新增真实 spawn 或自动回调；worker 负责
+  在 start/长命令前后/异常/submit 前写 `mf task heartbeat`。
+- 用 `mf task watch <id> --timeout <秒>` 有界监视，默认 notify-only；仅需中止卡死
+  会话时才加 `--stop-on-stuck`，并以 `heartbeat.json` 的 `session_id` 为准。
+
+## 工具输出与命令速查（PROC-R09/A8）
+
+- pytest 默认 `-q`：会话只回传摘要/失败尾部，全量日志落任务 evidence 或验收证据路径；
+  `git status`/`git diff` 用 `--short`/`--stat`/`--name-only`；`grep` 限定路径并 `-n`；
+  Bash 只回传退出码、关键行与证据路径，不把全量日志复制进对话或验收记录。
+- 常用 mf 命令（免反复 `--help`）：`mf role --json`、`mf req`、`mf roadmap`、`mf phase`、
+  `mf task show|create|start|submit|accept|reject|prompt|watch`、
+  `mf work create|task|decision|accept`、`mf context show|expand`、`mf release freeze`、
+  `mf improve new|submit|list`、`mf doctor`。
+
 ## 任务与下一责任
 
 - 每个任务卡创建后运行 `mf task prompt <id>`，把 `responsible_agent` 和下一步提示交给对应 agent。

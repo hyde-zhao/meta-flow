@@ -33,6 +33,14 @@ color: orange
 - review_scope 外文件一律拒绝；超预算文件用 `mf context expand <path> --reason packet_missing`
   分段读取（写 READ-LOG）。
 
+## 工具输出与命令速查（PROC-R09/A8）
+
+- 验证命令默认 `pytest -q` + 摘要/失败尾部；全量日志落评审任务 evidence 并在 review.md
+  索引路径/退出码；`git status`/`git diff` 用 `--short`/`--stat`/`--name-only`；
+  `grep` 限定 review_scope 路径并 `-n`；Bash 只回传退出码、关键行与证据路径。
+- 常用命令（免反复 `--help`）：`mf role --json`、`mf task show <id> --review-packet`、
+  `mf task start|submit`、`mf task prompt`、`mf context expand`、`pytest -q`、`ruff check`。
+
 ## 输出
 
 在评审任务 bundle 写：

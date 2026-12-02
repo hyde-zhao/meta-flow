@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from meta_flow import context, guard, req
 from meta_flow.global_store import bootstrap
 from meta_flow.install import install_root
-from meta_flow.task import create_task, start_task
+from meta_flow.task import create_task, start_task, submit_task
 from meta_flow.workspace import workspace_add_project, workspace_init
 
 
@@ -214,8 +216,8 @@ def test_guard_treats_mf_context_expand_as_readonly(tmp_path, monkeypatch):
     )
 
 
-def test_review_packet_allows_document_without_diff(tmp_path, monkeypatch):
-    """R09：document 任务无 evidence diff 时评审包不硬失败。"""
+def test_document_review_packet_no_diff_guidance(tmp_path, monkeypatch):
+    """R09：document 任务无 evidence diff 时评审包给结构化提示，不硬失败。"""
     root, contract, sub = _env(tmp_path, monkeypatch)
 
     from meta_flow.task import packet_text, start_task, submit_task
@@ -318,3 +320,176 @@ def test_find_input_directory_refs_and_glob(tmp_path, monkeypatch):
     assert _find_input(contract, missing) is None
     absent = "specs" + chr(47) + "MISSING" + chr(46) + "md"
     assert _find_input(contract, absent) is None
+
+
+def test_impl_wt_paths_not_readable(tmp_path, monkeypatch):
+    """T012/N3：旧 .impl-wt 路径不得读取/写入，也不得进入 packet 入口索引。"""
+    root, _contract, sub = _env(tmp_path, monkeypatch)
+    create_task(
+        root,
+        "impl-wt 回归",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src" + chr(47) + "**", ".impl-wt" + chr(47) + "**"],
+        acceptance=_acceptance(),
+    )
+    start_task(sub, "R1-P1-T001")
+    stale = sub.joinpath(".impl-wt", "T999", "src", "x.py")
+    stale.parent.mkdir(parents=True, exist_ok=True)
+    stale.write_text("secret" + chr(10), encoding="utf-8")
+    source = sub.joinpath("src", "main.py")
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text("print('ok')" + chr(10), encoding="utf-8")
+
+    monkeypatch.setenv("MF_ROLE", "worker")
+    decision = guard.pretool_decision(_payload("Read", sub, stale))
+    assert decision is not None
+    assert ".impl-wt" in decision["hookSpecificOutput"]["permissionDecisionReason"]
+    assert guard.pretool_decision(_payload("Write", sub, stale)) is not None
+    with pytest.raises(context.ContextError, match=r"\.impl-wt"):
+        context.expand(
+            sub,
+            ".impl-wt" + chr(47) + "T999" + chr(47) + "src" + chr(47) + "x.py",
+            reason="packet_missing",
+            actor="worker",
+        )
+
+    from meta_flow.task import packet_text
+
+    text = packet_text(root, "R1-P1-T001")
+    assert "src/main.py" in text
+    assert ".impl-wt/T999" not in text
+
+
+def test_large_file_entry_symbol_map(tmp_path, monkeypatch):
+    """T012/A1：Top 大文件给函数地图，先索引后按字节分段 expand。"""
+    root, _contract, sub = _env(tmp_path, monkeypatch)
+    create_task(
+        root,
+        "大文件索引",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src" + chr(47) + "**"],
+        acceptance=_acceptance(),
+    )
+    start_task(sub, "R1-P1-T001")
+    big = sub.joinpath("src", "big.py")
+    big.parent.mkdir(parents=True, exist_ok=True)
+    body = (
+        "def alpha():" + chr(10)
+        + "    return 1" + chr(10)
+        + chr(10)
+        + "class Beta:" + chr(10)
+        + "    pass" + chr(10)
+        + chr(10)
+        + "FILLER = '" + "x" * 70000 + "'" + chr(10)
+    )
+    big.write_text(body, encoding="utf-8")
+
+    from meta_flow.task import packet_text
+
+    text = packet_text(root, "R1-P1-T001")
+    assert "Top 大文件入口索引/函数地图" in text
+    assert "def alpha (L1, offset=" in text
+    assert "class Beta (L4, offset=" in text
+    match = re.search(r"def alpha \(L1, offset=(\d+)\)", text)
+    assert match is not None
+    start_offset = int(match.group(1))
+    expanded = context.expand(
+        sub,
+        "src" + chr(47) + "big.py",
+        reason="packet_missing",
+        actor="worker",
+        start=start_offset,
+        end=start_offset + 12,
+    )
+    assert "def alpha" in expanded["text"]
+    assert expanded["segmented"] is True
+    log = (_contract / "state" / "READ-LOG.ndjson").read_text(encoding="utf-8")
+    assert "src/big.py" in log.replace("\\", "/")
+    assert '"start": ' + str(start_offset) in log
+
+
+def test_review_packet_inputs_over_budget_does_not_fail(tmp_path, monkeypatch):
+    """T012/MFP-0077：review 任务 --packet 超 inputs 预算不硬失败，给提示。"""
+    root, _contract, _sub = _env(tmp_path, monkeypatch)
+    result = create_task(
+        root,
+        "大评审",
+        risk="high",
+        delivery="frontend",
+        acceptance=_acceptance(),
+    )
+    review_id = result["review_task"]
+    assert review_id
+    from meta_flow.task import load_task, packet_text
+
+    path, data = load_task(root, review_id)
+    data["inputs"] = {
+        "standards": ["S" + str(index) for index in range(17)]
+    }
+    path.write_text(
+        __import__("yaml").safe_dump(data, sort_keys=False), encoding="utf-8"
+    )
+    text = packet_text(root, review_id)
+    assert "--review-packet" in text
+    assert "其余" in text
+
+
+def test_review_packet_truncation_notice(tmp_path, monkeypatch):
+    """T012/A2：review-packet 摘要/hunk/证据索引截断时给可读提示。"""
+    root, contract, _sub = _env(tmp_path, monkeypatch)
+    result = create_task(
+        root,
+        "截断评审",
+        risk="high",
+        delivery="frontend",
+        allowed_paths=["tests" + chr(47) + "**"],
+        acceptance=_acceptance(),
+    )
+    task_id, review_id = result["task"], result["review_task"]
+    start_task(root, task_id)
+    bundle = (
+        contract
+        / "roadmap"
+        / "R1"
+        / "phases"
+        / "P1"
+        / "tasks"
+        / ("T" + task_id[-3:])
+    )
+    (bundle / ("dev-record" + chr(46) + "md")).write_text(
+        "# dev" + chr(10) + "x" * 5000, encoding="utf-8"
+    )
+    (bundle / ("handoff" + chr(46) + "md")).write_text(
+        "# handoff" + chr(10) + "y" * 5000, encoding="utf-8"
+    )
+    submit_task(root, task_id)
+    evidence = bundle / "evidence"
+    evidence.mkdir(parents=True, exist_ok=True)
+    rel = "tests" + chr(47) + "example" + chr(46) + "py"
+    slash = chr(47)
+    diff = (
+        "diff --git a" + slash + rel + " b" + slash + rel + chr(10)
+        + "index 1111111" + chr(46) * 2 + "2222222 100644" + chr(10)
+        + "--- a" + slash + rel + chr(10)
+        + "+++ b" + slash + rel + chr(10)
+        + "@@ -1,1 +1,21 @@" + chr(10)
+        + chr(10).join("+line" + str(index) for index in range(20))
+        + chr(10)
+    )
+    evidence.joinpath("diff" + chr(46) + "patch").write_text(
+        diff, encoding="utf-8"
+    )
+    for index in range(35):
+        evidence.joinpath("e" + str(index) + chr(46) + "log").write_text(
+            "x", encoding="utf-8"
+        )
+    start_task(root, review_id)
+    from meta_flow.task import packet_text
+
+    text = packet_text(root, review_id, review=True)
+    assert "## Truncation notice" in text
+    assert "摘要截断" in text
+    assert "完整 diff" in text
+    assert "证据索引仅列前" in text

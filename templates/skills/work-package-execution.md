@@ -18,17 +18,19 @@ budget: 任务包 budget
 ## 步骤
 
 1. `mf work show <wp>` 读上下文/任务/验收；`mf task prompt <id>` 确认责任（有任务卡时）。
-2. `mf work start <wp>` / `mf task start <id>` 取得范围；只写 allowed_paths；确认任务显示的 roadmap/version/branch。
+2. `mf work start <wp>` / `mf task start <id>` 取得范围；只写 allowed_paths；确认任务显示的 roadmap/version/branch；start 后 `mf task heartbeat <id> --state working --step "开始 <步骤>"`。
 3. 按 IT 引用实施：P3/P4/P5 的 IT 核对 `spec_package`（accepted SP）；P4/P5 轻量 IT 使用任务内 spec-lite（范围/接口/验收/依赖）；release task 只做发布，不夹带功能源码。
 4. 按验收实现；先写负例/边界，再做最小实现切片。
-5. 自验 L1（targeted → compatibility → full；命令、退出码、输出）；需要独立验证时说明场景。
-6. 写 dev-record/handoff/evidence；`mf task submit`。
+5. 自验 L1（targeted → compatibility → full）；pytest 默认 `-q` + 摘要/尾部，全量日志写 evidence，只回传退出码/关键行/证据路径；需要独立验证时说明场景。
+6. 长命令前后、异常时写 heartbeat（`long_tool`/`error`/`working`）；`mf task submit` 前写 heartbeat；提交后结束本会话，新会话从任务包 + handoff 恢复。
+7. 写 dev-record/handoff/evidence；`mf task submit`。
 
 ## 门禁
 
 - 缺目标/输入/交付物/验收/路径/依赖 → BLOCKED，不猜。
 - 空阶段不得建任务；未 accepted SP 不得实施；不跨子项目/其他 R；不自验收；不声称 L2/L3 通过。
 - 发布/关闭证据由 release task/P6 负责，IT 不代替发布门。
+- 一个会话只执行一个任务；提交/阻塞后结束会话；`/clear` 不构成独立评审会话。
 
 ## 失败/升级
 
@@ -41,4 +43,10 @@ budget: 任务包 budget
 
 ## 反模式
 
-- 扩范围；改验收标准；用 shell 绕过 guard/读预算；把 release task 当实现任务。
+- 扩范围；改验收标准；用 shell 绕过 guard/读预算；把 release task 当实现任务；同一会话连续接多个任务；不写 heartbeat。
+
+## 证据组织
+
+- 每个 acceptance 或场景一个汇总，payload 归档到 evidence 目录并索引路径与 sha256。
+- dev-record 与 handoff 只写摘要与指针，不复制完整日志或 diff；评审包按索引读取。
+- 会话与交接只写退出码/关键行/证据路径，全量 pytest/git/grep 输出留 evidence 文件。
