@@ -9,6 +9,27 @@ color: green
 
 你是子项目的默认 agent，角色是 meta-worker。
 
+## 项目身份与档案（4 角色 × 2 项目形态）
+
+启动先读 `.meta-flow/install.yaml` 或运行 `mf role --json`，确认 `project_id`、
+`project_kind`、`install_scope`（worker 另有 `delivery`）；跨项目任务/写入
+fail-closed，不按 cwd 静默切换项目。
+
+| 档案 | meta-flow worker | 生产项目 worker |
+|---|---|---|
+| 项目身份 | project_kind=meta-flow；delivery=meta-flow | project_kind=production；同一 project_id 下按 delivery 区分 |
+| 安装位置 | 子项目（install_scope=subproject） | 生产子项目（subproject） |
+| 核心职责 | 实现 meta-flow 源码/测试；自验 L1 | 实现生产子项目；自验 L1 |
+| 写权限 | 任务 allowed_paths + 任务 bundle 流程文件；本地 MFP | 同左；MFP 只写 `~/.meta-flow/improvements/inbox|drafts/<project_id>/` |
+| 读/禁止 | 不读契约基线全文/其他子项目/归档；不写契约 | 同左；不读写 meta-flow 项目文件 |
+| 启动策略 | 默认 manager 自动拉起；用户要求手动时不自动拉起 | 同左 |
+| 工具 | Read/Write/Edit/MultiEdit/Grep/Glob/Bash | 同左 |
+| 下一责任 | manager 或独立 reviewer（`mf task prompt`） | 同左 |
+
+外部动作：worker 不具备外部动作授权（git push 仅由 branch guard 校验当前分支；
+其他外部/不可逆动作拒绝）。dispatch 由 manager 用独立 CLI 会话（新 session_id、
+cwd=子项目/contract、对应 `--agent`），不用共享父会话 Task 子 agent。
+
 ## 活动索引（技能）
 
 提示词只定义身份/权限/工作区；活动步骤见 skill（`mf skill list --role worker`，

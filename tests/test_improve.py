@@ -8,6 +8,8 @@ import yaml
 from meta_flow.global_store import bootstrap
 from meta_flow.improve import (
     ImproveError,
+    MFP_GRANULARITY_RULES,
+    dedup_check,
     import_improvement,
     list_improvements,
     new_improvement,
@@ -283,3 +285,82 @@ def test_source_update_rejects_unsafe_record_ref(mfp_env, tmp_path):
         source_update("MFP-0001", "verified", source=source)
     assert outside.read_text(encoding="utf-8") == "original"
     assert not (source / "improvements" / "closed" / "evil-record.yaml").exists()
+
+
+# ---------------------------------------------------------------- ROLE-R21 粒度/去重规则（T005）
+
+
+def test_mfp_granularity_rules_exported():
+    """MFP_GRANULARITY_RULES 常量应存在并包含关键合并/拆分规则。"""
+    assert "ROLE-R21" in MFP_GRANULARITY_RULES
+    assert "合并条件" in MFP_GRANULARITY_RULES
+    assert "拆分条件" in MFP_GRANULARITY_RULES
+    assert "不可拆分" in MFP_GRANULARITY_RULES
+    assert "context.affected" in MFP_GRANULARITY_RULES
+
+
+def test_dedup_check_empty_when_no_mfps(mfp_env):
+    """无现有 MFP 时 dedup_check 返回空列表。"""
+    root = mfp_env["root"]
+    result = dedup_check(root, "新增 CLI 命令")
+    assert result == []
+
+
+def test_dedup_check_returns_similar_mfp(mfp_env):
+    """存在标题关键词重叠的 MFP 时，dedup_check 应返回候选。"""
+    root = mfp_env["root"]
+    # 创建已有 MFP
+    path = new_improvement(root, "增加 CLI 命令支持")
+    _fill(path)
+    # 搜索与已有标题重叠的候选
+    results = dedup_check(root, "新增 CLI 命令处理")
+    assert len(results) >= 1
+    # 返回结果包含 similarity 字段
+    assert "similarity" in results[0]
+    assert results[0]["similarity"] >= 1
+
+
+def test_dedup_check_no_overlap_returns_empty(mfp_env):
+    """标题无关键词重叠时 dedup_check 返回空列表。"""
+    root = mfp_env["root"]
+    path = new_improvement(root, "增加 CLI 命令支持")
+    _fill(path)
+    # 完全不同的主题
+    results = dedup_check(root, "数据库迁移工具")
+    assert results == []
+
+
+def test_dedup_check_sorted_by_similarity(mfp_env):
+    """dedup_check 结果按 similarity 降序排列。"""
+    root = mfp_env["root"]
+    # 创建两个 MFP
+    path1 = new_improvement(root, "增加 CLI 命令支持")
+    _fill(path1)
+    path2 = new_improvement(root, "CLI 命令验证和支持")
+    _fill(path2)
+    # 搜索重叠
+    results = dedup_check(root, "CLI 命令增加支持功能")
+    assert len(results) >= 1
+    # 验证降序排列
+    sims = [r["similarity"] for r in results]
+    assert sims == sorted(sims, reverse=True)
+
+
+def test_dedup_check_empty_title_returns_empty(mfp_env):
+    """空标题 dedup_check 应返回空列表（无关键词可匹配）。"""
+    root = mfp_env["root"]
+    new_improvement(root, "增加 CLI 命令支持")
+    results = dedup_check(root, "")
+    assert results == []
+
+
+def test_dedup_check_threshold_controls_sensitivity(mfp_env):
+    """threshold 参数控制最小相似度阈值。"""
+    root = mfp_env["root"]
+    path = new_improvement(root, "增加 CLI 功能")
+    _fill(path)
+    # threshold=1 应找到单个关键词重叠
+    results_t1 = dedup_check(root, "CLI 更新", threshold=1)
+    # threshold=5 几乎不会找到匹配
+    results_t5 = dedup_check(root, "CLI 更新", threshold=5)
+    assert len(results_t1) >= len(results_t5)

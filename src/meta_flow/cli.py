@@ -19,6 +19,7 @@ from . import (
     design,
     docmodel,
     guard,
+    identity,
     improve,
     knowledge,
     req,
@@ -180,8 +181,8 @@ def _worker_task_scope(args: argparse.Namespace) -> tuple[str, Path | None, str 
             raise WorkspaceError(f"任务命令契约解析失败: {exc}", 3) from exc
         if target_contract != own_contract:
             raise WorkspaceError(
-                f"{role} 的任务命令 --project-dir 必须指向本工作区 contract: "
-                f"{own_contract}（不接受 {target_contract}）",
+                f"project mismatch: {role} 的任务命令 --project-dir 必须指向本工作区 "
+                f"contract: {own_contract}（不接受 {target_contract}）",
                 3,
             )
     if role == "designer":
@@ -204,11 +205,30 @@ def _enforce_role(args: argparse.Namespace) -> None:
     role, _ = _effective_role(args)
     if command == "hook":
         return
+    if command == "role":
+        # ROLE-R19：grant/revoke 是 maintainer 执行、用户终端确认的临时提权；
+        # --as/list 仍对角色可用（TTY 校验在 roles 层）。
+        if action in {"grant", "revoke"} and role != "maintainer":
+            raise WorkspaceError(
+                "mf role grant/revoke 只允许 meta-flow maintainer 在用户终端执行", 3
+            )
+        if action in {None, "", "grant", "list"}:
+            return
+        return
+    if command == "maintainer":
+        # ROLE-R18：外部动作授权仅 manager/maintainer；designer/worker 不具备。
+        if role not in {"maintainer", "manager"}:
+            raise WorkspaceError(
+                "maintainer authorize-external 只允许 manager/maintainer；"
+                "designer/worker 不具备外部动作授权",
+                3,
+            )
+        return
     if role == "maintainer":
         # DP-ROLE-01 / D0-M1=A：maintainer 在 meta-flow 内是 root，不受任务/
         # lease/allowed_paths/角色门限制；外部动作由 guard 授权门单独约束。
         return
-    if command in {"role", "status", "doctor", "bootstrap", "maintainer"}:
+    if command in {"status", "doctor", "bootstrap"}:
         return
     if command in {"install", "uninstall", "upgrade"}:
         actor_role, _ = _effective_role(args)
@@ -445,7 +465,24 @@ def _print_doctor(
 def _print_workspace_status(data: dict[str, Any]) -> None:
     project = data.get("project") or {}
     print(f"工作区: {data.get('root')}")
-    print(f"项目: {project.get('name')} ({project.get('id')})")
+    print(
+        f"项目: {project.get('name')} ({project.get('id')}, "
+        f"kind={project.get('kind') or 'production'})"
+    )
+    ident = data.get("identity") or {}
+    if ident:
+        print(
+            "身份: project_id={pid} kind={kind} scope={scope}{delivery}".format(
+                pid=ident.get("project_id") or "-",
+                kind=ident.get("project_kind") or "-",
+                scope=ident.get("install_scope") or "-",
+                delivery=(
+                    f" delivery={ident['delivery']}" if ident.get("delivery") else ""
+                ),
+            )
+        )
+        for warning in ident.get("warnings") or []:
+            print(f"  warning: {warning}")
     contract = data.get("contract") or {}
     print(f"契约库: {contract.get('dir')}")
     print(
@@ -557,6 +594,19 @@ def _active_view(contract: Path) -> dict[str, Any]:
     }
 
 
+def _identity_view(path: Path) -> dict[str, Any]:
+    """ROLE-R03：status 展示 project_id/project_kind/install_scope/delivery。"""
+    ident = identity.identity_for_path(path) or {}
+    return {
+        "project_id": ident.get("project_id"),
+        "project_kind": ident.get("project_kind"),
+        "install_scope": ident.get("install_scope"),
+        "delivery": ident.get("delivery"),
+        "source": ident.get("source"),
+        "warnings": identity.identity_warnings(ident),
+    }
+
+
 def _workspace_view(root: Path) -> dict[str, Any]:
     data = workspace_status(root)
     try:
@@ -620,6 +670,7 @@ def _workspace_view(root: Path) -> dict[str, Any]:
         }
     except WorkspaceError:
         pass
+    data["identity"] = _identity_view(root)
     return data
 
 
@@ -631,18 +682,44 @@ def _cmd_bootstrap(args: argparse.Namespace) -> int:
 
 
 def _cmd_install_claude(args: argparse.Namespace) -> int:
+    project_dir = Path(args.project_dir).expanduser().resolve()
+    install_dir = project_dir
+    workspace_root = args.workspace_root
+    # ROLE-R07：未接入 meta-flow 的项目安装 maintainer 时，先创建
+    # <root>/.meta-flow/maintainer，再安装 maintainer agent/CLAUDE/settings；
+    # 身份 pending，mf workspace init/attach 或 mf upgrade 回填。
+    if (
+        args.agent == "maintainer"
+        and workspace_root is None
+        and project_dir.parent.name != ".meta-flow"
+        and not (project_dir / ".meta-flow" / "workspace.yaml").is_file()
+    ):
+        install_dir = project_dir / ".meta-flow" / "maintainer"
+        install_dir.mkdir(parents=True, exist_ok=True)
+        workspace_root = project_dir
     result = install_root(
-        args.project_dir,
+        install_dir,
         agent=args.agent,
         init_contract=args.init_contract,
         link_mode=args.link_mode,
         force=args.force,
-        workspace_root=args.workspace_root,
+        workspace_root=workspace_root,
         contract_dir=args.contract_dir,
     )
     print(f"已安装 {result.get('role', args.agent)} 到: {result['project_dir']}")
     print(f"agents: {', '.join(result['agents'])}")
     print(f"安装记录: {result['install_manifest']}")
+    try:
+        manifest = load_install_manifest(Path(result["project_dir"]))
+        print(
+            "项目: project_id={pid} kind={kind} scope={scope}".format(
+                pid=manifest.get("project_id") or "-",
+                kind=manifest.get("project_kind") or "-",
+                scope=manifest.get("install_scope") or "-",
+            )
+        )
+    except InstallError:
+        pass
     if result.get("contract"):
         contract = result["contract"]
         print(f"契约库: {contract['contract_dir']}")
@@ -776,6 +853,54 @@ def _cmd_workspace_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_role(args: argparse.Namespace) -> int:
+    action = str(getattr(args, "action", "") or "")
+    if action == "grant":
+        data = roles.grant_designer_tool(
+            getattr(args, "as_role", None) or "designer",
+            scope=getattr(args, "scope", "") or "",
+            tools=list(getattr(args, "tool", None) or []),
+            ttl_minutes=int(getattr(args, "ttl", 60) or 60),
+            reason=getattr(args, "reason", "") or "",
+            approved_by=getattr(args, "approved_by", "") or "",
+            cwd=Path(args.path),
+        )
+        if args.json:
+            _print_json(data)
+        else:
+            print(
+                f"grant: {data['id']} role={data['role']} scope={data['scope']} "
+                f"tools={','.join(data['tools'])} expires={data['expires_at']}"
+                "（ledger role.grant）"
+            )
+        return 0
+    if action == "list":
+        items = roles.list_designer_grants(Path(args.path))
+        if args.json:
+            _print_json(items)
+            return 0
+        if not items:
+            print("没有 designer grant")
+            return 0
+        for item in items:
+            print(
+                "{id} {status} scope={scope} tools={tools} expires={expires}".format(
+                    id=item.get("id"),
+                    status=item.get("status"),
+                    scope=item.get("scope"),
+                    tools=",".join(str(one) for one in item.get("tools") or []),
+                    expires=item.get("expires_at"),
+                )
+            )
+        return 0
+    if action == "revoke":
+        data = roles.revoke_designer_grant(
+            str(getattr(args, "grant_id", None) or ""), cwd=Path(args.path)
+        )
+        if args.json:
+            _print_json(data)
+        else:
+            print(f"grant 已撤销: {data.get('id')}（ledger role.revoke）")
+        return 0
     reset = bool(getattr(args, "reset", False))
     as_role = getattr(args, "as_role", None)
     if reset and as_role:
@@ -814,6 +939,15 @@ def _cmd_role(args: argparse.Namespace) -> int:
                 "detected": info["detected"],
                 "detected_root": info["detected_root"],
                 "session_id": info.get("session_id"),
+                "project_id": info.get("project_id"),
+                "project_kind": info.get("project_kind"),
+                "install_scope": info.get("install_scope"),
+                "delivery": info.get("delivery"),
+                "identity_source": info.get("identity_source"),
+                "warnings": info.get("warnings") or [],
+                "grants": info.get("grants") or [],
+                "external_authorization": info.get("external_authorization")
+                or {"active": False},
                 "anchor": anchor,
             }
         )
@@ -822,6 +956,18 @@ def _cmd_role(args: argparse.Namespace) -> int:
         root = anchor["root"] if anchor else info["detected_root"]
         if root:
             print(f"路径: {root}")
+        print(
+            "项目: project_id={pid} kind={kind} scope={scope}{delivery}".format(
+                pid=info.get("project_id") or "-",
+                kind=info.get("project_kind") or "-",
+                scope=info.get("install_scope") or "-",
+                delivery=(
+                    f" delivery={info.get('delivery')}" if info.get("delivery") else ""
+                ),
+            )
+        )
+        for warning in info.get("warnings") or []:
+            print(f"warning: {warning}")
         if (
             anchor is not None
             and info["detected"] not in {"unbound", effective}
@@ -839,12 +985,16 @@ def _cmd_maintainer_authorize_external(args: argparse.Namespace) -> int:
         getattr(args, "reason", "") or "",
         cwd=Path(getattr(args, "path", ".") or "."),
         ttl_minutes=int(getattr(args, "ttl_minutes", 10) or 10),
+        source=str(getattr(args, "source", "tty") or "tty"),
+        user_response=getattr(args, "user_response", None),
+        session_id=getattr(args, "session_id", None),
     )
     if getattr(args, "json", False):
         _print_json(data)
     else:
         print(
             f"外部动作已授权: {data['action']}（approved_by=user，"
+            f"source={data.get('source') or '-'}，"
             f"有效期至 {data['expires_at']}；ledger maintainer.external_authorize）"
         )
     return 0
@@ -855,6 +1005,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
     root = find_workspace_root(path)
     if root is not None:
         data = _workspace_view(root)
+        # ROLE-R03：status 显示当前路径所属项目身份（含 install_scope）
+        data["identity"] = _identity_view(path)
         if args.json:
             _print_json(data)
         else:
@@ -862,11 +1014,22 @@ def _cmd_status(args: argparse.Namespace) -> int:
         return 0
     if (path / INSTALL_REL).is_file():
         data = load_install_manifest(path)
+        # ROLE-R03：安装记录缺字段时同样按 project_id 推导并展示 warning
+        data["identity"] = _identity_view(path)
         if args.json:
             _print_json(data)
         else:
             print(f"安装目录: {path}")
             print(f"角色: {data.get('role')}")
+            print(
+                "项目: project_id={pid} kind={kind} scope={scope}".format(
+                    pid=data.get("project_id") or "-",
+                    kind=data.get("project_kind") or "-",
+                    scope=data.get("install_scope") or "-",
+                )
+            )
+            for warning in (data.get("identity") or {}).get("warnings") or []:
+                print(f"warning: {warning}")
             print(f"agents: {', '.join(data.get('agents', []))}")
             print(f"contract: {data.get('contract_dir') or '-'}")
         return 0
@@ -4179,6 +4342,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="清理 user-tty/当前会话/遗留锚点（不写新锚点，仅 maintainer）",
     )
     role_p.add_argument("--reason", help="切换原因（写入 ledger role.switch）")
+    role_p.add_argument(
+        "action",
+        nargs="?",
+        choices=["grant", "list", "revoke"],
+        help="grant/list/revoke：designer 临时提权（仅 maintainer + 用户终端）",
+    )
+    role_p.add_argument("--scope", help="grant 作用域（路径或 glob）")
+    role_p.add_argument(
+        "--tool", action="append", help="grant 工具子集（可重复；如 Write/Bash/plugin）"
+    )
+    role_p.add_argument("--ttl", type=int, default=60, help="grant 有效期分钟（1..480）")
+    role_p.add_argument(
+        "--approved-by", help="grant 的用户确认人（必须为 user；AI 不得自授权）"
+    )
+    role_p.add_argument("--grant-id", help="revoke 的 grant id（GRANT-XX）")
     role_p.set_defaults(func=_cmd_role)
 
     maintainer_p = sub.add_parser(
@@ -4201,6 +4379,19 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=10,
         help="短时授权有效期（分钟），必须在 1..120 之间；默认 10",
+    )
+    maintainer_auth.add_argument(
+        "--source",
+        choices=["dialog", "tty"],
+        default="tty",
+        help="确认来源：dialog=会话内 AskUserQuestion 确认后 CLI 记录；tty=用户终端后备",
+    )
+    maintainer_auth.add_argument(
+        "--user-response",
+        help="会话内用户确认内容（--source dialog 必填；写入 §4.5 user_response）",
+    )
+    maintainer_auth.add_argument(
+        "--session-id", help="确认会话 ID（默认读 CLAUDE_CODE_SESSION_ID）"
     )
     maintainer_auth.add_argument("--path", default=".")
     maintainer_auth.add_argument("--json", action="store_true")

@@ -297,7 +297,21 @@ def test_it_requires_accepted_sp_and_freezes_spm(r3_env):
     with pytest.raises(task.TaskError, match="IT 必须引用 accepted SP"):
         _create_it(root, None)
     # release task 独立计数，不要求 spec_package
-    release = _create_it(root, None, release_version="1.3.0")
+    release = _create_it(
+        root,
+        None,
+        release_version="1.3.0",
+        release_steps=[
+            {
+                "step": "freeze",
+                "executor": "manager",
+                "next_owner": "maintainer",
+                "evidence": "RELEASE manifest",
+                "gate": "用户发布授权",
+            }
+        ],
+        evidence=["evidence/release.txt"],
+    )
     assert release["task"].startswith("R3-P3-")
 
 

@@ -1397,3 +1397,72 @@ def test_review_submit_needs_rework_requires_summary(task_env):
         submit_task(root, review_id)
     _, task = load_task(root, task_id)
     assert task["status"] == "submitted"
+
+
+def test_second_round_pass_clears_stale_rework_decision(task_env):
+    root = task_env["root"]
+    contract = task_env["contract"]
+    result = create_task(
+        root,
+        "复审通过不误回流",
+        risk="medium",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    task_id, review_id = result["task"], result["review_task"]
+    start_task(root, task_id)
+    _write_worker_files(contract, task_id)
+    submit_task(root, task_id)
+    start_task(root, review_id)
+    _write_review_files(contract, review_id, "NEEDS_REWORK", scope="in-scope", requires="none")
+    submit_task(root, review_id)
+    accept_task(root, review_id, verdict="NEEDS_REWORK")
+
+    rework_task(root, task_id)
+    _write_worker_files(contract, task_id)
+    submit_task(root, task_id)
+
+    start_task(root, review_id)
+    _write_review_files(contract, review_id, "PASS")
+    submit_task(root, review_id)
+    _path, review = load_task(root, review_id)
+    assert review.get("rework_decision") is None
+
+    accepted_review = accept_task(root, review_id, verdict="PASS")
+    assert accepted_review.get("rework_decision") is None
+    _path, target = load_task(root, task_id)
+    assert target["status"] == "submitted"
+    assert target["review_verdict"] == "PASS"
+    assert target["rework"]["stale"] is True
+
+    events = _ledger_events(contract)
+    assert (
+        sum(
+            1
+            for event in events
+            if event.get("event") == "task.rework.auto" and event.get("task") == task_id
+        )
+        == 1
+    )
+    prompt = prompt_text(root, review_id)
+    assert "自动回流" not in prompt
+
+
+def test_document_task_review_packet_allows_empty_diff(task_env):
+    root = task_env["root"]
+    contract = task_env["contract"]
+    result = create_task(
+        root,
+        "文档交付",
+        kind="document",
+        risk="high",
+        allowed_paths=["docs/**"],
+        acceptance=_acceptance(),
+    )
+    task_id, review_id = result["task"], result["review_task"]
+    start_task(root, task_id)
+    _write_worker_files(contract, task_id)
+    submit_task(root, task_id)
+    start_task(root, review_id)
+    text = packet_text(root, review_id, review=True)
+    assert "## Diff" in text

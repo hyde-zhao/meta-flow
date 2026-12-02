@@ -268,6 +268,16 @@ def _source_version(path: Path) -> str | None:
     return match.group(1) if match else None
 
 
+def _installed_version() -> str | None:
+    # 读取 PATH 中已安装 mf 的版本（dev 安装后自检）
+    result = _run(["mf", "--version"])
+    if result.returncode != 0:
+        return None
+    output = f"{result.stdout or ''}\n{result.stderr or ''}"
+    match = re.search(r"(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)", output)
+    return match.group(1) if match else None
+
+
 def dev_install(source: str | Path | None = None, yes: bool = False) -> Path:
     """从本地源码安装/更新全局 mf 工具。"""
     if not yes:
@@ -279,6 +289,16 @@ def dev_install(source: str | Path | None = None, yes: bool = False) -> Path:
     if result.returncode != 0:
         raise GlobalStoreError(f"uv tool install 失败: {result.stderr.strip()}")
     version = _source_version(path)
+    if version:
+        # A1 INV-3：安装后自检，拒绝 uv 缓存与入口异常导致的同版本假成功
+        installed = _installed_version()
+        if installed != version:
+            raise GlobalStoreError(
+                "安装后自检失败："
+                f"mf --version={installed or '无法获取'}，源码版本={version}；"
+                "拒绝假成功（检查 uv 缓存与 PATH 中的 mf 入口）",
+                1,
+            )
     if version and manifest_path().is_file():
         manifest = load_manifest()
         manifest["tool_version"] = version

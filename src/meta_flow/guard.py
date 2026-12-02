@@ -13,7 +13,7 @@ from typing import Any
 
 import yaml
 
-from . import roles
+from . import identity, roles
 from .workspace import detect_role, find_workspace_root, resolve_contract
 
 HOOK_COMMAND = "mf hook pretool"
@@ -128,12 +128,32 @@ def _glob_regex(pattern: str) -> re.Pattern[str]:
     return re.compile("".join(parts))
 
 
-def _matches(path: str, patterns: list[str]) -> bool:
-    normalized = path.replace("\\", "/")
+def _matches(path: str, patterns: list[str], *, base: Path | None = None) -> bool:
+    """GUARD-R01：文件与目录（带或不带尾斜杠）与绝对路径条目归一化匹配。"""
+    normalized = str(path).replace("\\", "/")
     while normalized.startswith("./"):
         normalized = normalized[2:]
-    return any(_glob_regex(str(pattern)).match(normalized) for pattern in patterns)
-
+    for pattern in patterns:
+        raw = str(pattern).replace("\\", "/").strip()
+        while raw.startswith("./"):
+            raw = raw[2:]
+        if not raw:
+            continue
+        candidate = Path(raw).expanduser()
+        if candidate.is_absolute():
+            if base is None:
+                continue
+            try:
+                raw = candidate.resolve().relative_to(Path(base).resolve()).as_posix()
+            except (ValueError, OSError):
+                continue
+        if _glob_regex(raw).match(normalized):
+            return True
+        if not any(char in raw for char in "*?["):
+            prefix = raw.rstrip("/")
+            if prefix and (normalized == prefix or normalized.startswith(prefix + "/")):
+                return True
+    return False
 
 def _load_yaml(path: Path) -> dict[str, Any]:
     try:
@@ -141,6 +161,211 @@ def _load_yaml(path: Path) -> dict[str, Any]:
     except (yaml.YAMLError, OSError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def _global_home() -> Path:
+    """全局 ~/.meta-flow（测试可用 META_FLOW_HOME 覆盖）。"""
+    raw = os.environ.get("META_FLOW_HOME")
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return (Path.home() / ".meta-flow").resolve()
+
+
+def _role_project_identity(
+    role: str,
+    role_root: Path | None,
+    cwd: Path,
+    session_id: str | None,
+) -> dict[str, Any] | None:
+    """ROLE-R03/R04：当前角色所属项目身份（锚点优先，其次安装/工作区记录）。"""
+    anchor = roles.read_anchor(cwd, session_id)
+    if anchor is not None:
+        ident = roles._anchor_identity(anchor)
+        if ident and ident.get("project_id"):
+            return ident
+    if role_root is not None:
+        ident = identity.install_identity(role_root) or identity.workspace_identity(
+            role_root
+        )
+        if ident is not None:
+            return ident
+    return identity.workspace_identity(cwd)
+
+
+def _anchor_identity_error(cwd: Path, session_id: str | None) -> str | None:
+    """锚点 project_id 与 cwd 工作区身份不一致 → guard fail-closed（ROLE-R04）。"""
+    anchor = roles.read_anchor(cwd, session_id)
+    if anchor is None:
+        return None
+    anchor_identity = roles._anchor_identity(anchor)
+    cwd_identity = identity.workspace_identity(cwd)
+    mismatch = identity.project_mismatch(anchor_identity, cwd_identity)
+    if mismatch is not None:
+        return f"{mismatch}；guard fail-closed（不得按 cwd 静默切换项目）"
+    return None
+
+
+def _global_home_write_error(
+    path: Path,
+    *,
+    role: str,
+    project_id: str | None,
+    project_kind: str | None,
+) -> str | None:
+    """ROLE-R06：~/.meta-flow 全局边界（仅 meta-flow maintainer 可写管理文件）。"""
+    home = _global_home()
+    try:
+        relative = path.relative_to(home)
+    except ValueError:
+        return None
+    parts = relative.parts
+    pid = str(project_id or "").strip()
+    if pid == identity.PENDING:
+        pid = ""
+    own_mfp = (
+        len(parts) >= 3
+        and parts[0] == "improvements"
+        and parts[1] in {"inbox", "drafts"}
+        and bool(pid)
+        and parts[2] == pid
+    )
+    if role == "maintainer" and project_kind == "meta-flow":
+        return None
+    if own_mfp:
+        return None
+    if role == "maintainer" and project_kind == "production":
+        own_archive = (
+            len(parts) >= 3
+            and parts[0] == "improvements"
+            and parts[1] == "archive"
+            and bool(pid)
+            and parts[2] == pid
+        )
+        if own_archive:
+            return None
+        return (
+            "生产 maintainer 只能写自己项目的 MFP（improvements/inbox|drafts|archive/"
+            f"{pid or '<project>'}）；"
+            "manifest.yaml/templates/agents/schemas/source/patch/VERSION 仅 meta-flow "
+            "maintainer 可写"
+        )
+    if role in {"manager", "designer", "worker"}:
+        return (
+            "~/.meta-flow 全局模板/agents/schemas/source/patch/VERSION 仅 meta-flow "
+            "maintainer 可写；"
+            f"该项目 MFP 只能写 improvements/inbox|drafts/{pid or '<project>'}"
+        )
+    return "当前角色不能写 ~/.meta-flow"
+
+
+def _maintainer_project_isolation_error(
+    path: Path,
+    role: str,
+    project_kind: str | None,
+    own_project_id: str | None,
+) -> str | None:
+    """ROLE-R05：生产 maintainer 不得读写 meta-flow 项目文件；meta-flow
+    maintainer 不写生产业务。"""
+    if role != "maintainer" or path.is_relative_to(_global_home()):
+        return None
+    target = identity.identity_for_path(path)
+    if target is None:
+        return None
+    target_kind = str(target.get("project_kind") or "")
+    target_pid = str(target.get("project_id") or "")
+    own_pid = str(own_project_id or "")
+    if project_kind == "production" and target_kind == "meta-flow":
+        return (
+            "生产 maintainer 不得读写 meta-flow 项目文件"
+            f"（目标 project_id={target_pid or '-'}）；仅可读全局模板/agent/manifest "
+            "并写自己项目 MFP"
+        )
+    if (
+        project_kind == "meta-flow"
+        and target_kind == "production"
+        and target_pid
+        and target_pid != own_pid
+    ):
+        return (
+            "meta-flow maintainer 不写生产项目业务文件（仅 MFP 归档/审计只读）: "
+            f"{target_pid}"
+        )
+    return None
+
+
+def _maintainer_read_isolation_error(
+    path: Path,
+    role: str,
+    project_kind: str | None,
+    own_project_id: str | None,
+) -> str | None:
+    """ROLE-R05 读侧：生产 maintainer 不得读 meta-flow 项目文件。"""
+    if role != "maintainer" or path.is_relative_to(_global_home()):
+        return None
+    if project_kind != "production":
+        return None
+    target = identity.identity_for_path(path)
+    if target is None:
+        return None
+    if str(target.get("project_kind") or "") == "meta-flow":
+        return (
+            "生产 maintainer 不得读 meta-flow 项目文件"
+            f"（目标 project_id={target.get('project_id') or '-'}）"
+        )
+    return None
+
+
+def _production_mfp_write_error(
+    path: Path, role: str, project_kind: str | None
+) -> str | None:
+    """ROLE-R20：生产项目 manager/designer/worker 不写生产 contract 的 MFP 正文。"""
+    if role not in {"manager", "designer", "worker"}:
+        return None
+    target = identity.identity_for_path(path)
+    if target is None or str(target.get("project_kind") or "") != "production":
+        return None
+    raw_contract = target.get("contract_dir") or target.get("install_dir")
+    if not raw_contract:
+        return None
+    contract_root = Path(str(raw_contract)).expanduser().resolve()
+    try:
+        relative = path.resolve().relative_to(contract_root).as_posix()
+    except (ValueError, OSError):
+        return None
+    name = Path(relative).name
+    if (
+        relative.startswith("improvements/")
+        and name.startswith("MFP-")
+        and name.endswith(".yaml")
+    ):
+        return (
+            "生产项目 MFP 正文不得写生产 contract（ROLE-R20）："
+            f"{relative}；请写 ~/.meta-flow/improvements/inbox|drafts/<project_id>/"
+        )
+    return None
+
+
+def _cross_project_write_error(
+    path: Path, role: str, project_id: str | None
+) -> str | None:
+    """ROLE-R04：当前角色写其它 project_id 的文件拒绝（不含 maintainer root）。"""
+    if role == "maintainer":
+        return None
+    pid = str(project_id or "").strip()
+    if not pid or pid == identity.PENDING:
+        return None
+    target = identity.identity_for_path(path)
+    if target is None:
+        return None
+    target_pid = str(target.get("project_id") or "").strip()
+    if not target_pid or target_pid == identity.PENDING:
+        return None
+    if target_pid != pid:
+        return (
+            f"project mismatch: 当前项目 {pid} 不能写项目 {target_pid} 的文件；"
+            "跨项目写入 fail-closed（ROLE-R04）"
+        )
+    return None
 
 
 def _resolve_role(cwd: Path, session_id: str | None = None) -> tuple[str, Path | None]:
@@ -186,7 +411,9 @@ def _resolve_token_path(token: str, base: Path) -> Path:
 
 
 def _unresolved_path(raw: str) -> bool:
-    return "$" in raw or "`" in raw or "$(" in raw
+    # GUARD-R03：$? 是只读校验语法（echo rc=$?），不构成动态路径；其余变量与命令替换仍不可静态解析。
+    text = str(raw).replace("$?", "")
+    return "$" in text or "`" in text or "$(" in text
 
 
 def _nested_shell_parts(tokens: list[str], index: int) -> tuple[str, int] | None:
@@ -263,6 +490,8 @@ def _bash_extract(
             "builtin",
             "nohup",
             "time",
+            "nice",
+            "stdbuf",
         }:
             index += 1
             continue
@@ -437,7 +666,7 @@ def _contract_process_write(relative: str) -> bool:
     posix = "/" + relative.replace("\\", "/")
     if "/tasks/" not in posix:
         return False
-    if "/evidence/" in posix:
+    if "/evidence/" in posix or posix.endswith("/evidence"):
         return True
     return Path(relative).name in PROCESS_WRITE_NAMES
 
@@ -453,7 +682,9 @@ def _local_mfp_write(relative: str) -> bool:
     )
 
 
-def _delivery_write_allowed(relative: str, tasks: list[dict[str, Any]]) -> bool:
+def _delivery_write_allowed(
+    relative: str, tasks: list[dict[str, Any]], base: Path | None = None
+) -> bool:
     parts = relative.replace("\\", "/").split("/")
     if any(_runtime_part(part) for part in parts):
         return True
@@ -469,7 +700,11 @@ def _delivery_write_allowed(relative: str, tasks: list[dict[str, Any]]) -> bool:
                 return True
         return False
     for task in tasks:
-        if _matches(relative, [str(item) for item in task.get("allowed_paths") or []]):
+        if _matches(
+            relative,
+            [str(item) for item in task.get("allowed_paths") or []],
+            base=base,
+        ):
             return True
     return False
 
@@ -483,6 +718,34 @@ def _path_under_known_delivery(path: Path, workspace_root: Path | None) -> bool:
         if path == sub or sub in path.parents:
             return True
     return False
+
+
+def _read_segment_requested(tool_input: dict[str, Any]) -> bool:
+    """Read 是否使用 offset 与 limit 分段（GUARD-R06）。"""
+    return isinstance(tool_input.get("offset"), int) or isinstance(
+        tool_input.get("limit"), int
+    )
+
+
+def _read_segment_error(
+    path: Path, tool_input: dict[str, Any], *, size: int
+) -> str | None:
+    """GUARD-R06：Read 分段参数校验；非法区间或超段拒绝。"""
+    offset = tool_input.get("offset")
+    limit = tool_input.get("limit")
+    if offset is None and limit is None:
+        return None
+    if offset is not None and (
+        not isinstance(offset, int) or isinstance(offset, bool) or offset < 0
+    ):
+        return f"Read offset 必须是非负整数: {offset!r}"
+    if limit is not None and (
+        not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0
+    ):
+        return f"Read limit 必须是正整数: {limit!r}"
+    if offset is not None and size < offset:
+        return f"Read offset {offset} 超出文件大小 {size}；请用合法区间分段读取"
+    return None
 
 
 def _read_budget(contract: Path, role: str) -> int:
@@ -503,21 +766,28 @@ def _sanitize_command(command: str) -> str:
     return redacted[:500]
 
 
-def _task_summary_for_hint(contract: Path, role_root: Path | None) -> tuple[str, str, str]:
+def _task_summary_for_hint(
+    contract: Path, role_root: Path | None
+) -> tuple[str, str, str, str]:
     delivery = _worker_delivery(role_root)
     tasks = _active_tasks(contract, delivery) if delivery else []
     if not tasks:
-        return "无", "-", "-"
+        return "无", "-", "-", "-"
     task = tasks[0]
     lease = str((task.get("lease") or {}).get("expires_at") or "-")
-    allowed = ",".join(str(item) for item in task.get("allowed_paths") or []) or "-"
-    return str(task.get("id") or "-"), lease, allowed
+    comma = ","
+    allowed = comma.join(str(item) for item in task.get("allowed_paths") or []) or "-"
+    scope = comma.join(_review_scope_paths(task, contract)) or "-"
+    return str(task.get("id") or "-"), lease, allowed, scope
 
-
-def _worker_hint(contract: Path, role_root: Path | None) -> str:
-    task_id, lease, allowed = _task_summary_for_hint(contract, role_root)
+def _worker_hint(
+    contract: Path, role_root: Path | None, *, target: str | None = None
+) -> str:
+    task_id, lease, allowed, scope = _task_summary_for_hint(contract, role_root)
+    target = target or "-"
     return (
-        f"[role=worker task={task_id} lease={lease} allowed={allowed}; "
+        f"[role=worker task={task_id} lease={lease} allowed={allowed} "
+        f"scope={scope} target={target}; "
         "合法通道: mf task show --packet / mf context show|expand；"
         "提交后不可编辑；review NEEDS_REWORK 会自动回流，用 mf task rework <id> 开始；"
         "范围外事项用 needs: acceptance|bug|mfp|chg 标注，manager 另开单，不阻塞返工；"
@@ -532,9 +802,10 @@ def _deny_with_hint(
     contract: Path | None,
     role: str,
     role_root: Path | None,
+    target: str | None = None,
 ) -> dict[str, Any]:
     if role == "worker" and contract is not None:
-        reason = f"{reason}；{_worker_hint(contract, role_root)}"
+        reason = f"{reason}；{_worker_hint(contract, role_root, target=target)}"
     elif role == "designer":
         reason = (
             f"{reason}；[role=designer；设计区写 architecture/specs/P2；"
@@ -558,6 +829,10 @@ def _audit_guard(
     command: str | None = None,
     parsed: list[str] | None = None,
     unsafe: bool = False,
+    project_id: str | None = None,
+    offset: int | None = None,
+    limit: int | None = None,
+    bytes: int | None = None,
 ) -> None:
     """持久化 guard allow/deny（role/task/path/reason/tool），供查询与审计。"""
     if contract is None:
@@ -573,7 +848,14 @@ def _audit_guard(
             "task": task or "无",
             "tool": tool,
             "decision": decision,
+            "project_id": project_id,
         }
+        if offset is not None:
+            record["offset"] = offset
+        if limit is not None:
+            record["limit"] = limit
+        if bytes is not None:
+            record["bytes"] = bytes
         if path:
             record["path"] = path
         if paths:
@@ -791,14 +1073,89 @@ def _review_output_match(relative: str, tasks: list[dict[str, Any]]) -> dict[str
     return None
 
 
-def _review_scope_match(relative: str, tasks: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """review 任务可只读 review.scope 内文件（MFP-0027，不误判写入/预算）。"""
+def _find_task_data(contract: Path, task_id: str) -> dict[str, Any] | None:
+    """按完整任务 ID 读取任务卡（guard 只读，不扩范围）。"""
+    parts = str(task_id or "").split("-")
+    if len(parts) != 3:
+        return None
+    path = Path(
+        contract,
+        "roadmap",
+        parts[0],
+        "phases",
+        parts[1],
+        "tasks",
+        parts[2],
+        ("TASK" + chr(46) + "yaml"),
+    )
+    if not path.is_file():
+        return None
+    data = _load_yaml(path)
+    return data if isinstance(data, dict) else None
+
+
+def _review_scope_values(task: dict[str, Any]) -> list[str]:
+    review = task.get("review") if isinstance(task.get("review"), dict) else {}
+    scope = review.get("scope")
+    if isinstance(scope, str):
+        return [scope]
+    return [str(item) for item in scope or []]
+
+
+def _review_scope_paths(task: dict[str, Any], contract: Path | None) -> list[str]:
+    """GUARD-R08 与 R14：review 与 verify 可读范围。
+
+    - 任务自身 review.scope；
+    - review 任务继承被评审任务 allowed_paths（scope 为空也继承）；
+    - verify 任务默认附加 contract specs、standards、architecture 基线。
+    """
+    kind = str(task.get("kind") or "")
+    scope = _review_scope_values(task)
+    if kind == "review":
+        target = str(task.get("reviews") or "")
+        if target and contract is not None:
+            data = _find_task_data(contract, target)
+            if data is not None:
+                scope.extend(str(item) for item in data.get("allowed_paths") or [])
+    elif kind == "verify":
+        scope.extend(
+            [
+                "specs/**",
+                "standards/**",
+            ]
+        )
+    return list(dict.fromkeys(item for item in scope if item))
+
+
+def _review_scope_match(
+    relative: str,
+    tasks: list[dict[str, Any]],
+    contract: Path | None = None,
+    *,
+    base: Path | None = None,
+) -> dict[str, Any] | None:
+    """review 与 verify 任务可只读 review_scope 内文件（MFP-0027 与 ROLE-R14）。"""
     for task in tasks:
-        if task.get("kind") != "review":
+        if task.get("kind") not in {"review", "verify"}:
             continue
-        scope = [str(item) for item in (task.get("review") or {}).get("scope") or []]
-        if scope and _matches(relative, scope):
+        scope = _review_scope_paths(task, contract)
+        if scope and _matches(relative, scope, base=base):
             return task
+    return None
+
+def _verifier_bundle_match(
+    relative: str, tasks: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """GUARD-R14：返工任务可只读 verifies 指向的验证任务报告（写仍拒绝）。"""
+    names = {"handoff.md", "dev-record.md"}
+    parts = Path(relative).parts
+    for task in tasks:
+        for verify_id in task.get("verifies") or []:
+            prefix = _id_bundle_prefix(str(verify_id))
+            if not _path_in_prefix(relative, prefix):
+                continue
+            if Path(relative).name in names or "evidence" in parts:
+                return task
     return None
 
 
@@ -814,7 +1171,17 @@ _COMPACT_RE = re.compile(r"[\s'\"+_\[\](),;:`]+")
 
 
 _SHELL_SPLIT_RE = re.compile(r"(?:&&|\|\||;|\n|\r|\|)")
-_LAUNCHER_PREFIXES = {"builtin", "command", "exec", "env", "sudo", "nohup", "time"}
+_LAUNCHER_PREFIXES = {
+    "builtin",
+    "command",
+    "exec",
+    "env",
+    "sudo",
+    "nohup",
+    "time",
+    "nice",
+    "stdbuf",
+}
 
 
 def _command_segments(command: str) -> list[str]:
@@ -1032,6 +1399,25 @@ READONLY_MF_PREFIXES = (
     # inputs/ 白名单、字节/文件上限并写 ledger；guard 不再叠加路径误判。
     ("archive", "export"),
 )
+
+
+def _help_only_command(command: str) -> bool:
+    """GUARD-R02：mf 子命令 help 是只读帮助，不按外部动作或写命令误判。
+
+    BUG-0023：help 混入文件重定向时不属于只读，仍走写路径校验。
+    """
+    if _has_redirect_write(command):
+        return False
+    if len(_command_segments(command)) != 1:
+        return False
+    tokens = _bash_tokens(command)
+    program = _program_at(tokens)
+    if program is None:
+        return False
+    _index, name, rest = program
+    if name not in {"mf", "mf.exe", "meta_flow", "meta_flow.cli"}:
+        return False
+    return any(item in {"--help", "-h"} for item in rest)
 
 
 def _readonly_mf_command(command: str) -> bool:
@@ -1283,9 +1669,40 @@ def _external_action(
             if first == "tool" or first in EXTERNAL_UV_SUBCOMMANDS:
                 return "install"
         elif name == "mf" and rest:
+            if any(item in {"--help", "-h"} for item in rest):
+                # GUARD-R02：help 只读，不视为外部或不可逆动作
+                continue
             action = next((item for item in rest if not item.startswith("-")), "")
             if action in EXTERNAL_MF_ACTIONS:
                 return f"mf {action}"
+    return None
+
+
+ROLE_ADMIN_ACTIONS = {
+    ("role", "grant"),
+    ("role", "revoke"),
+    ("maintainer", "authorize-external"),
+}
+
+
+def _role_admin_action(command: str) -> str | None:
+    """识别提权/授权管理命令（ROLE-R19/R18）。
+
+    ``mf role grant/revoke`` 仅 maintainer；``mf maintainer authorize-external``
+    仅 manager/maintainer。designer/worker 若通过 Bash 调用，guard 直接拒绝，
+    避免被授权方自行提权或授权。
+    """
+    for segment in _command_segments(command):
+        tokens = _bash_tokens(segment)
+        program = _program_at(tokens)
+        if program is None:
+            continue
+        _index, name, rest = program
+        if name not in {"mf", "mf.exe"}:
+            continue
+        positional = [item.strip("'\"") for item in rest if not item.startswith("-")]
+        if len(positional) >= 2 and (positional[0], positional[1]) in ROLE_ADMIN_ACTIONS:
+            return f"mf {positional[0]} {positional[1]}"
     return None
 
 
@@ -2530,6 +2947,26 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
                 role_root=role_root,
             )
         return None
+    role_identity = _role_project_identity(
+        role, role_root, cwd, payload.get("session_id")
+    )
+    project_id = (role_identity or {}).get("project_id")
+    project_kind = (role_identity or {}).get("project_kind")
+    anchor_error = _anchor_identity_error(cwd, payload.get("session_id"))
+    if anchor_error is not None:
+        _audit_guard(
+            contract,
+            role=role,
+            task="无",
+            tool="Bash",
+            decision="deny",
+            command=command,
+            reason=anchor_error,
+            project_id=project_id,
+        )
+        return _deny_with_hint(
+            anchor_error, contract=contract, role=role, role_root=role_root
+        )
     delivery = _worker_delivery(role_root) if role == "worker" else None
     tasks: list[dict[str, Any]] = []
     if role == "worker" and delivery:
@@ -2538,31 +2975,112 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
         tasks = _designer_tasks(contract)
     audit_task = str(tasks[0].get("id")) if tasks else "无"
     authorized_external = False
-    if role == "maintainer":
-        # D0-M1=A：maintainer 在 meta-flow 内不受流程限制，但外部/不可逆动作
-        # （push/merge/tag、发布/部署、网络、真实安装、凭据）仍需用户显式授权。
-        external = _external_action(command)
-        if external is not None:
-            if not _external_authorization_valid(workspace_root, external):
-                _audit_guard(
-                    contract,
-                    role=role,
-                    task=audit_task,
-                    tool="Bash",
-                    decision="deny",
-                    command=command,
-                    reason=f"外部动作 {external} 未获用户授权",
-                )
-                return _deny_with_hint(
-                    f"maintainer 外部动作（{external}）需要用户显式授权："
-                    "请在用户终端运行 mf maintainer authorize-external "
-                    f"--action \"{external}\" --reason <原因>（短时有效），"
-                    "或由用户直接在终端执行；无授权 BLOCKED，不得静默执行",
-                    contract=contract,
-                    role=role,
-                    role_root=role_root,
-                )
+    # ROLE-R18：外部/不可逆动作仅 manager/maintainer 可经用户确认授权执行；
+    # designer/worker 不具备外部动作授权（git push 仍由 branch guard 校验当前分支）。
+    external = _external_action(command)
+    if external == "python -c 外部动作":
+        lowered = command.lower()
+        if "git" in lowered and "push" in lowered:
+            # 交给 branch guard 的解释器内联 push 校验（fail-closed）
+            external = "git push"
+    if external is not None:
+        if role in {"designer", "worker"} and external in {
+            "network",
+            "install",
+            "deploy",
+            "credentials",
+        }:
+            _audit_guard(
+                contract,
+                role=role,
+                task=audit_task,
+                tool="Bash",
+                decision="deny",
+                command=command,
+                reason=f"{role} 无外部动作授权: {external}",
+                project_id=project_id,
+            )
+            return _deny_with_hint(
+                f"{role} 不具备外部动作授权（{external}）："
+                "外部/不可逆动作仅 manager/maintainer 可在用户显式确认后执行；"
+                "无授权 BLOCKED，不得静默执行",
+                contract=contract,
+                role=role,
+                role_root=role_root,
+            )
+        if role in {"designer", "worker"} and (
+            external == "python -c 外部动作"
+            or external == "无法判定的嵌套外部动作"
+            or str(external).startswith("mf ")
+        ):
+            _audit_guard(
+                contract,
+                role=role,
+                task=audit_task,
+                tool="Bash",
+                decision="deny",
+                command=command,
+                reason=f"{role} 无外部动作授权: {external}",
+                project_id=project_id,
+            )
+            return _deny_with_hint(
+                f"{role} 不具备外部动作授权（{external}）："
+                "外部/不可逆动作仅 manager/maintainer 可在用户显式确认后执行；"
+                "无授权 BLOCKED，不得静默执行",
+                contract=contract,
+                role=role,
+                role_root=role_root,
+            )
+        if role in {"manager", "maintainer"} and not _external_authorization_valid(
+            workspace_root, external
+        ):
+            _audit_guard(
+                contract,
+                role=role,
+                task=audit_task,
+                tool="Bash",
+                decision="deny",
+                command=command,
+                reason=f"外部动作 {external} 未获用户授权",
+                project_id=project_id,
+            )
+            return _deny_with_hint(
+                f"{role} 外部动作（{external}）需要用户显式授权："
+                "请在用户终端运行 mf maintainer authorize-external "
+                f"--action \"{external}\" --reason <原因>（短时有效），"
+                "或由用户直接在终端执行；无授权 BLOCKED，不得静默执行",
+                contract=contract,
+                role=role,
+                role_root=role_root,
+            )
+        if role in {"manager", "maintainer"}:
             authorized_external = True
+    admin_action = _role_admin_action(command)
+    if admin_action is not None:
+        maintainer_only = admin_action in {"mf role grant", "mf role revoke"}
+        allowed = role == "maintainer" if maintainer_only else role in {
+            "manager",
+            "maintainer",
+        }
+        if not allowed:
+            who = "maintainer" if maintainer_only else "manager/maintainer"
+            reason = (
+                f"{admin_action} 只允许 {who} 执行；当前角色 {role} "
+                "（被授权方不得自行提权/授权，ROLE-R18/R19）"
+            )
+            _audit_guard(
+                contract,
+                role=role,
+                task=audit_task,
+                tool="Bash",
+                decision="deny",
+                command=command,
+                reason=reason,
+                project_id=project_id,
+            )
+            return _deny_with_hint(
+                reason, contract=contract, role=role, role_root=role_root
+            )
     # SP-04：可证明解析的 git push 只允许当前分支（fail-closed）。
     # maintainer 已获用户显式外部授权时视为“用户显式授权 push”（uncovered 范围），
     # 仅在无法观察当前分支时豁免；可观察仓库仍校验目标 = 当前分支。
@@ -2582,6 +3100,7 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
             decision="deny",
             command=command,
             reason=push_error,
+            project_id=project_id,
         )
         return _deny_with_hint(
             push_error, contract=contract, role=role, role_root=role_root
@@ -2589,6 +3108,18 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
     write_all = bool(write_paths) or _bash_write_heuristic(command)
     read_like = _bash_read_like(command)
     max_bytes = _read_budget(contract, role)
+    if _help_only_command(command):
+        # GUARD-R02：mf 子命令 help 是只读帮助，不按外部动作或写命令误判
+        _audit_guard(
+            contract,
+            role=role,
+            task=audit_task,
+            tool="Bash",
+            decision="allow",
+            command=command,
+            project_id=project_id,
+        )
+        return None
     if _session_hook_command(command) or _anchor_api_command(command):
         # 防止 AI 通过 Bash 手动触发 SessionStart 锚点写入或直接调用锚点 API
         return _deny_with_hint(
@@ -2619,6 +3150,14 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
             role=role,
             role_root=role_root,
         )
+    if write_all and any(identity.is_grant_path(item) for item in write_paths):
+        return _deny_with_hint(
+            "designer grant 只能由 maintainer 在用户终端运行 mf role grant/revoke 写入；"
+            "AI/工具层不得伪造或自授权",
+            contract=contract,
+            role=role,
+            role_root=role_root,
+        )
     if not write_all and _readonly_mf_command(command):
         # 纯只读 expand/show：路径授权、grant 校验与 READ-LOG 由
         # context/archive 命令负责，不把路径参数误判为 Bash 写入（MFP-0025/0027/0051）。
@@ -2631,6 +3170,7 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
             paths=[str(path) for path in paths],
             command=command,
             parsed=[str(path) for path in paths],
+            project_id=project_id,
         )
         return None
     deny_reason: str | None = None
@@ -2648,6 +3188,45 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
     for path in paths:
         if deny_reason is not None:
             break
+        global_write = (
+            _global_home_write_error(
+                path,
+                role=role,
+                project_id=project_id,
+                project_kind=project_kind,
+            )
+            if write_all
+            else None
+        )
+        if global_write is not None:
+            deny_reason = global_write
+            break
+        if path.is_relative_to(_global_home()):
+            # 全局 ~/.meta-flow 路径由 _global_home_write_error 统一判定；
+            # 非写读取模板/agent 放行，不进入项目路径策略。
+            continue
+        if write_all:
+            isolation = _maintainer_project_isolation_error(
+                path, role, project_kind, project_id
+            )
+            if isolation is not None:
+                deny_reason = isolation
+                break
+            cross_error = _cross_project_write_error(path, role, project_id)
+            if cross_error is not None:
+                deny_reason = cross_error
+                break
+            mfp_error = _production_mfp_write_error(path, role, project_kind)
+            if mfp_error is not None:
+                deny_reason = mfp_error
+                break
+        else:
+            isolation = _maintainer_read_isolation_error(
+                path, role, project_kind, project_id
+            )
+            if isolation is not None:
+                deny_reason = isolation
+                break
         if path.is_relative_to(contract):
             relative = path.relative_to(contract).as_posix()
             if role == "manager":
@@ -2668,8 +3247,17 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
                     )
                     continue
                 own_design_task = _bundle_match(relative, tasks)
+                grants_root = find_workspace_root(role_root or cwd) or role_root
+                granted = (
+                    grants_root is not None
+                    and write_all
+                    and identity.grant_scope_allows(
+                        grants_root, str(path), "Bash"
+                    )
+                )
                 if (
                     write_all
+                    and not granted
                     and not _designer_contract_write(relative)
                     and not (
                         own_design_task is not None
@@ -2697,10 +3285,19 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
                 own = _bundle_match(relative, tasks)
                 review_target = _review_target_match(relative, tasks)
                 review_output = _review_output_match(relative, tasks)
-                if not (own or review_target or review_output):
+                review_scope = _review_scope_match(relative, tasks, contract)
+                verifier_output = _verifier_bundle_match(relative, tasks)
+                if not (
+                    own
+                    or review_target
+                    or review_output
+                    or review_scope
+                    or verifier_output
+                ):
                     deny_reason = (
                         "worker Bash 只能访问任务包/自己的 bundle、"
-                        "评审任务的目标 bundle 或返工任务的评审输出"
+                        "评审任务的目标 bundle、review/verify review_scope "
+                        "或返工任务的评审输出"
                     )
                     continue
                 if review_output is not None and not (own or review_target):
@@ -2709,6 +3306,10 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
                         "review-handoff.md",
                     }:
                         deny_reason = f"返工任务只能读评审输出: {relative}"
+                        continue
+                if verifier_output is not None and not (own or review_target):
+                    if write_all:
+                        deny_reason = f"返工任务只能只读验证报告: {relative}"
                         continue
                 if write_all and not _contract_process_write(relative):
                     deny_reason = f"worker Bash 只能写任务 bundle 流程文件: {relative}"
@@ -2725,6 +3326,11 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
                 continue
         if role == "designer":
             if write_all:
+                grants_root = find_workspace_root(role_root or cwd) or role_root
+                if grants_root is not None and identity.grant_scope_allows(
+                    grants_root, str(path), "Bash"
+                ):
+                    continue
                 deny_reason = (
                     "designer 只能写 contract 设计区；不能写子项目源码/交付库"
                 )
@@ -2742,10 +3348,14 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
                 continue
             if path.is_relative_to(role_root):
                 relative = path.relative_to(role_root).as_posix()
-                if write_all and not _delivery_write_allowed(relative, tasks):
+                if write_all and not _delivery_write_allowed(
+                    relative, tasks, base=role_root
+                ):
                     deny_reason = f"worker Bash 写入不在任务 allowed_paths 内: {relative}"
                     continue
-                reviewed = _review_scope_match(relative, tasks)
+                reviewed = _review_scope_match(
+                    relative, tasks, contract, base=role_root
+                )
                 if (
                     read_like
                     and reviewed is None
@@ -2788,10 +3398,20 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
         command=command,
         parsed=parsed_paths,
         unsafe=unsafe,
+        project_id=project_id,
     )
     if deny_reason is not None:
+        target = None
+        if write_all and write_paths:
+            target = sorted(str(item) for item in write_paths)[0]
+        elif audit_paths:
+            target = audit_paths[0]
         return _deny_with_hint(
-            deny_reason, contract=contract, role=role, role_root=role_root
+            deny_reason,
+            contract=contract,
+            role=role,
+            role_root=role_root,
+            target=target,
         )
     return None
 
@@ -2833,6 +3453,15 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
     elif role == "designer":
         tasks = _designer_tasks(contract)
     audit_task = str(tasks[0].get("id")) if tasks else "无"
+    anchor_error = _anchor_identity_error(cwd, payload.get("session_id"))
+    role_identity = _role_project_identity(
+        role, role_root, cwd, payload.get("session_id")
+    )
+    project_id = (role_identity or {}).get("project_id")
+    project_kind = (role_identity or {}).get("project_kind")
+    read_input = payload.get("tool_input") if tool in READ_TOOLS else None
+    read_input = read_input if isinstance(read_input, dict) else {}
+    read_segment = _read_segment_requested(read_input)
 
     def display(item: Path) -> str:
         try:
@@ -2849,6 +3478,10 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
             decision=decision,
             path=display(path),
             reason=reason,
+            project_id=project_id,
+            offset=read_input.get("offset") if read_segment else None,
+            limit=read_input.get("limit") if read_segment else None,
+            bytes=path.stat().st_size if path.is_file() else None,
         )
 
     def allow() -> None:
@@ -2858,12 +3491,29 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
     def deny(reason: str) -> dict[str, Any]:
         audit("deny", reason)
         return _deny_with_hint(
-            reason, contract=contract, role=role, role_root=role_root
+            reason,
+            contract=contract,
+            role=role,
+            role_root=role_root,
+            target=display(path),
         )
 
+    if anchor_error is not None:
+        return deny(anchor_error)
+    if tool in READ_TOOLS:
+        read_isolation = _maintainer_read_isolation_error(
+            path, role, project_kind, project_id
+        )
+        if read_isolation is not None:
+            return deny(read_isolation)
     if tool in READ_TOOLS and path.is_file():
         max_bytes = _read_budget(contract, role)
-        exempt = False
+        segment_error = _read_segment_error(
+            path, read_input, size=path.stat().st_size
+        )
+        if segment_error is not None:
+            return deny(segment_error)
+        exempt = read_segment
         if role == "worker":
             if path.is_relative_to(contract):
                 relative = path.relative_to(contract).as_posix()
@@ -2874,8 +3524,13 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
                 ):
                     exempt = True
             elif role_root is not None and path.is_relative_to(role_root):
-                exempt = (
-                    _review_scope_match(path.relative_to(role_root).as_posix(), tasks)
+                exempt = exempt or (
+                    _review_scope_match(
+                        path.relative_to(role_root).as_posix(),
+                        tasks,
+                        contract,
+                        base=role_root,
+                    )
                     is not None
                 )
         if not exempt and path.stat().st_size > max_bytes:
@@ -2893,6 +3548,29 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
             return deny(
                 "外部动作授权只能由用户在终端运行 mf maintainer authorize-external 写入"
             )
+        if identity.is_grant_path(path):
+            return deny(
+                "designer grant 只能由 maintainer 在用户终端运行 mf role grant/revoke "
+                "写入；AI/工具层不得伪造或自授权"
+            )
+        global_write = _global_home_write_error(
+            path, role=role, project_id=project_id, project_kind=project_kind
+        )
+        if global_write is not None:
+            return deny(global_write)
+        if path.is_relative_to(_global_home()):
+            return allow()
+        write_isolation = _maintainer_project_isolation_error(
+            path, role, project_kind, project_id
+        )
+        if write_isolation is not None:
+            return deny(write_isolation)
+        cross_error = _cross_project_write_error(path, role, project_id)
+        if cross_error is not None:
+            return deny(cross_error)
+        mfp_error = _production_mfp_write_error(path, role, project_kind)
+        if mfp_error is not None:
+            return deny(mfp_error)
         if path.is_relative_to(contract):
             relative = path.relative_to(contract).as_posix()
             if role == "maintainer":
@@ -2907,6 +3585,11 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
                 if relative.startswith("archive/"):
                     return deny("archive 只读；designer 不直接写归档")
                 if _designer_contract_write(relative):
+                    return allow()
+                grants_root = find_workspace_root(role_root or cwd) or role_root
+                if grants_root is not None and identity.grant_scope_allows(
+                    grants_root, str(path), "Write"
+                ):
                     return allow()
                 if (
                     _bundle_match(relative, tasks) is not None
@@ -2950,6 +3633,11 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
                 return allow()
             return deny("当前角色不能写契约库")
         if role == "designer":
+            grants_root = find_workspace_root(role_root or cwd) or role_root
+            if grants_root is not None and identity.grant_scope_allows(
+                grants_root, str(path), "Write"
+            ):
+                return allow()
             return deny(
                 "designer 只能写 contract 设计区（architecture/specs/P2）；"
                 "不能写子项目源码或交付库"
@@ -2973,7 +3661,7 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
                 # R10/MFP-0025/MFP-0030：本地 MFP、当前任务本地副本与
                 # 构建产物（gitignored 运行时目录）是受控 write 白名单，
                 # 带审计；其余仍只允许 allowed_paths。
-                if _delivery_write_allowed(relative, tasks):
+                if _delivery_write_allowed(relative, tasks, base=root):
                     return allow()
                 return deny(
                     "worker 写入不在当前任务 allowed_paths 内；提交后不可编辑；"
@@ -3027,6 +3715,10 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
                 return allow()
             if _review_target_match(relative, tasks) is not None:
                 return allow()
+            if _review_scope_match(relative, tasks, contract) is not None:
+                return allow()
+            if _verifier_bundle_match(relative, tasks) is not None:
+                return allow()
             review_output = _review_output_match(relative, tasks)
             if review_output is not None and Path(relative).name in {
                 "review.md",
@@ -3034,7 +3726,8 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
             }:
                 return allow()
             return deny(
-                "worker 只能读任务包/自己的 bundle、评审目标或返工评审输出"
+                "worker 只能读任务包/自己的 bundle、评审目标、review/verify "
+                "review_scope 或返工评审输出"
             )
         if role == "designer":
             if relative.startswith("archive/"):

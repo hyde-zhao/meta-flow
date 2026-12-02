@@ -129,3 +129,18 @@ def test_agent_templates_include_decisions_and_phase_rules():
     worker = templates.AGENT_WORKER
     assert "独立 verify 任务" in worker
     assert "BLOCKED" in worker
+
+
+def test_agent_manager_contains_mfp_granularity_rules():
+    """AGENT_MANAGER 应包含 MFP 粒度/合并/去重规则（ROLE-R21）。"""
+    manager = templates.AGENT_MANAGER
+    # 粒度规则标签
+    assert "ROLE-R21" in manager
+    # 合并条件
+    assert "同一主题" in manager and "扩展现有 MFP" in manager
+    # 拆分条件
+    assert "不同根因" in manager
+    # 不可拆分
+    assert "角色差异" in manager and "不构成拆分理由" in manager
+    # context.affected 覆盖多角色/多文件
+    assert "context.affected" in manager

@@ -1,7 +1,7 @@
 # Meta Flow 用户手册
 
-> 适用版本：meta-flow **1.2.3**（V1/R2 1.2.x）。R1 1.1.x 与 R0 1.0.x 为历史版本，仅作迁移参考。
-> 本手册描述 R2 的 P1–P6 发布列车、WIDP 与角色/信息流/任务流程；具体参数以 `mf <命令> --help` 为准。
+> 适用版本：meta-flow **1.3.0**（V1/R3 1.3.x）。R2 1.2.x、R1 1.1.x 与 R0 1.0.x 为历史版本，仅作迁移参考。
+> 本手册描述 R3 的 P1–P6 发布列车、角色职责/流程可用性治理与信息流/任务流程；具体参数以 `mf <命令> --help` 为准。
 
 ## 目录
 
@@ -17,8 +17,8 @@
 
 ### 0.1 版本规则
 
-- 版本公式：`x.y.z = V.R.patch`。当前 **V1/R2 = 1.2.x（工具版本 1.2.3）**；
-  V1/R1 = 1.1.x（已关闭，历史）；V1/R0 = 1.0.x（已关闭，历史）。
+- 版本公式：`x.y.z = V.R.patch`。当前 **V1/R3 = 1.3.x（工具版本 1.3.0）**；
+  V1/R2 = 1.2.x（已发布，历史）；V1/R1 = 1.1.x（已关闭，历史）；V1/R0 = 1.0.x（已关闭，历史）。
 - 版本单一来源：`pyproject.toml`、源码 `__version__`、`delivery.yaml`、
   `RELEASE-NOTES.md` 与发布清单 `release/RELEASE-<version>.yaml` 必须一致；
   发布前用 `mf release check` 校验，`--force` 不可绕过版本一致性。
@@ -27,7 +27,26 @@
 - 每个 R 的生命周期固定为 P1–P6；P3 首发 `x.y.0`，P4/P5 维护 `x.y.z`，
   P6 关闭。R2+ 不再使用 `flow_profile`。
 
-### 0.2 1.2.0 变化摘要
+### 0.2 1.3.0 变化摘要
+
+1.3.0（V1/R3）是 R3 首发，主题是**角色职责与流程可用性治理**：
+
+- **角色与派发**：项目身份贯穿安装/任务；task kind→owner；review 独立性
+  （不同 owner/session）；外部动作授权（manager/maintainer 会话确认 + ledger；
+  designer/worker 不具备）；designer grant。
+- **守卫与上下文**：路径归一化、shell 首词/前缀命令/操作符/变量与嵌套 shell
+  解析；`mf context expand`/READ-LOG 审计；review.scope；install 绑定 fail-closed。
+- **状态与提交**：提交快照内容判定；submit/blocked；review 提交；current/rework
+  （review NEEDS_REWORK 自动/一键重开）。
+- **安装/升级/发布**：dev install 同版本真实生效；install_root/contract_dir；
+  maintainer bootstrap；upgrade 绑定回填；真实 contract 同步门禁；版本不一致提示；
+  发布步骤表与 next_owner；会话内外部授权；生产 maintainer 隔离与 MFP 同步；
+  READ-LOG 去 dirty。
+- **流程规则**：MFP 粒度/合并规则；`mf improve`/`mf skill`/manager prompt 对齐。
+- **残余风险**（发布门确认）：BUG-0026（R4）、BUG-0019/0020（R4）、F5/F7/F9、
+  T014 R1–R4；REQ-0014/0022 保留长远目标。
+
+### 0.3 1.2.0 变化摘要
 
 1.2.0（V1/R2）是 R2 首发，主题是**R 版本发布列车 P1–P6 + 工作项交付管线（WIDP）**：
 
@@ -39,7 +58,7 @@
 - WIDP：WI→RP→DTP→DP/SPM→SP→IT；DP/TASK 模板新增 `spec_packages`/
   `spec_package`/`spec_acceptance` 字段。
 
-### 0.3 1.1.0 变化摘要（历史）
+### 0.4 1.1.0 变化摘要（历史）
 
 1.1.0 不是 1.0.x 的补丁，而是 R1 流程与工具的整体换代：
 
@@ -57,7 +76,7 @@
   submit→inbox→import 有负例回归。
 - **范围调整**：DSH/试点验证移出 R1，不随 1.1.0 交付。
 
-### 0.4 阅读路径
+### 0.5 阅读路径
 
 | 角色 | 建议顺序 |
 |---|---|
@@ -220,11 +239,11 @@ mf phase enter P4 --reason "用户批准增量"   # active-empty 转非空（恢
 mf phase exit --empty         # 空阶段退出不建 REPORT/HANDOFF
 mf phase exit --approved-by user   # 非空阶段按门禁退出（P1/P3/P4/P5/P6 用户门）
 
-mf release freeze --version 1.2.0 --task R2-P3-T008   # P3 退出后正式首发
-mf release check --version 1.2.0
-mf release check --version 1.2.0 --require-tag
-mf release list --roadmap R2
-mf release show --version 1.2.0
+mf release freeze --version 1.3.0 --task R3-P3-T016   # P3 退出后正式首发
+mf release check --version 1.3.0
+mf release check --version 1.3.0 --require-tag
+mf release list --roadmap R3
+mf release show --version 1.3.0
 ```
 
 - 阶段固定 P1–P6、单向推进，不能跳阶/并行/回退；P1–P5 可空（显式 `--empty`，
@@ -256,14 +275,14 @@ mf release show --version 1.2.0
 git clone git@github.com:hyde-zhao/meta-flow.git
 cd meta-flow
 UV_NO_CACHE=1 uv tool install --force .
-mf --version        # 应为 1.2.3
+mf --version        # 应为 1.3.0
 mf bootstrap
 mf doctor --global
 ```
 
 - 同版本号源码迭代时，uv 可能复用缓存构建（MFP-0029），必须带 `UV_NO_CACHE=1`
   或 `uv tool install --force --reinstall .`；安装后确认 `mf --version` 输出源码版本。
-- 1.2.0 为 R2 首发；发布后可用 `@v1.2.0` 源码 tag 安装。
+- 1.3.0 为 R3 首发；发布后可用 `@v1.3.0` 源码 tag 安装。1.2.0 为 R2 首发（历史）。
 - `mf bootstrap` 生成 `~/.meta-flow/`：manifest、agents（manager/designer/worker/
   maintainer）与 templates（19 份规范、25 份制品模板、19 个技能），并写入
   `templates/skills/` 供 `mf skill list/validate` 全局发现。
@@ -326,6 +345,11 @@ mf workspace sync --check
   不写、不部分写；重复执行幂等，无内容变化时内容 mutation=0。
 - `--dry-run` 输出将创建/更新/跳过/冲突的清单，不写全局模板、安装镜像或 contract。
   安装状态记录在工作区根 `.meta-flow/template-state.yaml`（本机忽略）。
+- 1.3.0：`mf upgrade`/`mf workspace attach` 回填 install.yaml 的
+  `project_id/project_kind/workspace_root/contract_dir`，不一致时拒绝；
+  `mf doctor`/`mf upgrade --dry-run` 对 install 与全局 manifest 版本不一致给出
+  warning/非零判定（如 “project install 1.2.2 vs global 1.3.0 — run mf upgrade”）。
+  `mf dev install` 同版本源码迭代强制真实生效并自检（MFP-0029）。
 - `--force` 只覆盖安装镜像（`.claude/agents`、`CLAUDE.md` 受管块、
   `.claude/settings.json` hook），旧文件保留 `.bak`；contract 的 standards/templates/
   skills/policies/improvements README 与 phase plans 只补缺失文件，**不覆盖项目自定义
@@ -383,7 +407,7 @@ mf role --as mgr --reason "回到 manager"
 ```bash
 cd <项目根>
 mf workspace init --name "示例项目" --contract-dir 示例项目-contract \
-  --roadmap R2 --phase P1 --version 1.2.0
+  --roadmap R3 --phase P1 --version 1.3.0
 mf workspace add-project --name backend --path backend
 mf workspace link
 mf doctor --path .
@@ -521,7 +545,7 @@ mf install claude --project-dir .
 ```bash
 # 新 contract
 mf workspace init --name "迁移项目" --contract-dir 迁移项目-contract \
-  --roadmap R2 --phase P1 --version 1.2.0
+  --roadmap R3 --phase P1 --version 1.3.0
 
 # 已有 contract：clone 后接入，保留原内容
 git clone <contract-remote> 迁移项目-contract
@@ -910,14 +934,14 @@ mf bug show BUG-0001 --packet
 ### 4.8 发布、branch-aware 与归档
 
 ```bash
-mf release freeze --version 1.2.0 --task R2-P3-T008   # P3 退出后正式首发
-mf release check --version 1.2.0 [--require-tag] [--json]
-mf release list --roadmap R2
-mf release show --version 1.2.0
+mf release freeze --version 1.3.0 --task R3-P3-T016   # P3 退出后正式首发
+mf release check --version 1.3.0 [--require-tag] [--json]
+mf release list --roadmap R3
+mf release show --version 1.3.0
 mf phase exit --approved-by user
-mf roadmap branch --use --approved-by <user>   # P5 维护分支（默认 r2-maint）
+mf roadmap branch --use --approved-by <user>   # P5 维护分支（默认 r3-maint）
 mf roadmap branch --clear
-mf roadmap close R2
+mf roadmap close R3
 ```
 
 - 发布阶段：P1/P2 禁止；P3 active 仅预发布（alpha/beta/rc.N）；P3 退出后可正式

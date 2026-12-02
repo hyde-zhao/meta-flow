@@ -137,3 +137,114 @@ def test_state_cli_show_and_rebuild(tmp_path, monkeypatch, capsys):
     assert "state 已重建" in out and "状态对账: OK" in out
     assert main(["state", "show", "--project-dir", str(root)]) == 0
     assert "状态对账: OK" in capsys.readouterr().out
+
+
+def test_workspace_init_gitignore_keeps_current_json(tmp_path, monkeypatch):
+    _root, contract = _env(tmp_path, monkeypatch)
+    text = (contract / ".gitignore").read_text(encoding="utf-8")
+    assert "state/current.json" not in text
+    assert (chr(46) + "meta-flow") in text
+
+
+def test_current_state_rebuilds_from_ledger_phase_events(tmp_path, monkeypatch):
+    _root, contract = _env(tmp_path, monkeypatch)
+    ledger = contract / "state" / "ledger.ndjson"
+    events = [
+        {"event": "phase.enter", "roadmap": "R1", "phase": "P2"},
+        {"event": "phase.exit", "roadmap": "R1", "phase": "P2", "next": "P3"},
+        {"event": "phase.enter", "roadmap": "R1", "phase": "P3"},
+        {"event": "phase.exit", "roadmap": "R1", "phase": "P3", "next": "P4"},
+        {"event": "phase.enter", "roadmap": "R1", "phase": "P4", "empty": True},
+    ]
+    with ledger.open("a", encoding="utf-8") as handle:
+        for event in events:
+            handle.write(json.dumps(event, ensure_ascii=False) + chr(10))
+    (contract / "state" / "current.json").unlink()
+    current = state.read_current(contract)
+    assert current["phase"] == "P4"
+    assert current["phase_status"] == "active"
+    assert current.get("phase_empty") is True
+    refreshed = state.refresh_current(contract)
+    assert refreshed["phase"] == "P4"
+
+
+def test_refresh_current_idempotent_without_state_change(tmp_path, monkeypatch):
+    _root, contract = _env(tmp_path, monkeypatch)
+    first = state.refresh_current(contract)
+    path = contract / "state" / "current.json"
+    before = path.read_text(encoding="utf-8")
+    second = state.refresh_current(contract)
+    after = path.read_text(encoding="utf-8")
+    assert before == after
+    assert first.get("updated_at") == second.get("updated_at")
+
+
+
+def test_read_log_gitignore_and_migration(tmp_path, monkeypatch):
+    """A7：READ-LOG 忽略（去 dirty）、存量迁移、审计可查询。"""
+    import subprocess
+
+    from meta_flow import context
+    from meta_flow.workspace import workspace_upgrade
+
+    root, contract = _env(tmp_path, monkeypatch)
+    gitignore = (contract / ".gitignore").read_text(encoding="utf-8")
+    assert "READ-LOG.ndjson" in gitignore
+    ignored = subprocess.run(
+        ["git", "-C", str(contract), "check-ignore", "state/READ-LOG.ndjson"],
+        capture_output=True,
+        text=True,
+    )
+    assert ignored.returncode == 0
+    log_path = contract / "state" / "READ-LOG.ndjson"
+    log_path.write_text('{"event": "probe"}\n', encoding="utf-8")
+    status = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(contract),
+            "status",
+            "--porcelain",
+            "--",
+            "state/READ-LOG.ndjson",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert status.stdout.strip() == ""
+
+    (contract / ".gitignore").write_text(
+        ".meta-flow/*.lock\n*.bak\n", encoding="utf-8"
+    )
+    subprocess.run(
+        ["git", "-C", str(contract), "add", "-A"], check=True, capture_output=True
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(contract),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-m",
+            "legacy",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    info = workspace_upgrade(root)["gitignore"]
+    assert info["added"] is True
+    assert info["tracked_before"] is True
+    tracked = subprocess.run(
+        ["git", "-C", str(contract), "ls-files", "state/READ-LOG.ndjson"],
+        capture_output=True,
+        text=True,
+    )
+    assert tracked.stdout.strip() == ""
+
+    log_path.write_text('{"event": "audit"}\n', encoding="utf-8")
+    items = context.read_log(root)
+    assert items and items[-1]["event"] == "audit"

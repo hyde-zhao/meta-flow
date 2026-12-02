@@ -321,8 +321,8 @@ def test_release_check_detects_wrong_tag_content(env, tmp_path):
     assert "git_tag_source_version" in failed
 
 
-def test_dev_install_syncs_global_manifest_tool_version(tmp_path, monkeypatch):
-    """1.0.3：mf dev install 后全局 manifest 的 tool_version/source_dir 同步。"""
+def test_dev_install_self_check_and_manifest_sync(tmp_path, monkeypatch):
+    """A1：dev install 强制重装并自检 mf --version；假成功非零退出。"""
     from meta_flow import global_store
 
     monkeypatch.setenv("META_FLOW_HOME", str(tmp_path / "global"))
@@ -337,14 +337,36 @@ def test_dev_install_syncs_global_manifest_tool_version(tmp_path, monkeypatch):
     )
 
     class Result:
-        returncode = 0
-        stderr = ""
+        def __init__(self, returncode=0, stdout="", stderr=""):
+            self.returncode = returncode
+            self.stdout = stdout
+            self.stderr = stderr
 
-    monkeypatch.setattr(global_store, "_run", lambda args, cwd=None: Result())
+    calls = []
+
+    def fake_run(args, cwd=None):
+        calls.append(list(args))
+        if args[0] == "uv":
+            return Result()
+        return Result(stdout="mf 9.9.9\n")
+
+    monkeypatch.setattr(global_store, "_run", fake_run)
     global_store.dev_install(source=source, yes=True)
+    assert calls[0] == ["uv", "tool", "install", "--force", str(source)]
+    assert ["mf", "--version"] in calls
     manifest = global_store.load_manifest()
     assert manifest["tool_version"] == "9.9.9"
     assert manifest["source_dir"] == str(source)
+
+    def stale_run(args, cwd=None):
+        if args[0] == "uv":
+            return Result()
+        return Result(stdout="mf 9.9.8\n")
+
+    monkeypatch.setattr(global_store, "_run", stale_run)
+    with pytest.raises(global_store.GlobalStoreError, match="安装后自检失败"):
+        global_store.dev_install(source=source, yes=True)
+    assert global_store.load_manifest()["tool_version"] == "9.9.9"
 
 
 # --- SP-02：R2 版本/发布/branch（freeze V.R.patch、release list、release task、roadmap branch） ---
@@ -380,6 +402,7 @@ def _write_release_task(
         "phase": "P3",
         "delivery": "meta-flow",
         "release_version": release_version,
+        "next_owner": "manager",
         "acceptance": [{"id": "A1", "method": "artifact", "expect": "发布完成"}],
     }
     (bundle / "TASK.yaml").write_text(
@@ -631,24 +654,279 @@ def test_legacy_release_manifest_read_only_and_listed(env):
     assert path.read_text(encoding="utf-8") == before
 
 
-def test_create_task_records_release_version(env):
+def _commit_contract(contract):
+    for command in (
+        ["git", "-C", str(contract), "add", "-A"],
+        [
+            "git",
+            "-C",
+            str(contract),
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "contract sync",
+        ],
+    ):
+        result = subprocess.run(command, capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+
+
+def test_release_gate_uses_real_contract_evidence(env):
+    """A4 INV-4：发布门禁记录真实 contract 证据；发布不等于关闭。"""
+    from meta_flow import skills
+    from meta_flow.workspace import doctor
+
+    root, contract = env
+    _setup_r2(root, contract)
+    _write_release_task(contract)
+    state.refresh_current(contract)
+    upgrade_project(root)
+    assert doctor(root) == []
+    for path in (contract / "skills").glob("*.md"):
+        if path.name.upper().startswith("INDEX"):
+            continue
+        assert skills.validate_skill(path) == [], path.name
+    _commit_contract(contract)
+    result = verify.release_freeze(root, version="1.2.0", task="R2-P3-T900")
+    info = result["contract"]
+    assert info["is_workspace"] is True
+    assert info["commit"]
+    assert info["dirty"] is False
+    manifest = yaml.safe_load(
+        (contract / "release" / "RELEASE-1.2.0.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert manifest["contract"]["commit"] == info["commit"]
+    assert manifest["published"] is False
+    assert state.read_current(contract)["phase"] == "P3"
+    roadmap_data = yaml.safe_load(
+        (contract / "roadmap" / "ROADMAP.yaml").read_text(encoding="utf-8")
+    )
+    assert roadmap_data["roadmaps"][0]["status"] == "active"
+
+    def snapshot():
+        return {
+            path.relative_to(contract).as_posix(): path.read_bytes()
+            for path in contract.rglob("*")
+            if path.is_file() and ".git" not in path.parts
+        }
+
+    before = snapshot()
+    upgraded = upgrade_project(root, dry_run=True)
+    assert upgraded["dry_run"] is True
+    assert snapshot() == before
+
+
+def test_release_task_requires_steps_and_evidence(env):
+    """A8：release task 步骤表与证据缺失时拒绝创建或交接。"""
     root, _contract = env
+    acceptance = [{"id": "A1", "method": "artifact", "expect": "发布完成"}]
+    steps = [
+        {
+            "step": "freeze",
+            "executor": "manager",
+            "next_owner": "maintainer",
+            "evidence": "RELEASE manifest",
+            "gate": "用户发布授权",
+        }
+    ]
+    with pytest.raises(task.TaskError, match="release_steps"):
+        task.create_task(
+            root,
+            "发布 1.0.0",
+            kind="document",
+            risk="low",
+            acceptance=acceptance,
+            release_version="1.0.0",
+        )
+    with pytest.raises(task.TaskError, match="evidence"):
+        task.create_task(
+            root,
+            "发布 1.0.0",
+            kind="document",
+            risk="low",
+            acceptance=acceptance,
+            release_version="1.0.0",
+            release_steps=steps,
+        )
     result = task.create_task(
         root,
         "发布 1.0.0",
         kind="document",
         risk="low",
-        acceptance=[{"id": "A1", "method": "artifact", "expect": "发布完成"}],
+        acceptance=acceptance,
         release_version="1.0.0",
+        release_steps=steps,
+        evidence=["evidence/release.txt"],
     )
     _path, data = task.load_task(root, result["task"])
     assert data["release_version"] == "1.0.0"
+    assert data["release_steps"] == steps
+    path, raw = task.load_task(root, result["task"])
+    raw["release_steps"] = []
+    path.write_text(
+        yaml.safe_dump(raw, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    validation = task.validate_task(root, result["task"])
+    assert validation["ok"] is False
+    assert any("release_steps" in item for item in validation["errors"])
     with pytest.raises(task.TaskError, match="release_version"):
         task.create_task(
             root,
             "发布",
             kind="document",
             risk="low",
-            acceptance=[{"id": "A1", "method": "artifact", "expect": "发布完成"}],
+            acceptance=acceptance,
             release_version="1.0",
         )
+
+
+def _release_steps():
+    return [
+        {
+            "step": "freeze",
+            "executor": "manager",
+            "next_owner": "maintainer",
+            "evidence": "RELEASE manifest",
+            "gate": "用户发布授权",
+        }
+    ]
+
+
+def _release_acceptance():
+    return [{"id": "A1", "method": "artifact", "expect": "发布完成"}]
+
+
+def _start_release_task(root, contract, version="1.0.0"):
+    result = task.create_task(
+        root,
+        f"发布 {version}",
+        kind="document",
+        risk="low",
+        acceptance=_release_acceptance(),
+        release_version=version,
+        release_steps=_release_steps(),
+        evidence=["release.txt"],
+    )
+    task_id = result["task"]
+    task.start_task(root, task_id)
+    bundle = Path(result["bundle"])
+    bundle.joinpath("dev-record.md").write_text(
+        "# dev\n发布准备完成\n", encoding="utf-8"
+    )
+    bundle.joinpath("handoff.md").write_text(
+        "# handoff\n发布准备完成\n", encoding="utf-8"
+    )
+    return task_id, bundle
+
+
+def _rewrite_task(path, mutate):
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    mutate(data)
+    path.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+
+
+def test_release_gate_fails_closed_without_workspace_evidence(env):
+    """N8/INV-4：缺真实 workspace 证据 fail-closed；--force 需原因与批准并进 ledger。"""
+    root, contract = env
+    _setup_r2(root, contract)
+    _write_release_task(contract)
+    # 模拟仅有临时 fixture：同时删除工作区绑定与 contract manifest 两处证据。
+    (contract / "workspace" / "mf.workspace.yaml").unlink()
+    (root / ".meta-flow" / "workspace.yaml").unlink()
+
+    with pytest.raises(verify.VerifyError, match="缺少真实 workspace"):
+        verify.release_freeze(contract, version="1.2.0", task="R2-P3-T900")
+    with pytest.raises(verify.VerifyError, match="--reason"):
+        verify.release_freeze(contract, version="1.2.0", task="R2-P3-T900", force=True)
+    with pytest.raises(verify.VerifyError, match="--approved-by"):
+        verify.release_freeze(
+            contract,
+            version="1.2.0",
+            task="R2-P3-T900",
+            force=True,
+            reason="仅临时 fixture 验证",
+        )
+
+    result = verify.release_freeze(
+        contract,
+        version="1.2.0",
+        task="R2-P3-T900",
+        force=True,
+        reason="仅临时 fixture 验证",
+        approved_by="user",
+    )
+    assert result["contract"]["is_workspace"] is False
+    manifest = yaml.safe_load(
+        (contract / "release" / "RELEASE-1.2.0.yaml").read_text(encoding="utf-8")
+    )
+    assert manifest["contract_override"]["reason"] == "仅临时 fixture 验证"
+    assert manifest["contract_override"]["approved_by"] == "user"
+    ledger = [
+        json.loads(line)
+        for line in (contract / "state" / "ledger.ndjson")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    events = [
+        item
+        for item in ledger
+        if item.get("event") == "release.freeze" and item.get("version") == "1.2.0"
+    ]
+    assert events, "release.freeze ledger 事件缺失"
+    assert events[-1]["force"] is True
+    assert events[-1]["override_reason"] == "仅临时 fixture 验证"
+    assert events[-1]["approved_by"] == "user"
+
+
+@pytest.mark.parametrize(
+    ("mutate", "match"),
+    [
+        (lambda data: data.__setitem__("release_steps", []), "release_steps"),
+        (lambda data: data.__setitem__("evidence", []), "evidence"),
+        (lambda data: data["release_steps"][0].pop("gate"), "gate"),
+    ],
+)
+def test_release_task_submit_rejects_incomplete(env, mutate, match):
+    """N10：release task 缺步骤表/证据/步骤字段时 submit 拒绝。"""
+    root, contract = env
+    task_id, _bundle = _start_release_task(root, contract)
+    path, _data = task.load_task(root, task_id)
+    _rewrite_task(path, mutate)
+    with pytest.raises(task.TaskError, match=match):
+        task.submit_task(root, task_id)
+
+
+def test_release_task_step_fields_required_everywhere(env):
+    """N10：步骤缺 gate/next_owner 时 create/validate/submit 均拒绝。"""
+    root, contract = env
+    for field in ("gate", "next_owner"):
+        steps = _release_steps()
+        steps[0].pop(field)
+        with pytest.raises(task.TaskError, match=f"缺少 {field}"):
+            task.create_task(
+                root,
+                "发布 1.0.0",
+                kind="document",
+                risk="low",
+                acceptance=_release_acceptance(),
+                release_version="1.0.0",
+                release_steps=steps,
+                evidence=["release.txt"],
+            )
+
+    task_id, _bundle = _start_release_task(root, contract)
+    path, _data = task.load_task(root, task_id)
+    _rewrite_task(path, lambda data: data["release_steps"][0].pop("next_owner"))
+    validation = task.validate_task(root, task_id)
+    assert validation["ok"] is False
+    assert any("next_owner" in item for item in validation["errors"])
+    with pytest.raises(task.TaskError, match="next_owner"):
+        task.submit_task(root, task_id)

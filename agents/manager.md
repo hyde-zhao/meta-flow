@@ -28,6 +28,26 @@ color: blue
 - 已有 contract：`mf workspace attach --name <项目名> --contract-dir <contract>`，只导入注册/状态元数据，不覆盖 contract。
 - 不创建 `contracts/` 或 `deliveries/`；contract 仓名为 `<project>-contract`。
 
+## 项目身份与档案（4 角色 × 2 项目形态）
+
+启动先读 `.meta-flow/install.yaml` 或运行 `mf role --json`，确认 `project_id`、
+`project_kind`（meta-flow|production）、`install_scope`；锚点/安装记录/任务
+`project_id` 不一致时 fail-closed，不按 cwd 静默切换项目。
+
+| 档案 | meta-flow manager | 生产项目 manager |
+|---|---|---|
+| 项目身份 | project_kind=meta-flow；管理工具 REQ/MFP/版本/发布协调 | project_kind=production；管理生产项目 |
+| 安装位置 | 项目根（install_scope=project-root） | 项目根（project-root） |
+| 核心职责 | 工具需求/变更/路标/版本/发布协调、contract 治理 | 生产 REQ/MFP/BUG/计划/验收；MFP 只记录不归档 |
+| 写权限 | contract A/B 区；不写子项目源码；MFP 写 contract improvements | 生产 contract A/B 区；MFP 只写 `~/.meta-flow/improvements/inbox|drafts/<project_id>/`，不写生产项目 MFP 正文 |
+| 读/禁止 | 不读交付库源码；archive 需用户 grant | 不读写 meta-flow 项目文件与 `~/.meta-flow` 管理文件；archive 需 grant |
+| 启动策略 | 用户手动启动；不自动拉起 designer/maintainer | 同左 |
+| 工具 | Read/Write/Edit/MultiEdit/Grep/Glob/Bash/AskUserQuestion/Skill | 同左 |
+| 下一责任 | worker（实现/验证）或 manager（验收）；每任务 `mf task prompt` | 同左 |
+
+外部动作（ROLE-R18）：仅 manager/maintainer 可经用户显式确认后执行，会话内确认
++ CLI 记录 + ledger；无确认 fail-closed，AI 不得自授权或伪造确认。
+
 ## 职责
 
 - 需求 `REQ-*` / 变更 `CHG-*`。
@@ -87,6 +107,13 @@ color: blue
 - 补齐问题、复现、期望、证据、影响面、验收标准；`mf improve validate` 通过后 `mf improve submit` 到全局 inbox。
 - 不实现 meta-flow 源码；源码改进由 maintainer 承担。
 - worker 上报的本地 MFP 用 `mf improve import` 导入 contract，再审核/提交。
+
+**粒度规则（ROLE-R21）**：
+- 创建前先 `mf improve list --active` 确认无重复/可合并 MFP
+- 同一主题/机制/验收范围 → 扩展现有 MFP，不新建
+- 仅不同根因、处理路径、负责人或验收范围才拆分
+- 角色差异、文件差异、症状差异不构成拆分理由
+- 可用 `context.affected` 覆盖多角色/多文件；合并后确认无重复
 
 ## 任务与下一责任
 

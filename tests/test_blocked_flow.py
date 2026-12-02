@@ -124,3 +124,60 @@ def test_cli_submit_blocked(tmp_path, monkeypatch, capsys):
     )
     assert "blocked" in capsys.readouterr().out
     assert load_task(root, "R1-P1-T001")[1]["status"] == "blocked"
+
+
+def test_blocked_submit_allows_unrelated_violation(tmp_path, monkeypatch):
+    root, contract, sub = _env(tmp_path, monkeypatch)
+    result = create_task(
+        root,
+        "阻塞任务",
+        risk="high",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    task_id, review_id = result["task"], result["review_task"]
+    start_task(sub, task_id)
+    (sub / "outside.txt").write_text("越界", encoding="utf-8")
+    _write_handoff(
+        contract,
+        task_id,
+        "# handoff" + chr(10) + "结论: BLOCKED" + chr(10) + "证据: MFP-0999" + chr(10),
+    )
+    data = submit_task(sub, task_id)
+    assert data["status"] == "blocked"
+    assert data["next_owner"] == "manager"
+    bundle = contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / "T001"
+    blocked = json.loads(
+        (bundle / "evidence" / "blocked.json").read_text(encoding="utf-8")
+    )
+    assert any("outside.txt" in item for item in blocked["violations"])
+    assert "MFP-0999" in blocked["mfp"]
+    events = [
+        json.loads(line)
+        for line in (contract / "state" / "ledger.ndjson")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    blocked_events = [event for event in events if event.get("event") == "task.blocked"]
+    assert blocked_events
+    assert any("outside.txt" in item for item in blocked_events[-1]["violations"])
+    assert load_task(root, review_id)[1]["status"] == "draft"
+
+
+def test_submit_blocked_flag_records_unrelated_violation(tmp_path, monkeypatch):
+    root, contract, sub = _env(tmp_path, monkeypatch)
+    create_task(
+        root,
+        "阻塞任务",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    start_task(sub, "R1-P1-T001")
+    (sub / "outside.txt").write_text("越界", encoding="utf-8")
+    _write_handoff(contract, "R1-P1-T001", "# handoff" + chr(10) + "完成" + chr(10))
+    data = submit_task(sub, "R1-P1-T001", blocked=True)
+    assert data["status"] == "blocked"

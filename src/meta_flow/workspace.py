@@ -33,6 +33,10 @@ _ID_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 _VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?$")
 
 
+def _derive_project_kind(project_id: str) -> str:
+    """ROLE-R01：project_id == "meta-flow" → meta-flow，否则 production。"""
+    return "meta-flow" if str(project_id or "").strip() == "meta-flow" else "production"
+
 class WorkspaceError(Exception):
     """工作区操作失败。"""
 
@@ -185,6 +189,9 @@ def bootstrap_install_role(root: str | Path) -> str | None:
     if (base / LOCAL_WORKSPACE).is_file():
         return None
     install_path = base / INSTALL_REL
+    if not install_path.is_file():
+        # ROLE-R07：bootstrap maintainer 安装在 <root>/.meta-flow/maintainer
+        install_path = base / ".meta-flow" / "maintainer" / INSTALL_REL
     if not install_path.is_file():
         return None
     try:
@@ -492,6 +499,12 @@ def workspace_init(
     root = Path(root).expanduser().resolve()
     install_manifest = root / INSTALL_REL
     if not install_manifest.is_file():
+        # ROLE-R07：bootstrap maintainer 安装位于 <root>/.meta-flow/maintainer；
+        # workspace init/attach 负责回填其 pending 身份。
+        bootstrap_manifest = root / ".meta-flow" / "maintainer" / INSTALL_REL
+        if bootstrap_manifest.is_file():
+            install_manifest = bootstrap_manifest
+    if not install_manifest.is_file():
         raise WorkspaceError(f"缺少项目安装记录: {install_manifest}；先运行 mf install claude")
     install_data = _load_yaml(install_manifest)
     if install_data.get("role") not in {"manager", "maintainer"}:
@@ -622,7 +635,7 @@ def workspace_init(
         _initial_state(project_id, roadmap=roadmap, phase=phase, version=version),
     )
     _write(contract / "archive" / "README.md", templates.ARCHIVE_README)
-    _write(contract / ".gitignore", "state/current.json\n.meta-flow/*.lock\n*.bak\n")
+    _write(contract / ".gitignore", ".meta-flow/*.lock\n*.bak\nstate/READ-LOG.ndjson\n")
     _write(contract / CONTRACT_ROLE, "role: manager\nworkspace_root: ..\n")
     for relative in (
         "requirements/changes/.gitkeep",
@@ -644,11 +657,13 @@ def workspace_init(
     _write(contract / "workspace" / "CLAUDE.md", root_claude)
     _write(contract / "workspace" / "README.md", root_readme)
 
+    project_kind = _derive_project_kind(project_id)
     workspace_data = {
         "schema": 1,
         "project": {
             "name": name,
             "id": project_id,
+            "kind": project_kind,
             "contract_dir": str(contract.relative_to(root)),
             "contract_remote": contract_remote,
             "link_mode": link_mode,
@@ -661,6 +676,7 @@ def workspace_init(
     local = {
         "schema": 1,
         "project_id": project_id,
+        "project_kind": project_kind,
         "project_name": name,
         "contract_dir": str(contract.relative_to(root)),
         "contract_remote": contract_remote,
@@ -675,6 +691,9 @@ def workspace_init(
 
     install_data["contract_dir"] = str(contract.relative_to(root))
     install_data["link_mode"] = links["readme_link_mode"]
+    install_data["project_id"] = project_id
+    install_data["project_kind"] = project_kind
+    install_data.setdefault("install_scope", "project-root")
     install_data["updated_at"] = _now()
     _dump_yaml(install_manifest, install_data)
 
@@ -682,8 +701,10 @@ def workspace_init(
     _git_remote_add(contract, contract_remote)
     # workspace init 会重写根 CLAUDE.md（改为 @ 导入），必须同步安装记录 digest，
     # 否则 uninstall 会把 CLAUDE.md 误判为 modified（BUG-0007）
+    from .identity import backfill_identity
     from .install import refresh_install_files
 
+    backfill_identity(root, project_id, project_kind)
     refresh_install_files(root)
     return {
         "root": str(root),
@@ -713,6 +734,12 @@ def workspace_attach(
     """
     root = Path(root).expanduser().resolve()
     install_manifest = root / INSTALL_REL
+    if not install_manifest.is_file():
+        # ROLE-R07：bootstrap maintainer 安装位于 <root>/.meta-flow/maintainer；
+        # workspace init/attach 负责回填其 pending 身份。
+        bootstrap_manifest = root / ".meta-flow" / "maintainer" / INSTALL_REL
+        if bootstrap_manifest.is_file():
+            install_manifest = bootstrap_manifest
     if not install_manifest.is_file():
         raise WorkspaceError(f"缺少项目安装记录: {install_manifest}；先运行 mf install claude")
     install_data = _load_yaml(install_manifest)
@@ -779,6 +806,14 @@ def workspace_attach(
             if isinstance(item, dict)
         ]
 
+    project_kind = (
+        str(((manifest_data or {}).get("project") or {}).get("kind") or "")
+        or _derive_project_kind(project_id)
+    )
+    if manifest_data is not None and isinstance(manifest_data.get("project"), dict):
+        if not manifest_data["project"].get("kind"):
+            manifest_data["project"]["kind"] = project_kind
+            _write_contract_manifest(contract, manifest_data)
     workspace_dir = contract / "workspace"
     workspace_dir.mkdir(parents=True, exist_ok=True)
     created: list[str] = []
@@ -800,6 +835,7 @@ def workspace_attach(
             "project": {
                 "name": name,
                 "id": project_id,
+                "kind": project_kind,
                 "contract_dir": str(contract.relative_to(root)),
                 "contract_remote": contract_remote,
                 "link_mode": link_mode,
@@ -841,6 +877,7 @@ def workspace_attach(
     local = {
         "schema": 1,
         "project_id": project_id,
+        "project_kind": project_kind,
         "project_name": name,
         "contract_dir": str(contract.relative_to(root)),
         "contract_remote": contract_remote,
@@ -856,11 +893,16 @@ def workspace_attach(
 
     install_data["contract_dir"] = str(contract.relative_to(root))
     install_data["link_mode"] = links["readme_link_mode"]
+    install_data["project_id"] = project_id
+    install_data["project_kind"] = project_kind
+    install_data.setdefault("install_scope", "project-root")
     install_data["updated_at"] = _now()
     _dump_yaml(install_manifest, install_data)
 
+    from .identity import backfill_identity
     from .install import refresh_install_files
 
+    backfill_identity(root, project_id, project_kind)
     refresh_install_files(root)
     return {
         "root": str(root),
@@ -908,6 +950,54 @@ def _initial_state(
     )
 
 
+READ_LOG_REL = "state/READ-LOG.ndjson"
+
+
+def ensure_contract_gitignore(
+    contract: str | Path, *, dry_run: bool = False
+) -> dict[str, Any]:
+    """确保 contract 忽略 READ-LOG（A7）：普通读取不 dirty 工作树。
+
+    存量迁移：追加忽略行；若 READ-LOG 已被 git 跟踪，则执行
+    git rm --cached 使其回到未跟踪并受忽略。dry_run 只报告计划，不写文件。
+    """
+    target = Path(contract).expanduser().resolve()
+    path = target / ".gitignore"
+    current = path.read_text(encoding="utf-8") if path.is_file() else ""
+    lines = [line.strip() for line in current.splitlines()]
+    added = READ_LOG_REL not in lines
+    tracked = False
+    if (target / ".git").exists():
+        probe = subprocess.run(
+            ["git", "-C", str(target), "ls-files", "--error-unmatch", READ_LOG_REL],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        tracked = probe.returncode == 0
+    if not dry_run and added:
+        if current and not current.endswith("\n"):
+            current += "\n"
+        _write(path, current + READ_LOG_REL + "\n")
+    untracked = False
+    if not dry_run and tracked:
+        result = subprocess.run(
+            ["git", "-C", str(target), "rm", "--cached", "--quiet", READ_LOG_REL],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        untracked = result.returncode == 0
+    return {
+        "contract": str(target),
+        "gitignore": str(path),
+        "added": added,
+        "tracked_before": tracked,
+        "untracked": untracked,
+        "dry_run": bool(dry_run),
+    }
+
+
 def workspace_upgrade(
     root: str | Path, *, force: bool = False, dry_run: bool = False
 ) -> dict[str, Any]:
@@ -923,6 +1013,7 @@ def workspace_upgrade(
         force=force,
         dry_run=dry_run,
     )
+    gitignore_info = ensure_contract_gitignore(contract, dry_run=dry_run)
     if dry_run:
         return {
             "root": str(root),
@@ -931,6 +1022,7 @@ def workspace_upgrade(
             "dry_run": True,
             "distribution": distribution,
             "skeleton_skipped": True,
+            "gitignore": gitignore_info,
         }
     improvements = contract / "improvements"
     improvements.mkdir(parents=True, exist_ok=True)
@@ -1029,6 +1121,7 @@ def workspace_upgrade(
         "force": force,
         "dry_run": dry_run,
         "distribution": distribution,
+        "gitignore": gitignore_info,
     }
 
 
@@ -1190,6 +1283,8 @@ def workspace_status(root: str | Path) -> dict[str, Any]:
         "project": {
             "id": local.get("project_id"),
             "name": local.get("project_name"),
+            "kind": local.get("project_kind")
+            or _derive_project_kind(str(local.get("project_id") or "")),
         },
         "contract": {
             "dir": str(contract),
@@ -1234,7 +1329,20 @@ def doctor_warnings(root: str | Path) -> list[str]:
     root = Path(root).expanduser().resolve()
     local_path = root / LOCAL_WORKSPACE
     if not local_path.is_file():
-        return []
+        # ROLE-R07：bootstrap maintainer 尚未接入工作区时也提示 pending 身份
+        fallback: list[str] = []
+        from . import identity as identity_mod
+
+        for label, install_dir in (
+            ("根安装", root),
+            ("maintainer", root / ".meta-flow" / "maintainer"),
+        ):
+            if (install_dir / INSTALL_REL).is_file():
+                for message in identity_mod.identity_warnings(
+                    identity_mod.install_identity(install_dir)
+                ):
+                    fallback.append(f"{label} {message}")
+        return fallback
     try:
         contract = _contract_path(root, _load_yaml(local_path))
     except WorkspaceError:
@@ -1288,6 +1396,58 @@ def doctor_warnings(root: str | Path) -> list[str]:
     from . import docmodel
 
     warnings.extend(f"文档模型: {issue}" for issue in docmodel.check(contract))
+    # ROLE-R01/R07：pending/缺 project_kind 的身份 warning（不改变退出码）
+    from . import identity as identity_mod
+
+    for label, install_dir in (
+        ("根安装", root),
+        ("maintainer", root / ".meta-flow" / "maintainer"),
+    ):
+        if (install_dir / INSTALL_REL).is_file():
+            for message in identity_mod.identity_warnings(
+                identity_mod.install_identity(install_dir)
+            ):
+                warnings.append(f"{label} {message}")
+    workspace_ident = identity_mod.workspace_identity(root)
+    if workspace_ident is not None:
+        for message in identity_mod.identity_warnings(workspace_ident):
+            warnings.append(f"workspace {message}")
+    # GUARD-R11：子项目安装绑定缺失诊断与修复命令（非阻断 warning）
+    local_data = _load_optional_yaml(local_path) or {}
+    for item in local_data.get("subprojects") or []:
+        if not isinstance(item, dict):
+            continue
+        sub_path = Path(root, str(item.get("path") or "")).resolve()
+        sub_install = Path(sub_path, INSTALL_REL)
+        if not sub_install.is_file():
+            continue
+        sub_data = _load_optional_yaml(sub_install) or {}
+        missing = [
+            field
+            for field in ("workspace_root", "contract_dir")
+            if not sub_data.get(field)
+        ]
+        if missing:
+            separator = "、"
+            warnings.append(
+                "子项目 "
+                + str(item.get("id"))
+                + " 安装记录缺少 "
+                + separator.join(missing)
+                + "；运行 mf upgrade --project-dir <子项目> 或 "
+                "mf install worker <子项目> --delivery <id> "
+                "--workspace-root <根> --contract-dir <contract> 修复"
+            )
+    # A7：READ-LOG 未忽略会让普通读取 dirty 工作树，提示升级迁移
+    gitignore_path = contract / ".gitignore"
+    gitignore_text = (
+        gitignore_path.read_text(encoding="utf-8") if gitignore_path.is_file() else ""
+    )
+    if "READ-LOG.ndjson" not in gitignore_text:
+        warnings.append(
+            "contract .gitignore 未忽略 state/READ-LOG.ndjson；"
+            "运行 mf upgrade 迁移，避免读取写日志造成工作树 dirty"
+        )
     return warnings
 
 
@@ -1301,6 +1461,59 @@ def _has_install_gitignore(path: Path) -> bool:
         ">>> meta-flow install mirror >>>" in text
         and "<<< meta-flow install mirror <<<" in text
     )
+
+
+def _project_identity_errors(
+    root: Path,
+    contract: Path,
+    install_data: dict[str, Any],
+    local: dict[str, Any],
+) -> list[str]:
+    """ROLE-R02/R04：workspace/contract/安装记录 project_id 必须一致。"""
+    errors: list[str] = []
+    project_id = str(local.get("project_id") or "").strip()
+    if not project_id:
+        return errors
+    manifest = _load_optional_yaml(contract / "workspace" / WORKSPACE_MANIFEST) or {}
+    contract_id = str((manifest.get("project") or {}).get("id") or "").strip()
+    if contract_id and contract_id != project_id:
+        errors.append(
+            f"contract project.id={contract_id} 与 workspace project_id={project_id} 不一致"
+        )
+    root_pid = str(install_data.get("project_id") or "").strip()
+    if root_pid and root_pid not in {"pending", project_id}:
+        errors.append(
+            f"根安装 project_id={root_pid} 与 workspace project_id={project_id} 不一致"
+        )
+    maintainer_install = root / ".meta-flow" / "maintainer" / INSTALL_REL
+    if maintainer_install.is_file():
+        maintainer_data = _load_optional_yaml(maintainer_install) or {}
+        maintainer_pid = str(maintainer_data.get("project_id") or "").strip()
+        if maintainer_pid and maintainer_pid not in {"pending", project_id}:
+            errors.append(
+                f"maintainer 安装 project_id={maintainer_pid} 与 workspace project_id={project_id} 不一致"
+            )
+    # A2：workspace 与 install 的 contract_dir 必须非空且一致。
+    raw_local_contract = str(local.get("contract_dir") or "").strip()
+    if not raw_local_contract:
+        errors.append(
+            "workspace.yaml 缺少 contract_dir"
+            "（运行 mf workspace init 或 mf workspace link 修复）"
+        )
+    raw_install_contract = str(install_data.get("contract_dir") or "").strip()
+    if raw_install_contract:
+        install_contract = Path(raw_install_contract).expanduser()
+        if not install_contract.is_absolute():
+            install_contract = (root / install_contract).resolve()
+        else:
+            install_contract = install_contract.resolve()
+        if install_contract != contract:
+            errors.append(
+                f"install.yaml contract_dir={raw_install_contract} "
+                f"与 workspace contract {contract} 不一致"
+            )
+
+    return errors
 
 
 def doctor(root: str | Path) -> list[str]:
@@ -1351,6 +1564,8 @@ def doctor(root: str | Path) -> list[str]:
         contract = _contract_path(root, local)
     except WorkspaceError as exc:
         return errors + [str(exc)]
+    project_id = str(local.get("project_id") or "").strip()
+    errors.extend(_project_identity_errors(root, contract, install_data, local))
 
     designer_install = contract / INSTALL_REL
     if designer_install.is_file():
@@ -1361,6 +1576,12 @@ def doctor(root: str | Path) -> list[str]:
         else:
             if designer_data.get("role") != "designer":
                 errors.append("contract 安装角色不是 designer")
+            designer_pid = str(designer_data.get("project_id") or "").strip()
+            if designer_pid and designer_pid not in {"pending", project_id}:
+                errors.append(
+                    f"designer 安装 project_id={designer_pid} "
+                    f"与 workspace project_id={project_id} 不一致"
+                )
             if not (contract / ".claude" / "agents" / "designer.md").is_file():
                 errors.append("contract 缺少 designer agent")
             designer_settings = contract / ".claude" / "settings.json"
@@ -1440,6 +1661,12 @@ def doctor(root: str | Path) -> list[str]:
             continue
         if sub_data.get("role") != "worker":
             errors.append(f"子项目 {item.get('id')} 安装角色不是 worker")
+        sub_pid = str(sub_data.get("project_id") or "").strip()
+        if sub_pid and sub_pid not in {"pending", project_id}:
+            errors.append(
+                f"子项目 {item.get('id')} project_id={sub_pid} "
+                f"与 workspace project_id={project_id} 不一致"
+            )
         bound_root = sub_data.get("workspace_root")
         if bound_root:
             if Path(str(bound_root)).expanduser().resolve() != root:
@@ -1571,7 +1798,7 @@ def _doctor_planning_data(contract: Path, errors: list[str]) -> None:
         tasks[task_id] = data
         if data.get("status") not in valid_status:
             errors.append(f"任务 {task_id} status 非法: {data.get('status')}")
-        if data.get("next_owner") not in {"worker", "designer", "manager"}:
+        if data.get("next_owner") not in {"worker", "designer", "manager", "maintainer"}:
             errors.append(f"任务 {task_id} next_owner 非法: {data.get('next_owner')}")
         for field in ("owner_role", "executor_role"):
             value = data.get(field)

@@ -212,3 +212,109 @@ def test_guard_treats_mf_context_expand_as_readonly(tmp_path, monkeypatch):
         )
         is not None
     )
+
+
+def test_review_packet_allows_document_without_diff(tmp_path, monkeypatch):
+    """R09：document 任务无 evidence diff 时评审包不硬失败。"""
+    root, contract, sub = _env(tmp_path, monkeypatch)
+
+    from meta_flow.task import packet_text, start_task, submit_task
+
+    result = create_task(
+        root,
+        "文档任务",
+        kind="document",
+        risk="medium",
+        delivery="frontend",
+        acceptance=_acceptance(),
+    )
+    task_id, review_id = result["task"], result["review_task"]
+    start_task(sub, task_id)
+    bundle = (
+        contract
+        / "roadmap"
+        / "R1"
+        / "phases"
+        / "P1"
+        / "tasks"
+        / ("T" + task_id[-3:])
+    )
+    (bundle / ("dev-record" + chr(46) + "md")).write_text(
+        "# dev" + chr(10), encoding="utf-8"
+    )
+    (bundle / ("handoff" + chr(46) + "md")).write_text(
+        "# handoff" + chr(10), encoding="utf-8"
+    )
+    submit_task(sub, task_id)
+    diff = bundle / "evidence" / ("diff" + chr(46) + "patch")
+    if diff.is_file():
+        diff.unlink()
+    text = packet_text(root, review_id, review=True)
+    assert "Diff" in text
+    assert "没有 diff" in text
+
+
+def test_review_packet_budget_follows_target_effort(tmp_path, monkeypatch):
+    """R10：review 包预算按目标 effort 提升，inputs 超预算不硬失败。"""
+    root, contract, sub = _env(tmp_path, monkeypatch)
+    import yaml as yaml_mod
+
+    from meta_flow.task import load_task, packet_text
+
+    result = create_task(
+        root,
+        "大任务",
+        kind="document",
+        risk="medium",
+        delivery="frontend",
+        effort="L",
+        acceptance=_acceptance(),
+    )
+    task_id, review_id = result["task"], result["review_task"]
+    from pathlib import Path
+
+    target_bundle = Path(
+        contract,
+        "roadmap",
+        "R1",
+        "phases",
+        "P1",
+        "tasks",
+        ("T" + task_id[-3:]),
+    )
+    target_bundle.joinpath("dev-record" + chr(46) + "md").write_text(
+        "# dev" + chr(10), encoding="utf-8"
+    )
+    target_bundle.joinpath("handoff" + chr(46) + "md").write_text(
+        "# handoff" + chr(10), encoding="utf-8"
+    )
+    review_path, review_data = load_task(root, review_id)
+    review_data["inputs"] = {
+        "standards": ["S" + str(index) for index in range(60)]
+    }
+    review_path.write_text(
+        yaml_mod.safe_dump(review_data, sort_keys=False), encoding="utf-8"
+    )
+    text = packet_text(root, review_id, review=True)
+    assert "budget: files=50" in text
+
+
+def test_find_input_directory_refs_and_glob(tmp_path, monkeypatch):
+    """R07：must_read 子目录 ref 与通配符按 contract 路径解析，缺失不注入同名文件。"""
+    root, contract, sub = _env(tmp_path, monkeypatch)
+    from meta_flow.task import _find_input
+
+    adr = contract.joinpath("architecture", "adr")
+    adr.mkdir(parents=True, exist_ok=True)
+    target = adr.joinpath("ADR-007-" + "guard" + chr(46) + "md")
+    target.write_text("# ADR-007 guard" + chr(10), encoding="utf-8")
+    other = adr.joinpath("ADR-008-" + "guard" + chr(46) + "md")
+    other.write_text("# ADR-008 guard" + chr(10), encoding="utf-8")
+    ref = "architecture" + chr(47) + "adr" + chr(47) + "ADR-007-*" + chr(46) + "md"
+    found = _find_input(contract, ref)
+    assert found is not None
+    assert found[0].name == "ADR-007-guard" + chr(46) + "md"
+    missing = "architecture" + chr(47) + "adr" + chr(47) + "ADR-999-*" + chr(46) + "md"
+    assert _find_input(contract, missing) is None
+    absent = "specs" + chr(47) + "MISSING" + chr(46) + "md"
+    assert _find_input(contract, absent) is None

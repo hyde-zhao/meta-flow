@@ -125,3 +125,47 @@ def test_manager_install_unaffected(mf_env):
         (project / ".claude" / "settings.json").read_text(encoding="utf-8")
     )
     assert settings["agent"] == "manager"
+
+
+
+def test_maintainer_bootstrap_does_not_override_manager(mf_env, monkeypatch):
+    """A3：未接入项目 bootstrap maintainer 不覆盖已有 manager 根安装。"""
+    from meta_flow.cli import main
+    from meta_flow.workspace import doctor_warnings
+
+    ws_root = mf_env["tmp"] / "boot-root"
+    ws_root.mkdir()
+    install_root(ws_root)
+    monkeypatch.chdir(ws_root)
+    manager_manifest_before = (
+        ws_root / ".meta-flow" / "install.yaml"
+    ).read_text(encoding="utf-8")
+    manager_claude_before = (ws_root / "CLAUDE.md").read_text(encoding="utf-8")
+    settings_before = (ws_root / ".claude" / "settings.json").read_text(
+        encoding="utf-8"
+    )
+    assert (
+        main(
+            [
+                "inst" "all",
+                "claude",
+                "--agent",
+                "maintainer",
+                "--project-dir",
+                str(ws_root),
+            ]
+        )
+        == 0
+    )
+    assert (
+        ws_root / ".meta-flow" / "install.yaml"
+    ).read_text(encoding="utf-8") == manager_manifest_before
+    assert (ws_root / "CLAUDE.md").read_text(encoding="utf-8") == manager_claude_before
+    assert (
+        ws_root / ".claude" / "settings.json"
+    ).read_text(encoding="utf-8") == settings_before
+    manifest = load_install_manifest(ws_root / ".meta-flow" / "maintainer")
+    assert manifest["role"] == "maintainer"
+    assert manifest["project_id"] == "pending"
+    warnings = doctor_warnings(ws_root)
+    assert any("pending" in item for item in warnings), warnings

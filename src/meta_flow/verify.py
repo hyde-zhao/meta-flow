@@ -1101,6 +1101,39 @@ def release_freeze(
         for bug_item in bugs
         if bug_item.get("roadmap") in {None, roadmap_id}
     ]
+    # A4 INV-4：发布门禁使用真实 workspace 与 contract 证据。
+    from .workspace import find_workspace_root
+
+    workspace_root = find_workspace_root(contract)
+    if workspace_root is None and (
+        contract / "workspace" / "mf.workspace.yaml"
+    ).is_file():
+        workspace_root = contract.parent
+    contract_observed = _git_observation(contract)
+    contract_evidence = {
+        "root": str(workspace_root) if workspace_root is not None else None,
+        "is_workspace": workspace_root is not None,
+        "branch": contract_observed["branch"],
+        "commit": contract_observed["commit"],
+        "dirty": contract_observed["dirty"],
+    }
+    contract_override: dict[str, Any] | None = None
+    if workspace_root is None:
+        message = (
+            "发布门禁缺少真实 workspace 与 contract 证据"
+            "（未找到 workspace.yaml 或 workspace manifest）"
+        )
+        if not force:
+            raise VerifyError(message + "；确认后用 --force --reason ... --approved-by ...")
+        if not reason or not approved_by:
+            raise VerifyError(message + "；--force 例外必须记录 --reason 与 --approved-by")
+        contract_override = {"reason": reason, "approved_by": approved_by, "at": _now()}
+    elif contract_observed["dirty"]:
+        warnings.append(
+            "contract 工作树 dirty：发布前先 mf upgrade 同步并 commit"
+            "（release 记录未提交状态）"
+        )
+
     manifest = {
         "schema": 2,
         "project_version": version,
@@ -1117,6 +1150,7 @@ def release_freeze(
         "frozen_at": _now(),
         "status": "frozen",
         "published": False,
+        "contract": contract_evidence,
         "note": note or "冻结不等于发布；发布需另行授权",
         "requirements": [
             {
@@ -1156,6 +1190,8 @@ def release_freeze(
         manifest["branch_override"] = branch_override
     if release_task_override is not None:
         manifest["release_task_override"] = release_task_override
+    if contract_override is not None:
+        manifest["contract_override"] = contract_override
     if warnings:
         manifest["warnings"] = warnings
     path = contract / "release" / f"RELEASE-{version}.yaml"
@@ -1170,6 +1206,11 @@ def release_freeze(
     state["release_status"] = "frozen"
     write_current(contract, state)
     refresh_current(contract)
+    # INV-4：contract_override 也必须进入 ledger，便于审计追溯原因与批准人。
+    has_override = any(
+        item is not None
+        for item in (override, branch_override, release_task_override, contract_override)
+    )
     ledger_append(
         contract,
         {
@@ -1179,9 +1220,9 @@ def release_freeze(
             "kind": kind,
             "branch": branch,
             "release_task": str(task) if task is not None else None,
-            "force": bool(override or branch_override or release_task_override),
-            "override_reason": reason if (override or branch_override or release_task_override) else None,
-            "approved_by": approved_by if (override or branch_override or release_task_override) else None,
+            "force": has_override,
+            "override_reason": reason if has_override else None,
+            "approved_by": approved_by if has_override else None,
         },
     )
     return {
@@ -1193,6 +1234,7 @@ def release_freeze(
         "commit": observed["commit"],
         "maintenance_branch": maintenance_branch,
         "release_task": str(task) if task is not None else None,
+        "contract": contract_evidence,
         "manifest": str(path),
         "manifest_relative": str(path.relative_to(contract)),
         "published": False,

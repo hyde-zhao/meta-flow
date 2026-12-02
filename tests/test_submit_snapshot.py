@@ -138,3 +138,148 @@ def test_guard_allows_worker_cleaning_build_artifacts(tmp_path, monkeypatch):
 
     assert guard.pretool_decision(bash("rm -rf src/meta_flow.egg-info")) is None
     assert guard.pretool_decision(bash("rm -rf tests/fixtures")) is not None
+
+
+def _git_commit_all(path):
+    subprocess.run(
+        ["git", "-c", "user" + chr(46) + "email=test", "-c", "user" + chr(46) + "name=test", "add", "-A"],
+        cwd=path,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-c", "user" + chr(46) + "email=test", "-c", "user" + chr(46) + "name=test", "commit", "-m", "init"],
+        cwd=path,
+        check=True,
+        capture_output=True,
+    )
+
+
+def _tracked_outside_env(tmp_path, monkeypatch):
+    root, contract, sub = _env(tmp_path, monkeypatch)
+    docs = sub / "docs"
+    docs.mkdir()
+    (docs / "guide.md").write_text("original", encoding="utf-8")
+    _git_commit_all(sub)
+    create_task(
+        root,
+        "内容判定",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    start_task(sub, "R1-P1-T001")
+    return root, contract, sub, docs / "guide.md"
+
+
+def test_snapshot_entry_records_content_hash(tmp_path, monkeypatch):
+    root, contract, sub, guide = _tracked_outside_env(tmp_path, monkeypatch)
+    bundle = contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / "T001"
+    snapshot = json.loads(
+        (bundle / "evidence" / "worktree-start.json").read_text(encoding="utf-8")
+    )
+    entry = snapshot["docs/guide.md"]
+    assert entry["content_hash"].startswith("sha256:")
+    assert entry["git_tracked"] is True
+    assert entry["ignored"] is False
+
+
+def test_touch_without_content_change_does_not_block(tmp_path, monkeypatch):
+    import os
+
+    root, contract, sub, guide = _tracked_outside_env(tmp_path, monkeypatch)
+    stat = guide.stat()
+    os.utime(guide, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1000000))
+    _worker_files(contract, "R1-P1-T001")
+    assert submit_task(sub, "R1-P1-T001")["status"] == "submitted"
+
+
+def test_same_size_content_change_with_restored_mtime_is_rejected(tmp_path, monkeypatch):
+    import os
+
+    root, contract, sub, guide = _tracked_outside_env(tmp_path, monkeypatch)
+    stat = guide.stat()
+    guide.write_text("modified", encoding="utf-8")
+    os.utime(guide, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    _worker_files(contract, "R1-P1-T001")
+    with pytest.raises(TaskError, match="allowed_paths"):
+        submit_task(sub, "R1-P1-T001")
+
+
+def test_restored_content_does_not_block(tmp_path, monkeypatch):
+    import os
+
+    root, contract, sub, guide = _tracked_outside_env(tmp_path, monkeypatch)
+    stat = guide.stat()
+    guide.write_text("temporary", encoding="utf-8")
+    os.utime(guide, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1000000))
+    guide.write_text("original", encoding="utf-8")
+    _worker_files(contract, "R1-P1-T001")
+    assert submit_task(sub, "R1-P1-T001")["status"] == "submitted"
+
+
+def test_local_mfp_write_is_audited(tmp_path, monkeypatch):
+    root, contract, _sub = _env(tmp_path, monkeypatch)
+    from meta_flow import improve
+
+    improve.new_improvement(root, "本地改进", local=True)
+    log = (contract / "state" / "READ-LOG.ndjson").read_text(encoding="utf-8")
+    assert "local-mfp" in log
+
+
+_LARGE_BYTES = 17 * 1024 * 1024
+
+
+def _large_tracked_outside_env(tmp_path, monkeypatch):
+    import os
+
+    root, contract, sub = _env(tmp_path, monkeypatch)
+    docs = sub.joinpath("docs")
+    docs.mkdir()
+    big = docs.joinpath("big.bin")
+    big.write_bytes(b"a" * _LARGE_BYTES)
+    _git_commit_all(sub)
+    create_task(
+        root,
+        "大文件内容判定",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src" + os.sep + "**"],
+        acceptance=_acceptance(),
+    )
+    start_task(sub, "R1-P1-T001")
+    return root, contract, sub, big
+
+
+def test_large_tracked_same_size_change_with_restored_mtime_is_rejected(
+    tmp_path, monkeypatch
+):
+    import os
+
+    root, contract, sub, big = _large_tracked_outside_env(tmp_path, monkeypatch)
+    bundle = contract.joinpath("roadmap", "R1", "phases", "P1", "tasks", "T001")
+    snapshot = json.loads(
+        bundle.joinpath("evidence", "worktree-start.json").read_text(encoding="utf-8")
+    )
+    entry = next(value for key, value in snapshot.items() if key.endswith("big.bin"))
+    assert entry["content_hash"] is not None
+    assert entry["git_tracked"] is True
+    stat = big.stat()
+    payload = bytearray(big.read_bytes())
+    payload[0] = ord("b")
+    big.write_bytes(bytes(payload))
+    os.utime(big, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    _worker_files(contract, "R1-P1-T001")
+    with pytest.raises(TaskError, match="allowed_paths"):
+        submit_task(sub, "R1-P1-T001")
+
+
+def test_large_tracked_touch_does_not_block(tmp_path, monkeypatch):
+    import os
+
+    root, contract, sub, big = _large_tracked_outside_env(tmp_path, monkeypatch)
+    stat = big.stat()
+    os.utime(big, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1000000))
+    _worker_files(contract, "R1-P1-T001")
+    assert submit_task(sub, "R1-P1-T001")["status"] == "submitted"

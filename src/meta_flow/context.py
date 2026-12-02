@@ -153,21 +153,57 @@ def _review_output_allowed(relative: str, tasks: list[dict[str, Any]]) -> bool:
     return False
 
 
-def _task_scope_paths(task: dict[str, Any]) -> list[str]:
+def _task_scope_paths(task: dict[str, Any], contract: Path) -> list[str]:
+    from .task import _find_task_data  # 延迟导入，避免模块级循环
+
     paths = [str(item) for item in task.get("allowed_paths") or []]
-    if task.get("kind") == "review":
-        paths.extend(str(item) for item in (task.get("review") or {}).get("scope") or [])
-    return paths
+    kind = str(task.get("kind") or "")
+    review = task.get("review") if isinstance(task.get("review"), dict) else {}
+    scope = review.get("scope")
+    if isinstance(scope, str):
+        scope = [scope]
+    paths.extend(str(item) for item in scope or [])
+    if kind == "review":
+        target = str(task.get("reviews") or "")
+        if target:
+            target_data = _find_task_data(contract, target)
+            if target_data is not None:
+                paths.extend(
+                    str(item) for item in target_data.get("allowed_paths") or []
+                )
+    elif kind == "verify":
+        # GUARD-R14：verify 任务默认只读 contract 规格与标准基线
+        paths.extend(
+            [
+                "specs/**",
+                "standards/**",
+            ]
+        )
+    return list(dict.fromkeys(item for item in paths if item))
 
 
-def _scope_allowed(relative: str, tasks: list[dict[str, Any]]) -> bool:
+def _verifier_bundle_allowed(relative: str, tasks: list[dict[str, Any]]) -> bool:
+    names = {"handoff.md", "dev-record.md"}
+    parts = Path(relative).parts
+    for task in tasks:
+        for verify_id in task.get("verifies") or []:
+            prefix = _id_bundle_prefix(str(verify_id))
+            if not _path_in_prefix(relative, prefix):
+                continue
+            if Path(relative).name in names or "evidence" in parts:
+                return True
+    return False
+
+
+def _scope_allowed(
+    relative: str, tasks: list[dict[str, Any]], contract: Path
+) -> bool:
     from .task import _matches  # 延迟导入，避免模块级循环
 
     for task in tasks:
-        if _matches(relative, _task_scope_paths(task)):
+        if _matches(relative, _task_scope_paths(task, contract)):
             return True
-    return False
-
+    return _verifier_bundle_allowed(relative, tasks)
 
 def _must_read_allowed(
     relative: str, tasks: list[dict[str, Any]], contract: Path
@@ -271,10 +307,13 @@ def expand(
                 or _review_target_allowed(relative, tasks)
                 or _review_output_allowed(relative, tasks)
                 or _must_read_allowed(relative, tasks, contract)
+                or _scope_allowed(relative, tasks, contract)
+                or _verifier_bundle_allowed(relative, tasks)
             ):
                 raise ContextError(
                     "worker 只能展开自己的任务 bundle、评审任务的目标 bundle、"
-                    "返工任务的评审输出或任务包 must_read 契约基线；不能直接 expand 契约基线"
+                    "返工任务的评审输出、review/verify 任务 review_scope 或任务包 "
+                    "must_read 契约基线；不能直接 expand 契约基线"
                 )
         elif role == "maintainer":
             # DP-ROLE-01：maintainer root 不受 context 读边界限制（非阻断审计）。
@@ -285,7 +324,7 @@ def expand(
         if worker_root is None or not target.is_relative_to(worker_root):
             raise ContextError("worker 只能展开自己交付库内文件")
         relative = target.relative_to(worker_root).as_posix()
-        if not _scope_allowed(relative, tasks):
+        if not _scope_allowed(relative, tasks, contract):
             raise ContextError(
                 f"交付库文件不在活动任务 allowed_paths/review_scope 内: {relative}"
             )

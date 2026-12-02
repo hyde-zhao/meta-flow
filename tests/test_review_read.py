@@ -92,3 +92,154 @@ def test_review_scope_negative_still_denied_for_other_files(tmp_path, monkeypatc
     other_task.write_text("# other\n", encoding="utf-8")
     decision = guard.pretool_decision(_payload("Read", sub, other_task))
     assert decision is not None
+
+
+def test_review_scope_negative_still_denied(tmp_path, monkeypatch):
+    """N10：review 读取 review_scope 之外的源码或任务仍拒绝。"""
+    _root, contract, sub, _big, outside, _review = _review_env(tmp_path, monkeypatch)
+    decision = guard.pretool_decision(_payload("Read", sub, outside))
+    assert decision is not None
+    other_task = (
+        contract
+        / "roadmap"
+        / "R1"
+        / "phases"
+        / "P1"
+        / "tasks"
+        / "T999"
+        / ("dev-record" + chr(46) + "md")
+    )
+    other_task.parent.mkdir(parents=True, exist_ok=True)
+    other_task.write_text("# other" + chr(10), encoding="utf-8")
+    decision = guard.pretool_decision(_payload("Read", sub, other_task))
+    assert decision is not None
+
+
+def test_review_scope_inherits_target_allowed_paths(tmp_path, monkeypatch):
+    """R08：review.scope 为空时继承被评审任务 allowed_paths。"""
+    root, contract, sub = _env(tmp_path, monkeypatch)
+    import yaml as yaml_mod
+
+    result = create_task(
+        root,
+        "继承范围",
+        risk="high",
+        delivery="frontend",
+        allowed_paths=["src" + chr(47) + "**"],
+        acceptance=_acceptance(),
+    )
+    task_id, review_id = result["task"], result["review_task"]
+    start_task(sub, task_id)
+    bundle = (
+        contract
+        / "roadmap"
+        / "R1"
+        / "phases"
+        / "P1"
+        / "tasks"
+        / ("T" + task_id[-3:])
+    )
+    (bundle / ("dev-record" + chr(46) + "md")).write_text(
+        "# dev" + chr(10), encoding="utf-8"
+    )
+    (bundle / ("handoff" + chr(46) + "md")).write_text(
+        "# handoff" + chr(10), encoding="utf-8"
+    )
+    submit_task(sub, task_id)
+    start_task(sub, review_id)
+    review_path = (
+        contract
+        / "roadmap"
+        / "R1"
+        / "phases"
+        / "P1"
+        / "tasks"
+        / ("T" + review_id[-3:])
+        / ("TASK" + chr(46) + "yaml")
+    )
+    review_data = yaml_mod.safe_load(review_path.read_text(encoding="utf-8"))
+    scope = review_data["review"]["scope"]
+    assert any("src" in str(item) for item in scope)
+    (sub / "src").mkdir(parents=True, exist_ok=True)
+    big = sub / "src" / ("big" + chr(46) + "py")
+    big.write_text("x" * (70 * 1024), encoding="utf-8")
+    outside = sub / "docs" / ("big" + chr(46) + "md")
+    outside.parent.mkdir(parents=True, exist_ok=True)
+    outside.write_text("x" * (70 * 1024), encoding="utf-8")
+    monkeypatch.setenv("MF_ROLE", "worker")
+    assert guard.pretool_decision(_payload("Read", sub, big)) is None
+    decision = guard.pretool_decision(_payload("Read", sub, outside))
+    assert decision is not None
+
+
+def test_verify_scope_and_verifier_bundle(tmp_path, monkeypatch):
+    """R14：verify 任务默认只读 specs 基线；返工任务只读 verifies 报告。"""
+    root, contract, sub = _env(tmp_path, monkeypatch)
+    from pathlib import Path
+
+    import yaml as yaml_mod
+
+    result = create_task(
+        root,
+        "验证任务",
+        kind="verify",
+        risk="low",
+        delivery="frontend",
+        acceptance=_acceptance(),
+    )
+    verify_id = result["task"]
+    start_task(sub, verify_id)
+    monkeypatch.setenv("MF_ROLE", "worker")
+    specs = Path(contract, "specs")
+    specs.mkdir(exist_ok=True)
+    spec_file = specs.joinpath("SPEC-DEMO" + chr(46) + "md")
+    spec_file.write_text("# spec" + chr(10), encoding="utf-8")
+    assert guard.pretool_decision(_payload("Read", sub, spec_file)) is None
+    requirement = Path(contract, "requirements", "INDEX" + chr(46) + "md")
+    decision = guard.pretool_decision(_payload("Read", sub, requirement))
+    assert decision is not None
+
+    verify_bundle = Path(
+        contract,
+        "roadmap",
+        "R1",
+        "phases",
+        "P1",
+        "tasks",
+        ("T" + verify_id[-3:]),
+    )
+    report = verify_bundle.joinpath("handoff" + chr(46) + "md")
+    report.write_text("# verify" + chr(10), encoding="utf-8")
+    verify_bundle.joinpath("dev-record" + chr(46) + "md").write_text(
+        "# verify dev" + chr(10), encoding="utf-8"
+    )
+    submit_task(sub, verify_id)
+
+    impl = create_task(
+        root,
+        "实现任务",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src" + chr(47) + "**"],
+        acceptance=_acceptance(),
+    )
+    impl_id = impl["task"]
+    start_task(sub, impl_id)
+    impl_path = Path(
+        contract,
+        "roadmap",
+        "R1",
+        "phases",
+        "P1",
+        "tasks",
+        ("T" + impl_id[-3:]),
+        ("TASK" + chr(46) + "yaml"),
+    )
+    impl_data = yaml_mod.safe_load(impl_path.read_text(encoding="utf-8"))
+    impl_data["verifies"] = [verify_id]
+    impl_path.write_text(
+        yaml_mod.safe_dump(impl_data, sort_keys=False), encoding="utf-8"
+    )
+    assert guard.pretool_decision(_payload("Read", sub, report)) is None
+    decision = guard.pretool_decision(_payload("Write", sub, report))
+    assert decision is not None

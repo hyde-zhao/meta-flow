@@ -24,6 +24,18 @@ SENSITIVE_RE = re.compile(
     r"(?i)(password|passwd|api[_-]?key|secret|token|BEGIN [A-Z ]*PRIVATE KEY)"
 )
 
+# MFP 粒度/合并/去重规则（ROLE-R21 / SPEC-R3-ROLE §3.4）
+MFP_GRANULARITY_RULES = """\
+MFP 粒度/合并规则（ROLE-R21）
+--------------------------------
+* 创建前先搜索：mf improve list --active 或调用 dedup_check()
+* 合并条件：同一主题/机制/验收范围 -> 扩展现有 MFP，不新建
+* 拆分条件：不同根因、处理路径、负责人或验收范围才拆
+* 不可拆分：角色差异、文件差异、症状差异不构成拆分理由
+* 单 MFP 可覆盖：用 context.affected / 评估对象涵盖多角色/多文件
+* 提交前检查：再次确认无重复/可合并 MFP（mf improve list --active）
+--------------------------------"""
+
 
 def _safe_mfp_id(value: str) -> str:
     """MFP ID 白名单：拒绝路径分隔/穿越（N3 归档安全面，R8）。"""
@@ -189,6 +201,35 @@ def inbox_dir(project_id: str) -> Path:
     return global_store.global_home() / MFP_DIR / "inbox" / project_id
 
 
+def drafts_dir(project_id: str) -> Path:
+    """生产项目 MFP 草稿：~/.meta-flow/improvements/drafts/<project_id>/（ROLE-R20）。"""
+    return global_store.global_home() / MFP_DIR / "drafts" / project_id
+
+
+def project_kind(project: str | Path) -> str:
+    """项目形态（ROLE-R01）：显式 project_kind 优先，缺失按 project_id 推导。"""
+    from .identity import derive_project_kind
+
+    path = Path(project).expanduser().resolve()
+    local = path / ".meta-flow" / "workspace.yaml"
+    if local.is_file():
+        data = _load(local)
+        pid = str(data.get("project_id") or "").strip()
+        kind = str(data.get("project_kind") or "").strip()
+        if kind in {"meta-flow", "production"}:
+            return kind
+        return derive_project_kind(pid) or "production"
+    install_path = path / ".meta-flow" / "install.yaml"
+    if install_path.is_file():
+        data = _load(install_path)
+        pid = str(data.get("project_id") or "").strip()
+        kind = str(data.get("project_kind") or "").strip()
+        if kind in {"meta-flow", "production"}:
+            return kind
+        return derive_project_kind(pid) or "production"
+    return "production"
+
+
 def _base_package(mfp_id: str, title: str, project_id: str, role: str) -> dict[str, Any]:
     return {
         "id": mfp_id,
@@ -240,6 +281,9 @@ def new_improvement(
     project_path = Path(project).expanduser().resolve()
     role = "worker" if local else "manager"
     project_id, _ = _project_meta(project_path)
+    # 兼容：默认/本地 MFP 路径保持 contract/.meta-flow；生产项目全局
+    # drafts/inbox 的强制路径与粒度规则由 SP-05（ROLE-A11/R20/R21）承接，
+    # guard 拒绝在生产项目 contract 写 MFP 正文（见 guard.py）。
     target = local_dir(project_path) if local else contract_dir(project_path)
     target.mkdir(parents=True, exist_ok=True)
     mfp_id = _next_local_id(target, project_id) if local else _next_id(target)
@@ -305,6 +349,43 @@ def list_improvements(
         data["_path"] = str(path)
         items.append(data)
     return items
+
+
+def dedup_check(
+    project: str | Path,
+    title: str,
+    *,
+    scope: str = "contract",
+    threshold: int = 1,
+) -> list[dict[str, Any]]:
+    """搜索现有 MFP 中与标题语义相似的候选（ROLE-R21 去重/合并检查）。
+
+    返回按关键词重叠数降序排列的候选列表，每项含 id/title/status/similarity。
+    相同主题/机制/验收范围的 MFP 应合并而非新建（见 MFP_GRANULARITY_RULES）。
+    """
+
+    def _keywords(text: str) -> set[str]:
+        return set(re.findall(r"[一-鿿]{2,}|[A-Za-z0-9]{3,}", text.lower()))
+
+    query_kw = _keywords(title)
+    if not query_kw:
+        return []
+    candidates = list_improvements(project, scope=scope, active_only=False)
+    results = []
+    for item in candidates:
+        item_title = str(item.get("title") or "")
+        item_kw = _keywords(item_title)
+        overlap = len(query_kw & item_kw)
+        if overlap >= threshold:
+            results.append(
+                {
+                    "id": item.get("id"),
+                    "title": item_title,
+                    "status": item.get("status"),
+                    "similarity": overlap,
+                }
+            )
+    return sorted(results, key=lambda x: x["similarity"], reverse=True)
 
 
 def find_improvement(

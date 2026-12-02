@@ -24,13 +24,73 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _derive_from_ledger(contract: Path) -> dict[str, Any] | None:
+    """按 ledger 的阶段事件推导当前状态（STATE-R05）。
+
+    以最近一次 phase.enter、phase.exit、roadmap.close 事件为准；不得用
+    “最大阶段”或文件存在性猜测下一阶段（空阶段没有 REPORT/任务会误判）。
+    """
+    path = contract / "state" / "ledger.ndjson"
+    if not path.is_file():
+        return None
+    derived: dict[str, Any] | None = None
+    for line in tail_lines(path, limit=20000):
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        name = str(event.get("event") or "")
+        if name == "phase.enter":
+            derived = {
+                "roadmap": str(event.get("roadmap") or ""),
+                "phase": str(event.get("phase") or ""),
+                "phase_status": "active",
+                "phase_empty": bool(event.get("empty")),
+            }
+        elif name == "phase.exit":
+            derived = {
+                "roadmap": str(event.get("roadmap") or ""),
+                "phase": str(event.get("phase") or ""),
+                "phase_status": "exited",
+                "phase_empty": bool(event.get("empty")),
+            }
+        elif name == "roadmap.close":
+            previous = derived or {}
+            derived = {
+                "roadmap": str(event.get("roadmap") or previous.get("roadmap") or ""),
+                "phase": str(previous.get("phase") or "P6"),
+                "phase_status": "closed",
+                "phase_empty": bool(previous.get("phase_empty")),
+            }
+    if derived is None or derived.get("phase") not in VALID_PHASES:
+        return None
+    return derived
+
+
 def _derive_current(contract: Path) -> dict[str, Any]:
-    """从 ROADMAP 与任务卡重建最小当前状态，避免静默回退到 R1/P1。"""
+    """从 ledger、ROADMAP 与任务卡重建最小当前状态，避免静默回退到 R1/P1。"""
     roadmap_data = _load_yaml(contract / "roadmap" / "ROADMAP.yaml")
     roadmaps = [item for item in roadmap_data.get("roadmaps") or [] if isinstance(item, dict)]
     active = next((item for item in roadmaps if item.get("status") == "active"), None)
     selected = active or (roadmaps[-1] if roadmaps else None)
     roadmap_id = str((selected or {}).get("id") or "R1")
+    ledger_state = _derive_from_ledger(contract)
+    if ledger_state is not None:
+        if roadmaps:
+            known_ids = {str(item.get("id")) for item in roadmaps}
+            if ledger_state.get("roadmap") not in known_ids:
+                ledger_state["roadmap"] = roadmap_id
+        state = {
+            "schema": 1,
+            "roadmap": str(ledger_state.get("roadmap") or roadmap_id),
+            "phase": str(ledger_state.get("phase")),
+            "phase_status": str(ledger_state.get("phase_status") or "active"),
+        }
+        if ledger_state.get("phase_empty"):
+            state["phase_empty"] = True
+        return state
     tasks = []
     for path in sorted((contract / "roadmap" / roadmap_id).glob("phases/*/tasks/T*/TASK.yaml")):
         data = _load_yaml(path)
@@ -88,8 +148,22 @@ def _source_digest(contract: Path, data: dict[str, Any]) -> str:
 
 def write_current(contract: Path, data: dict[str, Any]) -> dict[str, Any]:
     path = contract / "state" / "current.json"
-    data["updated_at"] = _now()
     data["source_digest"] = _source_digest(contract, data)
+    previous: dict[str, Any] | None = None
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            loaded = None
+        previous = loaded if isinstance(loaded, dict) else None
+    if previous is not None:
+        # STATE-R05：无状态变化时不得改写 updated_at/source_digest，
+        # 避免 mf status 把派生快照变成无意义 dirty。
+        new_view = {key: value for key, value in data.items() if key != "updated_at"}
+        old_view = {key: value for key, value in previous.items() if key != "updated_at"}
+        if new_view == old_view:
+            return previous
+    data["updated_at"] = _now()
     original = {
         "active_tasks": list(data.get("active_tasks") or []),
         "active_leases": list(data.get("active_leases") or []),

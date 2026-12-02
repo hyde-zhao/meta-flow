@@ -10,6 +10,7 @@
 | req-intake | manager | 用户提出需求（P1/P4；P5 仅 bug，转下一 R） | REQ 草案 |
 | req-triage | manager | 评估 REQ（P4 小需求准入；P5 拒绝新需求） | accepted/rejected/deferred + 下一步 |
 | mfp-triage | manager | 评估 MFP（P4 准入；P5 非 bug 转下一 R） | 评估结论/设计或实现 |
+| mfp-new | manager/worker | 新建 MFP 前去重/合并检查（ROLE-R21） | 新建/扩展/合并决策 |
 | design-intake | designer | 接收设计任务包（DTP/RP） | required outputs 覆盖表、DG/DL 计划、DP/SPM |
 | spec-authoring | designer | 编写 SPEC 并拆规格包（SP） | SPEC、SPM、SP |
 | spec-package-authoring | designer | DP/SPEC 就绪后拆 SP | spec_packages、SP 状态、验收请求 |

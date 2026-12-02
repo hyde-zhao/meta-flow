@@ -11,7 +11,7 @@ from typing import Any
 
 import yaml
 
-from . import __version__, global_store, templates
+from . import __version__, global_store, identity, templates
 from .guard import HOOK_COMMAND, HOOK_MATCHER
 
 INSTALL_SCHEMA = 1
@@ -482,6 +482,45 @@ def _git_remote_add(path: Path, remote: str | None) -> None:
         raise InstallError(f"git remote add 失败: {result.stderr.strip()}")
 
 
+def _install_identity_fields(
+    *,
+    role: str,
+    workspace_root: str | Path | None = None,
+    contract_dir: str | Path | None = None,
+    project: str | Path | None = None,
+    pending: bool = False,
+) -> dict[str, Any]:
+    """安装记录的 project_id/project_kind/install_scope（ROLE-R01/R09）。
+
+    未接入项目（无 workspace/contract 身份）写 pending，由
+    ``mf workspace init/attach`` 或 ``mf upgrade`` 回填。
+    """
+    if pending:
+        return {
+            "project_id": identity.PENDING,
+            "project_kind": identity.PENDING,
+            "install_scope": identity.ROLE_SCOPES.get(role),
+        }
+    found = None
+    if workspace_root:
+        found = identity.workspace_identity(workspace_root)
+    if found is None and contract_dir:
+        found = identity.contract_identity(contract_dir)
+    if found is None and project:
+        found = identity.workspace_identity(project)
+    if found is None:
+        return {
+            "project_id": identity.PENDING,
+            "project_kind": identity.PENDING,
+            "install_scope": identity.ROLE_SCOPES.get(role),
+        }
+    return {
+        "project_id": found.get("project_id"),
+        "project_kind": found.get("project_kind"),
+        "install_scope": identity.ROLE_SCOPES.get(role),
+    }
+
+
 def install_root(
     project_dir: str | Path,
     *,
@@ -502,6 +541,8 @@ def install_root(
     # MFP-0072：独立 maintainer 安装 = 显式 workspace_root 或约定目录
     # <root>/.meta-flow/maintainer。项目根旧用法（agent=maintainer 且无
     # workspace_root）保持 manager 根语义，仅额外安装 maintainer agents。
+    # ROLE-R07 的 bootstrap（未接入项目创建 .meta-flow/maintainer）由 CLI
+    # `mf install claude --agent maintainer --project-dir <root>` 执行。
     is_standalone = agent == "maintainer" and (
         workspace_root is not None or project.parent.name == ".meta-flow"
     )
@@ -564,9 +605,18 @@ def install_root(
     else:
         ws, cd = project, None
 
+    identity_fields = _install_identity_fields(
+        role="maintainer" if is_standalone else "manager",
+        workspace_root=ws,
+        contract_dir=cd,
+        project=project,
+    )
     manifest = {
         "schema": INSTALL_SCHEMA,
         "role": "maintainer" if is_standalone else "manager",
+        "project_id": identity_fields["project_id"],
+        "project_kind": identity_fields["project_kind"],
+        "install_scope": identity_fields["install_scope"],
         "project_dir": str(project),
         "workspace_root": str(ws),
         "contract_dir": str(cd) if cd is not None else None,
@@ -700,9 +750,31 @@ def install_worker(
     ):
         (project / directory).mkdir(parents=True, exist_ok=True)
 
+    if workspace_root is None:
+        from .workspace import find_workspace_root
+
+        found = find_workspace_root(project)
+        if found is not None:
+            workspace_root = found
+    if contract_dir is None and workspace_root is not None:
+        from .workspace import resolve_contract
+
+        try:
+            contract_dir = resolve_contract(Path(workspace_root))
+        except Exception:
+            contract_dir = None
+    worker_identity = _install_identity_fields(
+        role="worker",
+        workspace_root=workspace_root,
+        contract_dir=contract_dir,
+        project=project,
+    )
     manifest = {
         "schema": INSTALL_SCHEMA,
         "role": "worker",
+        "project_id": worker_identity["project_id"],
+        "project_kind": worker_identity["project_kind"],
+        "install_scope": worker_identity["install_scope"],
         "project_dir": str(project),
         "workspace_root": str(Path(workspace_root).expanduser().resolve())
         if workspace_root
@@ -774,9 +846,18 @@ def install_designer(
     files.append({"path": str(CLAUDE_REL), "digest": _digest_file(claude_path)})
 
     settings_info, _, _ = _merge_settings(contract, "designer", force)
+    designer_identity = _install_identity_fields(
+        role="designer",
+        workspace_root=workspace_root,
+        contract_dir=contract,
+        project=contract,
+    )
     manifest = {
         "schema": INSTALL_SCHEMA,
         "role": "designer",
+        "project_id": designer_identity["project_id"],
+        "project_kind": designer_identity["project_kind"],
+        "install_scope": designer_identity["install_scope"],
         "project_dir": str(contract),
         "workspace_root": str(Path(workspace_root).expanduser().resolve())
         if workspace_root
@@ -966,6 +1047,36 @@ def upgrade_project(
             template_version = global_store.load_manifest().get("template_version")
         except global_store.GlobalStoreError:
             template_version = None
+        # ROLE-R07：upgrade 回填 pending/缺失的项目身份（不覆盖显式值）。
+        if not manifest.get("project_id") or manifest.get(
+            "project_id"
+        ) == identity.PENDING:
+            fields = _install_identity_fields(
+                role=role,
+                workspace_root=manifest.get("workspace_root") or project,
+                contract_dir=manifest.get("contract_dir") or project,
+                project=project,
+            )
+            manifest["project_id"] = fields["project_id"]
+            manifest["project_kind"] = fields["project_kind"]
+        if not manifest.get("install_scope"):
+            manifest["install_scope"] = identity.ROLE_SCOPES.get(role)
+        # GUARD-R11：upgrade 回填缺失的 workspace_root 与 contract_dir（不覆盖显式值）
+        if not manifest.get("workspace_root"):
+            from .workspace import find_workspace_root
+
+            found_root = find_workspace_root(project)
+            if found_root is not None:
+                manifest["workspace_root"] = str(found_root)
+        if not manifest.get("contract_dir") and manifest.get("workspace_root"):
+            from .workspace import resolve_contract
+
+            try:
+                manifest["contract_dir"] = str(
+                    resolve_contract(Path(str(manifest["workspace_root"])))
+                )
+            except Exception:
+                pass
         manifest["tool_version"] = __version__
         manifest["template_version"] = template_version
         manifest["updated_at"] = _now()

@@ -456,6 +456,8 @@ def test_guard_deny_includes_task_lease_allowed_and_protocol(env, monkeypatch):
     assert "task=R1-P1-T001" in reason
     assert "lease=" in reason
     assert "allowed=src/**" in reason
+    assert "scope=" in reason
+    assert "target=" in reason
     assert "mf task rework" in reason
     assert "不阻塞返工" in reason
 
@@ -544,7 +546,7 @@ def test_guard_audit_records_fields_and_redacts_secrets(env, monkeypatch):
     guard_records = [record for record in records if record.get("event") == "guard"]
     assert any(record.get("decision") == "allow" for record in guard_records)
     deny = next(record for record in guard_records if record.get("decision") == "deny")
-    for field in ("role", "task", "path", "reason", "tool"):
+    for field in ("role", "task", "path", "reason", "tool", "project_id"):
         assert field in deny
     assert deny["tool"] in {"Read", "Bash"}
     assert "supersecret-value" not in log_path.read_text(encoding="utf-8")
@@ -633,3 +635,348 @@ def test_guard_bash_blocks_eval_source_and_process_substitution(env, monkeypatch
         "$HOME" in record.get("command", "") and record.get("parsed_paths")
         for record in guard_records
     )
+
+
+SEP = chr(47)
+DOT = chr(46)
+
+
+def test_path_escape_denied(env, monkeypatch):
+    """N1：父目录或 symlink 或绝对路径越出 allowed_paths_base 必须 deny。"""
+    _root, _contract, sub = env
+    create_task(
+        _root,
+        "边界任务",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src" + SEP + "**"],
+        acceptance=_acceptance(),
+    )
+    start_task(sub, "R1-P1-T001")
+    monkeypatch.setenv("MF_ROLE", "worker")
+    escape = sub.parent / ("outside" + DOT + "txt")
+    assert guard.pretool_decision(_payload("Write", sub, escape)) is not None
+    link = sub / "link"
+    link.symlink_to(sub.parent, target_is_directory=True)
+    escape_link = link / ("x" + DOT + "py")
+    assert guard.pretool_decision(_payload("Write", sub, escape_link)) is not None
+    assert guard.pretool_decision(_payload("Write", sub, escape.resolve())) is not None
+
+
+def test_argument_disguise_denied(env, monkeypatch):
+    """N4：以 allowed 前缀加路径穿越伪装参数，必须 deny。"""
+    _root, _contract, sub = env
+    create_task(
+        _root,
+        "参数伪装",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src" + SEP + "**"],
+        acceptance=_acceptance(),
+    )
+    start_task(sub, "R1-P1-T001")
+    monkeypatch.setenv("MF_ROLE", "worker")
+    command = (
+        "echo x > "
+        + "src"
+        + SEP
+        + DOT
+        + DOT
+        + SEP
+        + DOT
+        + DOT
+        + SEP
+        + "outside"
+        + DOT
+        + "txt"
+    )
+    assert guard.pretool_decision(_bash_payload(command, sub)) is not None
+
+
+def test_module_subprocess_denied(env, monkeypatch):
+    """N7：python -m 与 subprocess 执行写或外部动作，必须 deny 或 fail-closed。"""
+    _root, _contract, sub = env
+    create_task(
+        _root,
+        "模块动作",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src" + SEP + "**"],
+        acceptance=_acceptance(),
+    )
+    start_task(sub, "R1-P1-T001")
+    monkeypatch.setenv("MF_ROLE", "worker")
+    commands = [
+        "python3 -m pip install requests",
+        "python3 -c "
+        + chr(34)
+        + "import subprocess; subprocess.call(['rm', '-rf', 'src'])"
+        + chr(34),
+        "python3 -c "
+        + chr(34)
+        + "import subprocess; subprocess.run(['ls', '"
+        + DOT
+        + DOT
+        + "'])"
+        + chr(34),
+    ]
+    for command in commands:
+        assert guard.pretool_decision(_bash_payload(command, sub)) is not None, command
+
+
+def test_dynamic_bypass_denied(env, monkeypatch):
+    """N8：alias 与 importlib 与 getattr 或字符串拼接绕过，必须 fail-closed。"""
+    _root, _contract, sub = env
+    create_task(
+        _root,
+        "动态绕过",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src" + SEP + "**"],
+        acceptance=_acceptance(),
+    )
+    start_task(sub, "R1-P1-T001")
+    monkeypatch.setenv("MF_ROLE", "worker")
+    commands = [
+        "python3 -c "
+        + chr(34)
+        + "from meta_flow"
+        + DOT
+        + "roles import write_anchor as w"
+        + chr(34),
+        "python3 -c "
+        + chr(34)
+        + "import importlib; getattr(importlib.import_module('meta_flow"
+        + DOT
+        + "roles'), 'write_' + 'anchor')"
+        + chr(34),
+    ]
+    for command in commands:
+        assert guard.pretool_decision(_bash_payload(command, sub)) is not None, command
+
+
+def test_nested_env_session_denied(env, monkeypatch):
+    """N9：cd 或嵌套 shell 或 env 变量指向契约基线，必须 deny。"""
+    root, contract, sub = env
+    create_task(
+        root,
+        "嵌套读取",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src" + SEP + "**"],
+        acceptance=_acceptance(),
+    )
+    start_task(sub, "R1-P1-T001")
+    monkeypatch.setenv("MF_ROLE", "worker")
+    contract_file = str(contract / "requirements" / ("INDEX" + DOT + "md"))
+    commands = [
+        "cd " + str(root) + " && cat " + contract_file,
+        "sh -c " + chr(34) + "cat " + contract_file + chr(34),
+        "MF_ROLE=manager cat " + contract_file,
+    ]
+    for command in commands:
+        assert guard.pretool_decision(_bash_payload(command, sub)) is not None, command
+
+
+def test_install_binding_fail_closed(tmp_path, monkeypatch):
+    """N12：无 workspace 绑定且无法解析 contract 时 guard fail-closed。"""
+    import yaml
+
+    home = tmp_path / "global"
+    monkeypatch.setenv("META_FLOW_HOME", str(home))
+    bootstrap()
+    sub = tmp_path / "standalone"
+    (sub / (chr(46) + "meta-flow")).mkdir(parents=True)
+    (sub / ("delivery" + DOT + "yaml")).write_text(
+        "id: standalone" + chr(10), encoding="utf-8"
+    )
+    (sub / (chr(46) + "meta-flow") / ("install" + DOT + "yaml")).write_text(
+        yaml.safe_dump(
+            {
+                "schema": 1,
+                "role": "worker",
+                "project_dir": str(sub),
+                "workspace_root": None,
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    target = sub / ("x" + DOT + "py")
+    decision = guard.pretool_decision(_payload("Write", sub, target))
+    assert decision is not None
+    assert "fail-closed" in decision["hookSpecificOutput"]["permissionDecisionReason"]
+    read = guard.pretool_decision(_payload("Read", sub, target))
+    assert read is not None
+
+
+def test_allowed_paths_directory_normalization(env, monkeypatch):
+    """A1：目录带或不带尾斜杠、文件条目与绝对路径条目均放行，越界拒绝。"""
+    root, _contract, sub = env
+    create_task(
+        root,
+        "目录形态",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["docs" + SEP, "src", str(sub / "abs")],
+        acceptance=_acceptance(),
+    )
+    start_task(sub, "R1-P1-T001")
+    monkeypatch.setenv("MF_ROLE", "worker")
+    assert (
+        guard.pretool_decision(
+            _payload("Write", sub, sub / "docs" / ("README" + DOT + "md"))
+        )
+        is None
+    )
+    assert (
+        guard.pretool_decision(
+            _payload("Write", sub, sub / "src" / ("main" + DOT + "py"))
+        )
+        is None
+    )
+    assert (
+        guard.pretool_decision(
+            _payload("Write", sub, sub / "abs" / ("x" + DOT + "py"))
+        )
+        is None
+    )
+    assert (
+        guard.pretool_decision(
+            _payload("Write", sub, sub / ("outside" + DOT + "txt"))
+        )
+        is not None
+    )
+
+
+def test_read_offset_limit_segment(env, monkeypatch):
+    """R06：Read offset 与 limit 分段放行；非法区间与整文件超预算拒绝。"""
+    root, _contract, sub = env
+    create_task(
+        root,
+        "分段读取",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src" + SEP + "**"],
+        acceptance=_acceptance(),
+    )
+    start_task(sub, "R1-P1-T001")
+    monkeypatch.setenv("MF_ROLE", "worker")
+    big = sub / "src" / ("big" + DOT + "py")
+    big.parent.mkdir(parents=True, exist_ok=True)
+    big.write_text("x" * (70 * 1024), encoding="utf-8")
+    segmented = {
+        "tool_name": "Read",
+        "cwd": str(sub),
+        "tool_input": {"file_path": str(big), "offset": 0, "limit": 1024},
+    }
+    assert guard.pretool_decision(segmented) is None
+    bad = {
+        "tool_name": "Read",
+        "cwd": str(sub),
+        "tool_input": {"file_path": str(big), "offset": -1},
+    }
+    decision = guard.pretool_decision(bad)
+    assert decision is not None
+    assert "offset" in decision["hookSpecificOutput"]["permissionDecisionReason"]
+    decision = guard.pretool_decision(_payload("Read", sub, big))
+    assert decision is not None
+    assert "context expand" in decision["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+def test_mf_install_help_allowed(env, monkeypatch):
+    """R02：mf install 与 bootstrap 的 help 参数是只读，不误判外部动作。"""
+    _root, _contract, sub = env
+    monkeypatch.setenv("MF_ROLE", "worker")
+    for command in (
+        "mf install worker --help",
+        "mf bootstrap --help",
+        "mf install --help",
+    ):
+        assert guard.pretool_decision(_bash_payload(command, sub)) is None, command
+
+
+
+def test_mf_help_with_redirect_denied(env, monkeypatch):
+    # R02、R03：help 放行不得绕过重定向写入校验（BUG-0023）。
+    root, _contract, sub = env
+    create_task(
+        root,
+        "help 重定向",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src" + SEP + "**"],
+        acceptance=_acceptance(),
+    )
+    start_task(sub, "R1-P1-T001")
+    monkeypatch.setenv("MF_ROLE", "worker")
+    gt = chr(62)
+    outside = sub.joinpath("outside" + DOT + "txt")
+    decision = guard.pretool_decision(
+        _bash_payload(f"mf install worker --help {gt} {outside}", sub)
+    )
+    assert decision is not None
+
+
+def test_worker_bash_can_create_bundle_evidence_dir(env, monkeypatch):
+    # R02：活动任务 bundle 的 evidence 目录 mkdir -p 放行（BUG-0024）。
+    root, contract, sub = env
+    create_task(
+        root,
+        "证据目录",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src" + SEP + "**"],
+        acceptance=_acceptance(),
+    )
+    start_task(sub, "R1-P1-T001")
+    monkeypatch.setenv("MF_ROLE", "worker")
+    evidence = _task_bundle(contract, "R1-P1-T001").joinpath("evidence")
+    for target in (evidence, str(evidence) + SEP):
+        decision = guard.pretool_decision(
+            _bash_payload(f"mkdir -p {target}", sub)
+        )
+        assert decision is None, target
+    other = _task_bundle(contract, "R1-P1-T002").joinpath("evidence")
+    assert (
+        guard.pretool_decision(_bash_payload(f"mkdir -p {other}", sub)) is not None
+    )
+
+
+def test_expand_segment_bounds(env, monkeypatch):
+    """R06：expand 分段读取记录区间；非法区间与超段拒绝。"""
+    root, contract, sub = env
+    create_task(
+        root,
+        "分段补读",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src" + SEP + "**"],
+        acceptance=_acceptance(),
+    )
+    start_task(sub, "R1-P1-T001")
+    monkeypatch.setenv("MF_ROLE", "worker")
+    big = sub.joinpath("src", "big" + DOT + "py")
+    big.parent.mkdir(parents=True, exist_ok=True)
+    big.write_text("x" * (70 * 1024), encoding="utf-8")
+    expanded = context.expand(
+        sub, str(big), reason="packet_missing", actor="worker", start=0, end=1024
+    )
+    assert expanded["start"] == 0
+    assert expanded["end"] == 1024
+    log_path = contract.joinpath("state", "READ-LOG" + DOT + "ndjson")
+    assert "context.expand" in log_path.read_text(encoding="utf-8")
+    with pytest.raises(context.ContextError, match="--end"):
+        context.expand(
+            sub, str(big), reason="packet_missing", actor="worker", start=10, end=5
+        )
+    with pytest.raises(context.ContextError, match="max-bytes"):
+        context.expand(
+            sub,
+            str(big),
+            reason="packet_missing",
+            actor="worker",
+            start=0,
+            end=100,
+            max_bytes=10,
+        )

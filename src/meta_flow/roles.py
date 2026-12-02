@@ -28,6 +28,8 @@ from typing import Any
 
 import yaml
 
+from . import identity
+
 ROLE_NAMES = ("manager", "designer", "worker", "maintainer")
 ROLE_ALIASES = {
     "manager": "manager",
@@ -47,6 +49,7 @@ ANCHOR_DIR = Path(".meta-flow") / "session-roles"
 USER_ANCHOR_NAME = "user-tty.yaml"
 LEGACY_ANCHOR_REL = Path(".meta-flow") / "session-role.yaml"
 ANCHOR_SOURCES = ("session-start", "user-tty")
+ANCHOR_SCHEMA = 3
 SESSION_ENV = "CLAUDE_CODE_SESSION_ID"
 
 
@@ -87,6 +90,31 @@ def current_session_id(explicit: str | None = None) -> str | None:
     """当前宿主会话 ID：显式参数优先，其次 CLAUDE_CODE_SESSION_ID。"""
     value = str(explicit or os.environ.get(SESSION_ENV) or "").strip()
     return value or None
+
+
+def current_role(start: Path | None = None) -> str:
+    """当前调用者角色：锚点 > 显式 MF_ROLE（受控）> 目录推导。
+
+    用于 grant/revoke 等 maintainer 专属入口的调用者角色门；只读会话锚点、
+    环境与目录安装记录，不信任调用方自报的 ``--as`` 目标角色。
+    与 guard._resolve_role 同口径：manager/designer 不能由环境变量提权，
+    worker/maintainer 的显式 MF_ROLE 视为用户授予。
+    """
+    from .workspace import detect_role
+
+    path = Path(start or Path.cwd()).expanduser().resolve()
+    anchor = read_anchor(path)
+    if anchor is not None:
+        return str(anchor.get("role") or "unbound")
+    detected, _root = detect_role(path)
+    env_role = normalize_role(os.environ.get("MF_ROLE"))
+    if env_role is not None and env_role == detected:
+        return env_role
+    if env_role in {"worker", "maintainer"}:
+        return env_role
+    if detected:
+        return detected
+    return "unbound"
 
 
 def _session_file(root: Path, session_id: str) -> Path:
@@ -138,6 +166,11 @@ def _load_anchor_file(path: Path, workspace: Path) -> dict[str, Any] | None:
         "source": source,
         "session_id": str(data.get("session_id") or "") or None,
         "updated_at": str(data.get("updated_at") or ""),
+        # SPEC-R3-ROLE §4.3：锚点携带项目身份（旧 schema 2 缺失时由调用方推导）
+        "project_id": str(data.get("project_id") or "") or None,
+        "project_kind": str(data.get("project_kind") or "") or None,
+        "install_scope": str(data.get("install_scope") or "") or None,
+        "delivery": str(data.get("delivery") or "") or None,
     }
 
 
@@ -240,13 +273,24 @@ def write_anchor(
         else _session_file(workspace, str(sid))
     )
     path.parent.mkdir(parents=True, exist_ok=True)
+    role_identity = identity.install_identity(role_root) or {}
+    if not role_identity.get("project_id") or role_identity.get(
+        "project_id"
+    ) == identity.PENDING:
+        role_identity = identity.workspace_identity(role_root) or role_identity
     data = {
-        "schema": 2,
+        "schema": ANCHOR_SCHEMA,
         "role": role,
         "root": str(role_root),
         "cwd": str(Path(cwd or start).expanduser().resolve()),
         "workspace_root": str(workspace),
         "contract_dir": contract_dir,
+        # SPEC-R3-ROLE §4.3：锚点携带 project_id/project_kind/install_scope/delivery
+        "project_id": role_identity.get("project_id"),
+        "project_kind": role_identity.get("project_kind"),
+        "install_scope": role_identity.get("install_scope")
+        or identity.ROLE_SCOPES.get(role),
+        "delivery": role_identity.get("delivery"),
         "source": source,
         "session_id": sid if source == "session-start" else (sid or None),
         "updated_at": _now(),
@@ -306,12 +350,16 @@ def authorize_external(
     out: Any | None = None,
     ttl_minutes: int = 10,
     tty: bool | None = None,
+    source: str = "tty",
+    user_response: str | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
-    """用户 TTY 显式授权 maintainer 外部/不可逆动作（DP-ROLE-01 §7.1）。
+    """授权 manager/maintainer 外部/不可逆动作（ROLE-R18 / SPEC §4.5）。
 
-    授权短时有效（默认 10 分钟），写入工作区
-    ``.meta-flow/external-authorizations.yaml`` 并记 ledger；guard 读取后放行
-    匹配动作，过期/未授权仍 fail-closed。非 TTY（AI/解释器）一律拒绝。
+    主路径：会话内 AskUserQuestion 显式确认后，由 CLI 记录
+    ``source=dialog``、``user_response``、``session_id`` 并写 ledger；
+    用户 TTY ``mf maintainer authorize-external``（``source=tty``）为后备。
+    无确认/非授权角色 fail-closed；授权文件只能经本入口写入。
     """
     if not str(action or "").strip():
         raise RoleError("必须提供 --action（如 git push / network / install）")
@@ -321,15 +369,31 @@ def authorize_external(
         raise RoleError(
             f"--ttl-minutes 必须在 1..120 之间（收到 {ttl_minutes}；默认 10）"
         )
-    if tty is None:
-        tty = is_tty(stream, out)
-    if not tty:
-        raise RoleError(
-            "外部动作授权只能由用户在终端执行（非 TTY 拒绝）；"
-            "请在用户终端运行 mf maintainer authorize-external "
-            "--action '<动作>' --reason '<原因>'",
-            3,
-        )
+    origin = str(source or "tty").strip()
+    if origin not in {"dialog", "tty"}:
+        raise RoleError("--source 只能是 dialog|tty（SPEC-R3-ROLE §4.5）", 3)
+    response = str(user_response or "").strip()
+    if origin == "dialog":
+        # 会话内确认主路径：必须记录用户对 AskUserQuestion 的响应文本。
+        if not response:
+            raise RoleError(
+                "会话内确认（source=dialog）必须提供 --user-response（用户确认内容）；"
+                "AI 不得静默自授权",
+                3,
+            )
+    else:
+        if tty is None:
+            tty = is_tty(stream, out)
+        if not tty:
+            raise RoleError(
+                "source=tty 的外部动作授权只能由用户在终端执行（非 TTY 拒绝）；"
+                "AI 会话请先 AskUserQuestion 取得用户确认，再用 "
+                "mf maintainer authorize-external --source dialog --user-response '<确认>'；"
+                "或由用户在终端运行 mf maintainer authorize-external "
+                "--action '<动作>' --reason '<原因>'",
+                3,
+            )
+        response = response or "用户终端直接执行"
     path = Path(cwd or Path.cwd())
     root = workspace_root_for(path)
     if root is None:
@@ -350,6 +414,8 @@ def authorize_external(
         and _parse_iso(item.get("expires_at")) is not None
         and _parse_iso(item.get("expires_at")) > now
     ]
+    project_identity = identity.workspace_identity(root) or {}
+    sid = current_session_id(session_id)
     entry = {
         "action": str(action).strip(),
         "reason": str(reason).strip(),
@@ -357,6 +423,11 @@ def authorize_external(
         "approved_at": now.isoformat(),
         "expires_at": (now + timedelta(minutes=ttl_minutes)).isoformat(),
         "workspace_root": str(root),
+        # SPEC-R3-ROLE §4.5：来源/用户响应/会话/项目身份（审计可区分 dialog|tty）
+        "source": origin,
+        "user_response": response,
+        "project_id": project_identity.get("project_id"),
+        "session_id": sid,
     }
     items.append(entry)
     target.write_text(
@@ -380,8 +451,12 @@ def authorize_external(
                 "action": entry["action"],
                 "reason": entry["reason"],
                 "expires_at": entry["expires_at"],
+                "source": origin,
+                "user_response": response,
+                "session_id": sid,
+                "project_id": entry["project_id"],
                 "by": "user",
-                "role": "maintainer",
+                "role": current_role(),
             },
         )
     return entry
@@ -514,10 +589,66 @@ def reset_anchor(
     return {"root": str(root), "session_id": sid, "removed": removed}
 
 
-def describe(start: Path) -> dict[str, Any]:
-    """返回锚点/目录/环境推导结论，供 mf role 展示与复位建议。
+def _anchor_identity(anchor: dict[str, Any]) -> dict[str, Any] | None:
+    """锚点身份：优先书写字段；旧锚点缺字段时按 project_id/角色推导。
 
-    A4：``mf role --json`` 必须可序列化；锚点中的 Path 统一转 str。
+    ROLE-R01/R03（N7）：schema 2 锚点缺 project_kind 时按 project_id 推导
+    （meta-flow→meta-flow，否则 production）并标记 warning；缺 install_scope
+    时按角色默认作用域回填，保证 `mf role --json` 身份完整。
+    """
+    role = str(anchor.get("role") or "")
+    project_id = str(anchor.get("project_id") or "").strip() or None
+    if project_id:
+        kind, kind_missing = identity.normalize_project_kind(
+            anchor.get("project_kind"), project_id
+        )
+        scope = str(anchor.get("install_scope") or "").strip() or identity.ROLE_SCOPES.get(
+            role
+        )
+        return {
+            "project_id": project_id,
+            "project_kind": kind,
+            "install_scope": scope,
+            "delivery": str(anchor.get("delivery") or "").strip() or None,
+            "source": "anchor",
+            "project_kind_missing": kind_missing
+            and project_id not in {identity.PENDING},
+        }
+    root = anchor.get("root")
+    if not isinstance(root, Path):
+        return None
+    return identity.install_identity(root) or identity.workspace_identity(root)
+
+
+def _external_authorization_active(root: Path | None) -> bool:
+    if root is None:
+        return False
+    path = root / EXTERNAL_AUTH_REL
+    if not path.is_file():
+        return False
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (yaml.YAMLError, OSError):
+        return False
+    items = data.get("authorizations") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return False
+    now = datetime.now(UTC)
+    for item in items:
+        if not isinstance(item, dict) or str(item.get("approved_by")) != "user":
+            continue
+        expires = _parse_iso(item.get("expires_at"))
+        if expires is not None and expires > now:
+            return True
+    return False
+
+
+def describe(start: Path) -> dict[str, Any]:
+    """返回锚点/目录/项目身份推导结论，供 mf role 展示与复位建议。
+
+    ROLE-R03/R04：显示 project_id/project_kind/install_scope（worker 含
+    delivery）；锚点身份与当前目录身份不一致时 fail-closed（rc=3），不得按
+    cwd 静默切换项目。
     """
     from .workspace import detect_role
 
@@ -532,6 +663,26 @@ def describe(start: Path) -> dict[str, Any]:
         if anchor is not None
         else None
     )
+    cwd_identity = identity.workspace_identity(path)
+    anchor_identity = _anchor_identity(anchor) if anchor is not None else None
+    mismatch = identity.project_mismatch(anchor_identity, cwd_identity)
+    if mismatch is not None:
+        raise RoleError(
+            mismatch
+            + "；请修复锚点/安装记录（用户终端 mf role --reset 或 mf upgrade 回填）",
+            3,
+        )
+    project_identity = anchor_identity
+    if not project_identity or not project_identity.get("project_id"):
+        located_install = identity.identity_for_path(path)
+        project_identity = located_install or cwd_identity
+    delivery_value = (anchor_identity or {}).get("delivery") or (
+        project_identity or {}
+    ).get("delivery")
+    if not delivery_value:
+        delivery_value = (identity.identity_for_path(path) or {}).get("delivery")
+    root = workspace_root_for(path)
+    grants = identity.active_grants(root) if root is not None else []
     return {
         "detected": detected,
         "detected_root": str(detected_root) if detected_root else None,
@@ -539,4 +690,152 @@ def describe(start: Path) -> dict[str, Any]:
         "effective": anchor["role"] if anchor else detected,
         "source": "anchor" if anchor else "directory",
         "session_id": current_session_id(),
+        "project_id": (project_identity or {}).get("project_id"),
+        "project_kind": (project_identity or {}).get("project_kind"),
+        "install_scope": (project_identity or {}).get("install_scope"),
+        "delivery": delivery_value,
+        "identity_source": (project_identity or {}).get("source"),
+        "warnings": identity.identity_warnings(project_identity),
+        "grants": [
+            {
+                "id": item.get("id"),
+                "scope": item.get("scope"),
+                "tools": item.get("tools"),
+                "expires_at": item.get("expires_at"),
+            }
+            for item in grants
+        ],
+        "external_authorization": {"active": _external_authorization_active(root)},
     }
+
+
+def grant_designer_tool(
+    target_role: str,
+    *,
+    scope: str,
+    tools: list[str],
+    ttl_minutes: int,
+    reason: str,
+    approved_by: str,
+    cwd: Path | None = None,
+    stream: Any | None = None,
+    out: Any | None = None,
+    session_id: str | None = None,
+) -> dict[str, Any]:
+    """maintainer 为用户执行 designer 临时提权（ROLE-R19，用户终端确认）。
+
+    designer 不得自授权；调用者必须是 maintainer（不看 --as 目标角色），
+    且必须用户终端确认；非 TTY（AI/解释器）一律拒绝；写 ledger role.grant。
+    """
+    caller = current_role()
+    if caller != "maintainer":
+        raise RoleError(
+            "designer grant 只能由 maintainer 执行；"
+            f"当前调用者角色 {caller}，designer/worker 不得自授权",
+            3,
+        )
+    role = normalize_role(target_role)
+    if role != "designer":
+        raise RoleError("grant 只支持 --as designer（ROLE-R19）", 3)
+    if not str(reason or "").strip():
+        raise RoleError("grant 必须提供 --reason，并写入 ledger")
+    approver = str(approved_by or "").strip()
+    if approver.lower() in {"", "ai", "claude", "assistant", "system", "maintainer"}:
+        raise RoleError("designer grant 必须由用户确认（--approved-by user）", 3)
+    if not is_tty(stream, out):
+        raise RoleError(
+            "designer grant 只能由用户终端执行（非 TTY 拒绝）；"
+            "AI 会话不得自授权或扩大权限",
+            3,
+        )
+    path = Path(cwd or Path.cwd())
+    root = workspace_root_for(path)
+    if root is None:
+        raise RoleError("未找到工作区/契约根；无法写 designer grant")
+    try:
+        grant = identity.add_grant(
+            root,
+            role="designer",
+            scope=scope,
+            tools=list(tools or []),
+            ttl_minutes=int(ttl_minutes),
+            reason=reason,
+            approved_by=approver,
+            session_id=current_session_id(session_id),
+        )
+    except ValueError as exc:
+        raise RoleError(str(exc), 3) from exc
+    from . import state
+    from .workspace import resolve_contract
+
+    try:
+        contract = resolve_contract(root)
+    except Exception:
+        contract = None
+    if contract is not None:
+        state.ledger_append(
+            contract,
+            {
+                "event": "role.grant",
+                "grant": grant["id"],
+                "role": "designer",
+                "scope": grant["scope"],
+                "tools": grant["tools"],
+                "expires_at": grant["expires_at"],
+                "approved_by": approver,
+                "by": "maintainer",
+            },
+        )
+    return grant
+
+
+def list_designer_grants(cwd: Path | None = None) -> list[dict[str, Any]]:
+    root = workspace_root_for(Path(cwd or Path.cwd()))
+    if root is None:
+        return []
+    return identity.load_grants(root)
+
+
+def revoke_designer_grant(
+    grant_id: str,
+    *,
+    cwd: Path | None = None,
+    stream: Any | None = None,
+    out: Any | None = None,
+) -> dict[str, Any]:
+    """用户终端撤销 designer grant；仅 maintainer 可执行；写 ledger role.revoke。"""
+    caller = current_role()
+    if caller != "maintainer":
+        raise RoleError(
+            "grant revoke 只能由 maintainer 执行；"
+            f"当前调用者角色 {caller}，designer/worker 不得改 grant",
+            3,
+        )
+    if not is_tty(stream, out):
+        raise RoleError("grant revoke 只能由用户终端执行（非 TTY 拒绝）", 3)
+    root = workspace_root_for(Path(cwd or Path.cwd()))
+    if root is None:
+        raise RoleError("未找到工作区/契约根；无法撤销 grant")
+    try:
+        item = identity.revoke_grant(root, grant_id)
+    except ValueError as exc:
+        raise RoleError(str(exc), 3) from exc
+    from . import state
+    from .workspace import resolve_contract
+
+    try:
+        contract = resolve_contract(root)
+    except Exception:
+        contract = None
+    if contract is not None:
+        state.ledger_append(
+            contract,
+            {
+                "event": "role.revoke",
+                "grant": item.get("id"),
+                "role": "designer",
+                "revoked_at": item.get("revoked_at"),
+                "by": "user",
+            },
+        )
+    return item

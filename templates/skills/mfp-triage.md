@@ -17,11 +17,12 @@ budget: 按 manager 预算
 
 ## 步骤
 
-1. 读 MFP 问题/复现/期望/实际/证据/验收；确认来源项目与 ID（`MFP-<project>-<seq>`）。
-2. 判定阶段归属：P1 打包进 RP；P4 可接小 MFP（设计可选）；P5 只修 bug，非 bug MFP 记录 deferred 并指向下一 R。
-3. `mf improve triage <id> --decision accepted|rejected|deferred [--reason] [--next-step design|direct] [--target <版本>]`。
-4. 接收：转设计（RP→DP/SPM/SP）或工作包（SP→IT）；拒绝/延期：写理由/触发条件/目标 R。
-5. 结论回写来源项目由 maintainer 同步（`mf improve sync`）；manager 不归档。
+1. **去重检查（ROLE-R21）**：先 `mf improve list --active` 确认无重复/可合并 MFP；同主题/机制/验收范围的 MFP 扩展现有而非新建。
+2. 读 MFP 问题/复现/期望/实际/证据/验收；确认来源项目与 ID（`MFP-<project>-<seq>`）。
+3. 判定阶段归属：P1 打包进 RP；P4 可接小 MFP（设计可选）；P5 只修 bug，非 bug MFP 记录 deferred 并指向下一 R。
+4. `mf improve triage <id> --decision accepted|rejected|deferred [--reason] [--next-step design|direct] [--target <版本>]`。
+5. 接收：转设计（RP→DP/SPM/SP）或工作包（SP→IT）；拒绝/延期：写理由/触发条件/目标 R。
+6. 结论回写来源项目由 maintainer 同步（`mf improve sync`）；manager 不归档。
 
 ## 门禁
 

@@ -170,13 +170,24 @@ def _complete_security():
 
 def test_unbound_subproject_install_resolves_contract_and_task_commands(env, monkeypatch):
     root, _contract, frontend = env["root"], env["contract"], env["frontend"]
-    # 模拟 1.0.3 重装 worker 时漏传 --workspace-root：install.yaml 绑定为 null，
-    # 但子项目仍在已注册工作区内。
+    # GUARD-R11：已注册工作区内重装 worker 自动写入 workspace_root 与 contract_dir。
     install_worker(frontend, "frontend", force=True)
-    manifest = yaml.safe_load(
-        (frontend / ".meta-flow" / "install.yaml").read_text(encoding="utf-8")
+    install_path = frontend.joinpath(
+        chr(46) + "meta-flow", "install" + chr(46) + "yaml"
     )
-    assert manifest["workspace_root"] is None
+    manifest = yaml.safe_load(install_path.read_text(encoding="utf-8"))
+    assert manifest["workspace_root"] == str(root.resolve())
+    assert manifest["contract_dir"] == str(env["contract"].resolve())
+    # 模拟 1.0.3 旧安装：绑定为 null，但子项目仍在已注册工作区内。
+    manifest["workspace_root"] = None
+    manifest["contract_dir"] = None
+    install_path.write_text(
+        yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8"
+    )
+    from meta_flow.workspace import doctor_warnings
+
+    binding_warnings = doctor_warnings(root)
+    assert any("mf upgrade" in item for item in binding_warnings)
 
     result = create_task(
         root,

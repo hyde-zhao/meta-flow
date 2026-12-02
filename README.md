@@ -4,7 +4,7 @@
 
 ## 状态
 
-**v1.2.3 / R2 1.2.x（P4 增量：WIDP 模板/分发）**。当前已实现安装、工作区、MFP、P1–P6 发布列车、WIDP、branch-aware 与质量/控制闭环：
+**v1.3.0 / R3 1.3.x（P3 首发：角色职责与流程可用性治理）**。当前已实现安装/升级、工作区、MFP、P1–P6 发布列车、WIDP、角色/守卫/状态/发布可用性治理与质量/控制闭环：
 
 ```text
 mf bootstrap
@@ -34,11 +34,12 @@ mf role --as <role> --reason <text>   # 仅用户终端
 mf hook pretool / mf hook session-start
 ```
 
-1.2.0 聚焦 R2 范围（REQ-0028：P1–P6 发布列车、P3 首发 `x.y.0`、WIDP 工作项交付
-管线、branch-aware 与 P6 关闭门；CHG-0012/CHG-0013；MFP-0065）。R2+ 取消
-`flow_profile`，发布与关闭分离；1.2.1（MFP-0067）/1.2.2（BUG-0009）为 P4
-热修复；1.2.3 增量交付 WIDP 交付件模板、设计技能与 standards/artifacts/skills
-增量分发（MFP-quant-lab-0011）。R1 1.1.x 与 R0 1.0.x 历史见
+1.3.0 聚焦 R3 范围（REQ-0029：角色职责/项目身份/任务派发、guard 误伤与 shell
+路径、提交/状态/rework、install/upgrade 与发布门禁、MFP 粒度规则；SP-01..05）。
+1.3.0 只做“能用”，安全硬化（branch guard/外部动作绕过）延后 R4；
+REQ-0014/0022（DSH Web/非 CLI 确认渠道）保留长远目标。发布门残余风险（用户确认）：
+BUG-0026（F4）、BUG-0019/0020（branch guard）、F5/F7/F9、T014 R1–R4。R2 1.2.x（1.2.0 首发
+P1–P6/WIDP；1.2.1–1.2.3 热修复与增量）、R1 1.1.x 与 R0 1.0.x 历史见
 [RELEASE-NOTES](RELEASE-NOTES.md)。
 
 ## 安装
@@ -47,11 +48,11 @@ mf hook pretool / mf hook session-start
 
 ```bash
 UV_NO_CACHE=1 uv tool install --force git+ssh://git@github.com/hyde-zhao/meta-flow@main
-mf --version        # 应为 1.2.3
+mf --version        # 应为 1.3.0
 mf bootstrap
 ```
 
-> 1.2.0 为 R2 首发；发布后可用 `@v1.2.0` 安装。同版本号源码迭代必须带
+> 1.3.0 为 R3 首发；发布后可用 `@v1.3.0` 安装。1.2.0 为 R2 首发（历史）。同版本号源码迭代必须带
 > `UV_NO_CACHE=1` 或 `--reinstall`（MFP-0029）。
 
 生成 `~/.meta-flow/`：
@@ -115,6 +116,15 @@ mf upgrade --project-dir <子项目> --force
 templates/skills/policies/README 与 phase plans（BUG-0015）。contract 内容变更走
 manager 的评审/变更流程。安装状态记录在工作区根 `.meta-flow/template-state.yaml`
 （本机忽略，不入库）。
+
+1.3.0 安装/升级行为：
+
+- 1.3.0 起：`mf dev install` 在源码版本号不变但代码有变更时强制真实生效并自检；
+  `mf upgrade`/`mf workspace attach` 回填 install.yaml 的
+  `project_id/project_kind/workspace_root/contract_dir`；`mf doctor` 与
+  `mf upgrade --dry-run` 对 install/全局 manifest 版本不一致给出 warning 或非零判定；
+  `mf install claude --agent maintainer --project-dir <root>` 支持未接入项目的
+  maintainer bootstrap（安装到 `<root>/.meta-flow/maintainer`）。
 
 ### 3. manager 初始化工作区
 

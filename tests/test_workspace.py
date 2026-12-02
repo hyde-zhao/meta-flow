@@ -300,3 +300,49 @@ def test_workspace_init_declares_version_major(tmp_path, monkeypatch):
     item = data["roadmaps"][0]
     assert item["version_major"] == 1
     assert item["version_minor"] == 0
+
+
+
+def test_contract_dir_binding_is_nonempty_and_consistent(ws):
+    """A2：workspace 与 install 的 contract_dir 非空且一致；不一致时 doctor 报错。"""
+    root, contract = ws["root"], ws["contract"]
+    local = yaml.safe_load(
+        (root / ".meta-flow" / "workspace.yaml").read_text(encoding="utf-8")
+    )
+    assert local["contract_dir"] == contract.name
+    install = load_install_manifest(root)
+    assert install["contract_dir"] == contract.name
+    assert doctor(root) == []
+
+    install_path = root / ".meta-flow" / "install.yaml"
+    data = yaml.safe_load(install_path.read_text(encoding="utf-8"))
+    data["contract_dir"] = "other-contract"
+    install_path.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    errors = doctor(root)
+    assert any("contract_dir" in error and "不一致" in error for error in errors), errors
+
+
+def test_upgrade_dry_run_keeps_workspace_and_import(ws):
+    """A2：upgrade dry-run 不写文件，CLAUDE.md 导入行保持。"""
+    from meta_flow.install import upgrade_project
+
+    root = ws["root"]
+    claude_before = (root / "CLAUDE.md").read_text(encoding="utf-8")
+    install_before = (root / ".meta-flow" / "install.yaml").read_text(
+        encoding="utf-8"
+    )
+    local_before = (root / ".meta-flow" / "workspace.yaml").read_text(
+        encoding="utf-8"
+    )
+    result = upgrade_project(root, dry_run=True)
+    assert result["dry_run"] is True
+    assert "workspace/CLAUDE.md" in claude_before
+    assert (root / "CLAUDE.md").read_text(encoding="utf-8") == claude_before
+    assert (
+        root / ".meta-flow" / "install.yaml"
+    ).read_text(encoding="utf-8") == install_before
+    assert (
+        root / ".meta-flow" / "workspace.yaml"
+    ).read_text(encoding="utf-8") == local_before

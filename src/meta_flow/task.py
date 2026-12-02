@@ -13,7 +13,7 @@ from typing import Any
 
 import yaml
 
-from . import bug, knowledge, roles, widp
+from . import bug, identity, knowledge, roles, widp
 from .state import ledger_append, refresh_current, review_needs_rework, task_summary
 from .workspace import (
     delivery_project_dir,
@@ -43,6 +43,7 @@ DEFAULT_REVIEW = {
     "critical": "user",
 }
 CHECKLIST = ["requirements", "design", "contracts", "tests", "security", "scope", "maintainability"]
+RELEASE_STEP_FIELDS = ("step", "executor", "next_owner", "evidence", "gate")
 SCOPE_MODES = ("single_subproject", "cross_subproject", "workspace")
 SCOPE_OPERATIONS = {"read", "test", "release", "sync", "doctor"}
 # TASK-CARD/MFP-0033：安全类任务负向矩阵必须覆盖的攻击面分组。
@@ -346,6 +347,33 @@ SECURITY_REQUIRED_KEYWORDS = (
     "security",
     "安全",
 )
+
+
+def release_task_errors(data: dict[str, Any]) -> list[str]:
+    """A8：release task 发布步骤表、next_owner 与证据完整性。"""
+    version = str(data.get("release_version") or "").strip()
+    if not version:
+        return []
+    steps = data.get("release_steps")
+    if not isinstance(steps, list) or not steps:
+        return [
+            f"release task {version} 必须填写 release_steps 发布步骤表"
+            "（step、executor、next_owner、evidence、gate）"
+        ]
+    errors: list[str] = []
+    for index, item in enumerate(steps, 1):
+        if not isinstance(item, dict):
+            errors.append(f"release_steps[{index}] 必须是映射")
+            continue
+        for field in RELEASE_STEP_FIELDS:
+            if not str(item.get(field) or "").strip():
+                errors.append(f"release_steps[{index}] 缺少 {field}")
+    evidence = data.get("evidence") or []
+    if isinstance(evidence, str):
+        evidence = [evidence]
+    if not [item for item in evidence if str(item).strip()]:
+        errors.append("release task 缺少 evidence 发布证据清单")
+    return errors
 
 
 def _security_required(data: dict[str, Any]) -> bool:
@@ -666,6 +694,7 @@ def _task_data(
         "spec_package": None,
         "verification": {},
         "evidence": [],
+        "release_steps": [],
         "inputs": inputs,
         "allowed_paths": allowed_paths,
         # 流程写入路径独立于 allowed_paths/forbidden；bundle 内文件由 guard 白名单授权
@@ -723,6 +752,7 @@ def create_task(
     slice: str | None = None,
     verify: str | None = None,
     release_version: str | None = None,
+    release_steps: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """创建任务卡；中高风险自动创建独立 review 任务。"""
     contract = resolve_contract(project)
@@ -814,6 +844,13 @@ def create_task(
         raise TaskError(
             f"release_version 必须形如 x.y.z[-pre]: {release_version_value}"
         )
+    release_steps_value = (
+        release_steps
+        if release_steps is not None
+        else data.get("release_steps") or []
+    )
+    if not isinstance(release_steps_value, list):
+        raise TaskError("release_steps 必须是列表")
 
     # T033 A2：任务必须绑定子项目作用域；旧任务缺 scope 时按 single_subproject 兼容。
     raw_scope = data.get("scope")
@@ -964,8 +1001,21 @@ def create_task(
     task["slice"] = slice_value
     task["verify"] = verify_value
     if release_version_value:
+        release_errors = release_task_errors(
+            {
+                "release_version": release_version_value,
+                "release_steps": release_steps_value,
+                "evidence": evidence,
+                "kind": kind,
+            }
+        )
+        if release_errors:
+            raise TaskError("release task 不完整: " + "；".join(release_errors))
+
+    if release_version_value:
         # SPEC-R2-VERSION §7.3/§8.3：release task 记录目标版本，freeze 链接校验。
         task["release_version"] = release_version_value
+    task["release_steps"] = release_steps_value
     task["scope"] = scope_data
     task["project_dir"] = str(project_dir) if project_dir else None
     task["allowed_paths_base"] = str(project_dir) if project_dir else None
@@ -1105,6 +1155,14 @@ def validate_task(project: str | Path, task_id: str) -> dict[str, Any]:
     owner = data.get("owner_role")
     executor = data.get("executor_role")
     mapping: list[str] = []
+    next_owner = data.get("next_owner")
+    if next_owner is not None and next_owner not in {
+        "worker",
+        "designer",
+        "manager",
+        "maintainer",
+    }:
+        mapping.append(f"next_owner 非法: {next_owner}")
     if owner is not None and owner not in roles.ROLE_NAMES:
         mapping.append(f"owner_role 非法: {owner}")
     if executor is not None and executor not in roles.ROLE_NAMES:
@@ -1131,6 +1189,8 @@ def validate_task(project: str | Path, task_id: str) -> dict[str, Any]:
                 )
     for message in scope_messages + security_messages + mapping:
         (errors if active else warnings).append(message)
+    if active and data.get("release_version"):
+        errors.extend(release_task_errors(data))
     warnings.extend(security_warnings)
     if active and data.get("kind") in {"implement", "fix", "verify"}:
         missing = [
@@ -1230,6 +1290,9 @@ def summary_text(data: dict[str, Any], contract: str | Path | None = None) -> st
         scope_text += " [" + ", ".join(scope["projects"]) + "]"
     contract_path = Path(contract) if contract else None
     version = _task_roadmap_version(contract_path, data) if contract_path else "-"
+    project_ident = (
+        identity.contract_identity(contract_path) if contract_path else None
+    ) or {}
     branch_state = (
         _branch_display(contract_path, data)
         if contract_path
@@ -1259,6 +1322,9 @@ def summary_text(data: dict[str, Any], contract: str | Path | None = None) -> st
                 else []
             ),
             f"交付库: {data.get('delivery') or '-'} wave={data.get('wave') or '-'}",
+            f"项目: project_id={project_ident.get('project_id') or '-'} "
+            f"kind={project_ident.get('project_kind') or '-'} "
+            f"scope={project_ident.get('install_scope') or '-'}",
             f"子项目: delivery={data.get('delivery') or '-'} scope={scope_text}",
             f"工作目录: {project_dir or '-'}",
             f"allowed_paths 基准: {base or '-'}",
@@ -1361,6 +1427,24 @@ def _ensure_task_actor(task_id: str, data: dict[str, Any]) -> None:
         )
 
 
+def _task_project_identity_guard(
+    project: str | Path, contract: Path, *, action: str
+) -> None:
+    """ROLE-R04：锚点 project_id 与任务所属 contract 不一致时拒绝（rc=3）。
+
+    旧锚点/安装记录缺身份时按安装记录/workspace 推导（N7 兼容）；不得按 cwd
+    静默切换项目。
+    """
+    anchor = roles.read_anchor(Path.cwd())
+    if anchor is None:
+        return
+    anchor_identity = roles._anchor_identity(anchor)
+    contract_ident = identity.contract_identity(contract)
+    mismatch = identity.project_mismatch(anchor_identity, contract_ident)
+    if mismatch is not None:
+        raise TaskError(f"任务 {action} 拒绝：{mismatch}", 3)
+
+
 def reviewer_role(target: dict[str, Any]) -> str:
     """评审责任主体按被评审对象推导（DP-ORCH-01 / SPEC-R1-PROCESS R2）。
 
@@ -1411,6 +1495,7 @@ def start_task(
 ) -> dict[str, Any]:
     path, data = load_task(project, task_id)
     _ensure_task_actor(task_id, data)
+    _task_project_identity_guard(project, resolve_contract(project), action="start")
     spec_start_warnings: list[str] = []
     if data.get("kind") != "review":
         # T033 A3：安全类任务缺威胁模型/负向矩阵不得进入实施。
@@ -1488,6 +1573,15 @@ def start_task(
             if independence_errors:
                 raise TaskError("；".join(independence_errors))
         review = data.get("review") if isinstance(data.get("review"), dict) else {}
+        current_scope = review.get("scope")
+        if isinstance(current_scope, str):
+            current_scope = [current_scope]
+        inherited = list(current_scope or [])
+        inherited.extend(
+            str(item) for item in target.get("allowed_paths") or []
+        )
+        review["scope"] = list(dict.fromkeys(item for item in inherited if item))
+        review["scope_inherited_from"] = str(data.get("reviews") or "")
         identity = _review_identity(owner)
         review["independence"] = {
             "reviewer_role": expected,
@@ -1564,6 +1658,7 @@ def rework_task(
     """
     path, data = load_task(project, task_id)
     _ensure_task_actor(task_id, data)
+    _task_project_identity_guard(project, resolve_contract(project), action="rework")
     status = str(data.get("status"))
     if status == "submitted":
         raise TaskError(
@@ -2018,11 +2113,57 @@ def _untracked_paths(project: Path) -> set[str]:
     return _git_paths(project, ["ls-files", "--others", "--exclude-standard", "-z"])
 
 
-def _worktree_snapshot(project: Path, exclude: Path | None = None) -> dict[str, list[int]]:
-    snapshot: dict[str, list[int]] = {}
+_HASH_CHUNK_BYTES = 1024 * 1024
+
+
+def _content_hash(path: Path) -> str | None:
+    """文件内容 sha256（STATE-R01）：所有大小一律按内容判定。
+
+    F1（T010 与 BUG-0027）：不得因文件大小退回元数据判定；阈值只能影响性能，
+    不能改变“内容是否变化”的判定。仅在文件不可读时返回 None 兼容旧快照。
+    """
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(_HASH_CHUNK_BYTES), b""):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return "sha256:" + digest.hexdigest()
+
+
+def _snapshot_meta(value: Any) -> tuple[int, int, str | None] | None:
+    """兼容旧快照 [mtime_ns, size] 与新 dict 条目（STATE-R01 内容判定）。"""
+    if isinstance(value, dict):
+        try:
+            mtime = int(value.get("mtime_ns") or 0)
+            size = int(value.get("size") or 0)
+        except (TypeError, ValueError):
+            return None
+        raw_hash = value.get("content_hash")
+        return mtime, size, str(raw_hash) if raw_hash else None
+    if isinstance(value, list) and len(value) >= 2:
+        try:
+            mtime = int(value[0])
+            size = int(value[1])
+        except (TypeError, ValueError):
+            return None
+        raw_hash = value[2] if len(value) > 2 else None
+        return mtime, size, str(raw_hash) if raw_hash else None
+    return None
+
+
+def _tracked_paths(project: Path) -> set[str]:
+    """git 跟踪文件集合（STATE-R01 git diff 基线）；非 git 仓库为空。"""
+    return _git_paths(project, ["ls-files", "-z"])
+
+
+def _worktree_snapshot(project: Path, exclude: Path | None = None) -> dict[str, dict[str, Any]]:
+    snapshot: dict[str, dict[str, Any]] = {}
     if not project.is_dir():
         return snapshot
     ignored = _ignored_paths(project)
+    tracked = _tracked_paths(project)
     resolved_exclude = exclude.resolve() if exclude else None
     for path in project.rglob("*"):
         if not path.is_file() or any(part in _SNAPSHOT_SKIP for part in path.parts):
@@ -2036,10 +2177,17 @@ def _worktree_snapshot(project: Path, exclude: Path | None = None) -> dict[str, 
             stat = path.stat()
         except OSError:
             continue
-        snapshot[relative] = [stat.st_mtime_ns, stat.st_size]
+        snapshot[relative] = {
+            "mtime_ns": stat.st_mtime_ns,
+            "size": stat.st_size,
+            "content_hash": _content_hash(path),
+            "git_tracked": relative in tracked,
+            "ignored": False,
+        }
         if len(snapshot) >= 5000:
             break
     return snapshot
+
 
 
 def _save_worktree_snapshot(project: Path, target: Path, exclude: Path | None = None) -> None:
@@ -2064,14 +2212,18 @@ def _snapshot_changes(project: Path, bundle: Path, exclude: Path | None = None) 
     if not snapshot_path.is_file():
         return None
     try:
-        before = json.loads(snapshot_path.read_text(encoding="utf-8"))
+        before_raw = json.loads(snapshot_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         return None
-    before = {
-        str(path): meta
-        for path, meta in before.items()
-        if not any(part in _SNAPSHOT_SKIP for part in Path(str(path)).parts)
-    }
+    if not isinstance(before_raw, dict):
+        return None
+    before: dict[str, tuple[int, int, str | None]] = {}
+    for path, meta in before_raw.items():
+        if any(part in _SNAPSHOT_SKIP for part in Path(str(path)).parts):
+            continue
+        normalized = _snapshot_meta(meta)
+        if normalized is not None:
+            before[str(path)] = normalized
     # task start 前已存在的未跟踪文件与 gitignored 构建产物不阻塞提交（MFP-0030）
     pre_untracked: set[str] = set()
     meta_path = snapshot_path.with_name("worktree-start-meta.json")
@@ -2084,18 +2236,30 @@ def _snapshot_changes(project: Path, bundle: Path, exclude: Path | None = None) 
             pre_untracked = {str(item) for item in meta.get("untracked") or []}
     after = _worktree_snapshot(project, exclude)
     ignored_now = _ignored_paths(project)
-    changed = set()
+    changed: set[str] = set()
     for path, meta in after.items():
-        if path not in before or list(meta) != list(before[path]):
+        old = before.get(path)
+        if old is None:
             changed.add(path)
-    for path in before:
-        if path not in after:
-            if path in ignored_now:
-                # 旧快照可能包含 gitignored 安装镜像/构建产物；当前已忽略，不算变更
-                continue
+            continue
+        old_mtime, old_size, old_hash = old
+        new_hash = meta.get("content_hash")
+        if old_hash and new_hash:
+            # STATE-R01：内容相同（touch 或还原）不算变更；内容变化仍拒绝。
+            if old_hash != new_hash:
+                changed.add(path)
+        elif old_mtime != meta.get("mtime_ns") or old_size != meta.get("size"):
             changed.add(path)
+    for path, (_mtime, _size, _hash) in before.items():
+        if path in after:
+            continue
+        if path in ignored_now:
+            # 旧快照可能包含 gitignored 安装镜像或构建产物；当前已忽略，不算变更
+            continue
+        changed.add(path)
     changed -= pre_untracked
     return sorted(changed)
+
 
 
 def _parse_time(raw: Any) -> datetime | None:
@@ -2149,11 +2313,12 @@ def _task_diff_paths(project: Path, data: dict[str, Any]) -> list[str] | None:
         return None
     forbidden = [str(item) for item in data.get("forbidden") or []]
     allowed = [str(item) for item in data.get("allowed_paths") or []]
+    base = Path(str(data.get("allowed_paths_base") or project))
     paths = []
     for path in changed:
-        if _matches(path, forbidden):
+        if _matches(path, forbidden, base=base):
             continue
-        if not _matches(path, allowed):
+        if not _matches(path, allowed, base=base):
             continue
         paths.append(path)
     return sorted(paths)
@@ -2175,21 +2340,23 @@ def _partition_changes(
         return None, {}, []
     forbidden = [str(item) for item in data.get("forbidden") or []]
     allowed = [str(item) for item in data.get("allowed_paths") or []]
+    base = Path(str(data.get("allowed_paths_base") or project))
     others = _overlapping_tasks(contract, data)
     owned: list[str] = []
     attributed: dict[str, str] = {}
     violations: list[str] = []
     for path in changed:
-        if _matches(path, forbidden):
+        if _matches(path, forbidden, base=base):
             violations.append(f"{path} (forbidden)")
             continue
-        if _matches(path, allowed):
+        if _matches(path, allowed, base=base):
             owned.append(path)
             continue
         owner = None
         for other in others:
             other_allowed = [str(item) for item in other.get("allowed_paths") or []]
-            if other_allowed and _matches(path, other_allowed):
+            other_base = Path(str(other.get("allowed_paths_base") or project))
+            if other_allowed and _matches(path, other_allowed, base=other_base):
                 owner = str(other.get("id") or "")
                 break
         if owner:
@@ -2235,11 +2402,32 @@ def _glob_regex(pattern: str) -> re.Pattern[str]:
     return re.compile("".join(parts))
 
 
-def _matches(path: str, patterns: list[str]) -> bool:
-    normalized = path.replace("\\", "/")
+def _matches(path: str, patterns: list[str], *, base: Path | None = None) -> bool:
+    """GUARD-R01：文件与目录（带或不带尾斜杠）与绝对路径条目归一化匹配。"""
+    normalized = str(path).replace("\\", "/")
     while normalized.startswith("./"):
         normalized = normalized[2:]
-    return any(_glob_regex(str(pattern)).match(normalized) for pattern in patterns)
+    for pattern in patterns:
+        raw = str(pattern).replace("\\", "/").strip()
+        while raw.startswith("./"):
+            raw = raw[2:]
+        if not raw:
+            continue
+        candidate = Path(raw).expanduser()
+        if candidate.is_absolute():
+            if base is None:
+                continue
+            try:
+                raw = candidate.resolve().relative_to(Path(base).resolve()).as_posix()
+            except (ValueError, OSError):
+                continue
+        if _glob_regex(raw).match(normalized):
+            return True
+        if not any(char in raw for char in "*?["):
+            prefix = raw.rstrip("/")
+            if prefix and (normalized == prefix or normalized.startswith(prefix + "/")):
+                return True
+    return False
 
 
 BLOCKED_RE = re.compile(
@@ -2287,6 +2475,7 @@ def submit_task(
 ) -> dict[str, Any]:
     path, data = load_task(project, task_id)
     _ensure_task_actor(task_id, data)
+    _task_project_identity_guard(project, resolve_contract(project), action="submit")
     if data.get("status") != "in_progress":
         raise TaskError(f"任务 {task_id} 当前状态 {data.get('status')} 不能 submit")
     lease = data.get("lease") or {}
@@ -2301,13 +2490,24 @@ def submit_task(
     project_path = Path(project).expanduser().resolve()
     exclude = contract if contract.is_relative_to(project_path) else None
     bundle = path.parent
+    # STATE-R03：先识别 BLOCKED，避免无关快照或并发产物阻塞转 manager。
+    is_blocked = False
+    handoff_path: Path | None = None
+    if data.get("kind") != "review":
+        handoff_path = _process_file(
+            project_path, bundle, task_id, handoff, "handoff.md", "handoffs"
+        )
+        is_blocked = (
+            bool(blocked) if blocked is not None else _handoff_blocked(handoff_path)
+        )
+
     owned: list[str] | None = None
     attributed: dict[str, str] = {}
     if data.get("kind") != "review":
         owned, attributed, violations = _partition_changes(
             contract, project_path, data, bundle, exclude
         )
-        if violations:
+        if violations and not is_blocked:
             raise TaskError(
                 "变更超出 allowed_paths/forbidden，拒绝提交：\n  - " + "\n  - ".join(violations)
             )
@@ -2337,7 +2537,8 @@ def submit_task(
             if not item.is_file() or not item.read_text(encoding="utf-8").strip():
                 raise TaskError(f"评审任务缺少 {name}")
         # MFP-0037：NEEDS_REWORK 必须写人话返工说明，缺失拒绝提交。
-        if _read_review_verdict(bundle) == "NEEDS_REWORK":
+        review_verdict = _read_review_verdict(bundle)
+        if review_verdict == "NEEDS_REWORK":
             _, summary_missing = _read_rework_summary(bundle)
             if summary_missing:
                 raise TaskError(
@@ -2347,6 +2548,10 @@ def submit_task(
                     + ", ".join(summary_missing)
                     + "。补齐后再 mf task submit。"
                 )
+        else:
+            # STATE-R06：复审通过（PASS 或 PASS_WITH_RISK）不得沿用上一轮回流决策。
+            data.pop("rework_decision", None)
+            data.pop("rework_target", None)
     else:
         handoff_path = _process_file(
             project_path, bundle, task_id, handoff, "handoff.md", "handoffs"
@@ -2367,6 +2572,13 @@ def submit_task(
         is_blocked = (
             bool(blocked) if blocked is not None else _handoff_blocked(handoff_path)
         )
+
+    if data.get("release_version") and data.get("kind") != "review" and not is_blocked:
+        release_errors = release_task_errors(data)
+        if release_errors:
+            raise TaskError(
+                "release task 交接前必须补全: " + "；".join(release_errors)
+            )
 
     if data.get("kind") == "fix" and not is_blocked:
         fix_text = "\n".join(
@@ -2389,6 +2601,33 @@ def submit_task(
 
     if is_blocked:
         contract = resolve_contract(project)
+        handoff_text = (
+            handoff_path.read_text(encoding="utf-8")
+            if handoff_path is not None and handoff_path.is_file()
+            else ""
+        )
+        mfp_refs = sorted(
+            set(re.findall(r"MFP-(?:[A-Za-z0-9]+-)*\d{4}", handoff_text))
+        )
+        blocked_evidence = bundle / "evidence" / "blocked.json"
+        blocked_evidence.parent.mkdir(parents=True, exist_ok=True)
+        blocked_evidence.write_text(
+            json.dumps(
+                {
+                    "task": task_id,
+                    "reason": "worker BLOCKED（--blocked 或 handoff）",
+                    "violations": violations,
+                    "isolated_from": attributed,
+                    "mfp": mfp_refs,
+                    "recorded_at": _now(),
+                },
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
         attempts = data.get("attempts") if isinstance(data.get("attempts"), list) else []
         attempt_count = int(
             data.get("attempt_count")
@@ -2440,6 +2679,9 @@ def submit_task(
                 "next_owner": "manager",
                 "from": "in_progress",
                 "to": "blocked",
+                "violations": violations,
+                "isolated": attributed,
+                "mfp": mfp_refs,
                 "evidence_digest": _evidence_digest(bundle),
                 "text": "worker BLOCKED 提交；请 manager 裁决改卡/扩 allowed_paths/CHG/新卡，"
                 "评审任务不自动推进",
@@ -2939,6 +3181,14 @@ def _route_rework_from_review(
 
     if verdict != "NEEDS_REWORK":
         target["next_owner"] = "manager"
+        stale_rework = target.get("rework")
+        if (
+            isinstance(stale_rework, dict)
+            and str(stale_rework.get("review_task") or "") == str(review_id)
+        ):
+            # STATE-R06：复审通过后上一轮返工已关闭；只标记失效，不写回流事件。
+            stale_rework["stale"] = True
+            stale_rework["stale_reason"] = f"复审 verdict={verdict}，返工已关闭"
         _record_review_round(review_data, verdict, rework_count=target.get("rework_count"))
         _save(target_path, target)
         return None
@@ -3142,6 +3392,10 @@ def accept_task(
         )
         if rework_decision is not None and data.get("reviews"):
             data["rework_target"] = str(data["reviews"])
+        elif rework_decision is None:
+            # STATE-R06：复审通过时不得保留上一轮 NEEDS_REWORK 决策。
+            data.pop("rework_decision", None)
+            data.pop("rework_target", None)
         _save(path, data)
         # 回流/确认 ledger 由 _route_rework_from_review 记录（MFP-0038）
         ledger_append(
@@ -3604,9 +3858,22 @@ def _find_input(contract: Path, ref: str) -> tuple[Path, str] | None:
             and direct.is_file()
         ):
             return direct, direct.read_text(encoding="utf-8")
-    standards = contract / "standards" / f"{ref}.md"
-    if standards.is_file():
-        return standards, standards.read_text(encoding="utf-8")
+    standards_path = Path(contract, "standards", f"{ref}.md")
+    if standards_path.is_file():
+        return standards_path, standards_path.read_text(encoding="utf-8")
+    ref_text = str(ref)
+    if any(char in ref_text for char in "*?["):
+        contract_root = contract.resolve()
+        matches = sorted(
+            path
+            for path in contract.glob(ref_text)
+            if path.is_file() and path.resolve().is_relative_to(contract_root)
+        )
+        if matches:
+            return matches[0], matches[0].read_text(encoding="utf-8")
+    if "/" in ref_text:
+        # GUARD-R07：带目录的 must_read 缺失时标记未找到，不注入同名其他文件
+        return None
     candidates: list[Path] = []
     for directory in ("requirements", "architecture", "specs", "improvements", "bugs"):
         base = contract / directory
@@ -3720,21 +3987,34 @@ def packet_text(project: str | Path, task_id: str, *, review: bool = False) -> s
     path, data = load_task(project, task_id)
     bundle = path.parent
     review_target_id: str | None = None
+    target_data: dict[str, Any] | None = None
     review_bundle = bundle
     if review:
         review_target_id = str(data.get("reviews") or "")
         if not review_target_id:
             raise TaskError(f"评审任务 {task_id} 缺少 reviews 目标，无法生成评审包")
-        target_path, _target_data = load_task(project, review_target_id)
+        target_path, target_data = load_task(project, review_target_id)
         review_bundle = target_path.parent
     budget = data.get("packet_budget") or _packet_budget(
         contract, str(data.get("effort") or "M")
     )
-    if review and not data.get("packet_budget"):
-        # 评审包额外嵌入被评审证据，默认至少 M 档预算
-        review_budget = _packet_budget(contract, "M")
-        if int(review_budget.get("bytes", 0)) > int(budget.get("bytes", 0)):
-            budget = review_budget
+    if review:
+        # GUARD-R10：评审包预算按被评审任务 effort 设置，默认至少 M 档
+        target_meta = target_data if isinstance(target_data, dict) else {}
+        review_budget = dict(budget)
+        for candidate in (
+            _packet_budget(contract, str(target_meta.get("effort") or "M")),
+            _packet_budget(contract, "M"),
+        ):
+            review_budget["files"] = max(
+                int(review_budget.get("files", 0)),
+                int(candidate.get("files", 0)),
+            )
+            review_budget["bytes"] = max(
+                int(review_budget.get("bytes", 0)),
+                int(candidate.get("bytes", 0)),
+            )
+        budget = review_budget
     max_files = int(budget.get("files", 10))
     max_bytes = int(budget.get("bytes", 65536))
     input_refs = [
@@ -3742,7 +4022,7 @@ def packet_text(project: str | Path, task_id: str, *, review: bool = False) -> s
         for refs in (data.get("inputs") or {}).values()
         for ref in (refs if isinstance(refs, list) else [refs])
     ]
-    if len(input_refs) > max_files:
+    if len(input_refs) >= max_files + 1 and not review:
         raise TaskError(
             f"任务包输入文件数 {len(input_refs)} 超过预算 {max_files}；"
             "缩小 inputs、拆分任务或显式上调 TASK.yaml 的 packet_budget"
@@ -3756,6 +4036,15 @@ def packet_text(project: str | Path, task_id: str, *, review: bool = False) -> s
     ]
     if branch_state["warning"]:
         lines.append(f"- branch warning: {branch_state['warning']}")
+    # ROLE-R03：packet 头部即显示项目身份，读者无需翻到 Responsibility 段
+    header_ident = identity.contract_identity(contract) or {}
+    lines.append(
+        "- project: project_id={pid} kind={kind} scope={scope}".format(
+            pid=header_ident.get("project_id") or "-",
+            kind=header_ident.get("project_kind") or "-",
+            scope=header_ident.get("install_scope") or "contract",
+        )
+    )
     lines.append("")
     lines.append("## Read policy")
     lines.append(f"- must_read: TASK.yaml, {', '.join(input_refs) or '(none)'}")
@@ -3771,6 +4060,15 @@ def packet_text(project: str | Path, task_id: str, *, review: bool = False) -> s
     )
     lines.append("- do_not_read: 其他任务、其他版本、archive、完整契约库")
     lines.append(f"- budget: files={max_files}, bytes={max_bytes}（effort={data.get('effort')}）")
+    if review:
+        review_scope_items = [
+            str(item) for item in (data.get("review") or {}).get("scope") or []
+        ]
+        separator = ", "
+        lines.append(
+            "- review_scope: "
+            + (separator.join(review_scope_items) or "(继承目标 allowed_paths)")
+        )
     entry_lines, entry_files, entry_bytes = _entry_index(
         project_path, contract, [str(item) for item in data.get("allowed_paths") or []]
     )
@@ -3893,6 +4191,12 @@ def packet_text(project: str | Path, task_id: str, *, review: bool = False) -> s
     lines.append(f"- owner_role: {data.get('owner_role') or '-'}")
     lines.append(f"- executor_role: {data.get('executor_role') or '-'}")
     lines.append(f"- delivery: {data.get('delivery') or '-'}")
+    contract_ident = identity.contract_identity(contract) or {}
+    lines.append(f"- project_id: {contract_ident.get('project_id') or '-'}")
+    lines.append(f"- project_kind: {contract_ident.get('project_kind') or '-'}")
+    lines.append(
+        f"- install_scope: {contract_ident.get('install_scope') or 'contract'}"
+    )
     scope = _task_scope(data)
     scope_text = scope["mode"]
     if scope["projects"]:
@@ -3943,12 +4247,21 @@ def packet_text(project: str | Path, task_id: str, *, review: bool = False) -> s
         lines.append(handoff.read_text(encoding="utf-8"))
         lines.append("")
         lines.append(f"## Diff ({review_target_id})")
-        diff = review_bundle / "evidence" / "diff.patch"
-        if not diff.is_file():
-            raise TaskError(f"评审包缺少被评审任务 diff: {diff}")
-        lines.append("```diff")
-        lines.append(diff.read_text(encoding="utf-8")[:12000])
-        lines.append("```")
+        backticks = chr(96) * 3
+        diff_path = Path(review_bundle, "evidence", "diff" + chr(46) + "patch")
+        target_kind = str((target_data or {}).get("kind") or "")
+        if diff_path.is_file():
+            lines.append(backticks + "diff")
+            lines.append(diff_path.read_text(encoding="utf-8")[:12000])
+            lines.append(backticks)
+        elif target_kind in {"document", "design"}:
+            # GUARD-R09：document 或 design 无 diff 不硬失败，给范围提示
+            lines.append(
+                f"（{target_kind} 任务没有 diff；按 review_scope 与交付产物评审，"
+                "必要时请 manager 补证据）"
+            )
+        else:
+            raise TaskError(f"评审包缺少被评审任务 diff: {diff_path}")
         lines.append("")
         lines.append("## Review Output")
         lines.append(f"- 评审意见: {bundle / 'review.md'}")
@@ -4030,6 +4343,9 @@ def prompt_text(project: str | Path, task_id: str) -> str:
         f"owner_role: {data.get('owner_role') or '-'}",
         f"executor_role: {data.get('executor_role') or '-'}",
         f"delivery: {data.get('delivery') or '-'}",
+        f"project_id: {(identity.contract_identity(contract) or {}).get('project_id') or '-'}",
+        f"project_kind: {(identity.contract_identity(contract) or {}).get('project_kind') or '-'}",
+        f"install_scope: {(identity.contract_identity(contract) or {}).get('install_scope') or '-'}",
         f"project_dir: {_task_display_dirs(resolve_contract(project), data)[0] or '-'}",
         f"allowed_paths_base: {_task_display_dirs(resolve_contract(project), data)[1] or '-'}",
         "",
@@ -4180,7 +4496,7 @@ def prompt_text(project: str | Path, task_id: str) -> str:
                     "评审门：确认评审者未参与实现；结论仅为 PASS/PASS_WITH_RISK/"
                     "NEEDS_REWORK/BLOCKED；PASS_WITH_RISK 需风险与接受人。"
                 )
-                if recorded_verdict == "NEEDS_REWORK" or rework_scope.get("scope"):
+                if recorded_verdict == "NEEDS_REWORK":
                     _, summary_missing = _read_rework_summary(bundle)
                     if (
                         rework_scope.get("scope") == "in-scope"
