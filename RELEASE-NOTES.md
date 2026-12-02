@@ -85,6 +85,18 @@
   `mf install claude --agent maintainer --project-dir <root>`，安装位置
   `<root>/.meta-flow/maintainer`，不会写入项目根 manager CLAUDE/settings。
 
+### 1.3.0 升级指导（1.2.3 → 1.3.0）
+
+完整步骤与命令见 contract `release/UPGRADE-1.3.0.md`。升级时注意三个已知缺口（MFP-0111）：
+
+- 子项目 worker 的 `reviewer.md` 不随 `mf upgrade` 升级：用
+  `mf install worker --project-dir <子项目> --delivery <id> --workspace-root <root> --contract-dir <contract> --force` 补齐。
+- `workspace.yaml` 缺 `project_kind` 时 `mf upgrade`/`attach`/`sync` 不回填：手工补
+  `project_kind: meta-flow`（生产项目写 `production`），再 `mf doctor --path`。
+- 不要对 `.meta-flow/maintainer` 执行 `mf upgrade`（会渲染成 worker CLAUDE）：用
+  `mf install claude --agent maintainer --project-dir <root>/.meta-flow/maintainer --workspace-root <root> --contract-dir <contract> --force`。
+- 完成后三个安装点 `mf upgrade --dry-run` 应为 0 mutation；`mf doctor`/`mf skill validate` 通过。
+
 ### Evidence
 
 - L1/L2：5 SP verified（VR-0001/VR-0002/VR-0003/VR-0004；SP-05 由 manager
