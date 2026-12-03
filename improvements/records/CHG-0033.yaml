@@ -1,0 +1,19 @@
+id: CHG-0033
+kind: change
+title: 已接入项目的 maintainer-standalone 安装入口与文档缺失（MFP-0072 A4 跟进）
+status: open
+source_mfp: MFP-0133
+source_project: meta-flow
+acceptance:
+- 'A1: USER-MANUAL/README/RELEASE-NOTES 明确两种 maintainer 安装方案（项目根 agent vs `<root>/.meta-flow/maintainer`
+  standalone）及选择条件，并给出已接入项目的确切 standalone 命令（含 --workspace-root/--contract-dir）。'
+- 'A2: 在已接入项目根执行 `mf install claude --agent maintainer` 时，CLI 输出说明 maintainer agent
+  已追加、项目根默认 agent 仍为 manager，并提示 standalone 安装入口；不得只打印“已安装 manager”。'
+- 'A3: 未接入项目（无 .meta-flow/workspace.yaml）保持现有 ROLE-R07 自动落位 `<root>/.meta-flow/maintainer`
+  行为不变，有回归测试覆盖。'
+- 'A4: 用户仅按文档即可完成 standalone 安装并在该目录启动后 `mf role` 得到 maintainer，无需猜测或手改配置。'
+created_at: '2026-12-03T06:43:15.688727+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null
