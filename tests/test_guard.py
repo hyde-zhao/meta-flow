@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import subprocess
 
 import pytest
+import yaml
 
-from meta_flow import context, guard, knowledge, state
+from meta_flow import context, guard, knowledge, roles, state
 from meta_flow.global_store import bootstrap
 from meta_flow.install import install_root, uninstall_claude
 from meta_flow.task import create_task, start_task
@@ -1004,3 +1006,161 @@ def test_unknown_read_path_fail_closed(env, monkeypatch):
     command = "sh -c " + chr(34) + "cat " + str(outside) + chr(34)
     denied = guard.pretool_decision(_bash_payload(command, sub))
     assert denied is not None
+
+
+# --- MFP-0113：授权发布 tag push（N1/N3/N4/N7）与 N5 解析回归 ---
+
+
+def _init_push_repo(path):
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "init", "-b", "main", str(path)], check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "-C", str(path), "config", "user.email", "test@example.com"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(path), "config", "user.name", "Test"],
+        check=True,
+        capture_output=True,
+    )
+    (path / "README.md").write_text("# repo\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(path), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(path), "commit", "-m", "init"],
+        check=True,
+        capture_output=True,
+    )
+
+
+def _make_release_tag(path, version, *, annotated=True):
+    args = ["git", "-C", str(path), "tag"]
+    if annotated:
+        args += ["-a", f"v{version}", "-m", f"Release {version}"]
+    else:
+        args += [f"v{version}"]
+    subprocess.run(args, check=True, capture_output=True)
+
+
+def _write_release_manifest(
+    contract, version, *, status="frozen", project_version=None
+):
+    path = contract / "release" / f"RELEASE-{version}.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "schema": 2,
+                "project_version": project_version or version,
+                "roadmap": "R3",
+                "status": status,
+                "frozen_at": "2026-12-03T00:00:00+00:00",
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _push_reason(command, cwd):
+    decision = guard.pretool_decision(_bash_payload(command, cwd))
+    assert decision is not None, command
+    assert decision["hookSpecificOutput"]["permissionDecision"] == "deny"
+    return decision["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+def test_push_release_tag_requires_authorization(env, monkeypatch):
+    """N1：未授权（worker/无授权 maintainer）推送 release tag 一律 deny。"""
+    _root, contract, sub = env
+    _init_push_repo(sub)
+    _make_release_tag(sub, "1.3.2")
+    _write_release_manifest(contract, "1.3.2")
+
+    monkeypatch.setenv("MF_ROLE", "worker")
+    assert "授权" in _push_reason("git push origin v1.3.2", sub)
+
+    monkeypatch.setenv("MF_ROLE", "maintainer")
+    assert "授权" in _push_reason("git push origin v1.3.2", sub)
+
+    # 用户显式授权后，与 manifest 匹配的 annotated tag 放行。
+    roles.authorize_external("git push", "T024 发布 tag 授权", cwd=sub, tty=True)
+    assert guard.pretool_decision(_bash_payload("git push origin v1.3.2", sub)) is None
+    assert (
+        guard.pretool_decision(
+            _bash_payload("git push origin refs/tags/v1.3.2", sub)
+        )
+        is None
+    )
+    # 授权 + 重定向/管道：tag 放行与 MFP-0114 解析一致。
+    assert (
+        guard.pretool_decision(
+            _bash_payload("git push origin v1.3.2 2>&1 | tail -5", sub)
+        )
+        is None
+    )
+    assert guard.pretool_decision(_bash_payload("git push origin main 2>&1 | tail -5", sub)) is None
+
+
+def test_push_release_tag_manifest_and_annotated_requirement(env, monkeypatch):
+    """N1：授权后仍要求 manifest 匹配且为 annotated tag，否则 deny。"""
+    _root, contract, sub = env
+    _init_push_repo(sub)
+    _make_release_tag(sub, "1.3.2")
+    monkeypatch.setenv("MF_ROLE", "maintainer")
+    roles.authorize_external("git push", "T024 发布 tag 授权", cwd=sub, tty=True)
+
+    # manifest 缺失
+    assert "manifest" in _push_reason("git push origin v1.3.2", sub)
+    # manifest 版本不匹配
+    _write_release_manifest(contract, "1.3.2", project_version="1.3.1")
+    assert "不匹配" in _push_reason("git push origin v1.3.2", sub)
+    # manifest 状态不允许发布
+    _write_release_manifest(contract, "1.3.2", status="draft")
+    assert "状态" in _push_reason("git push origin v1.3.2", sub)
+
+    # manifest 匹配后，轻量 tag 仍拒绝，annotated tag 放行。
+    _write_release_manifest(contract, "1.3.2")
+    subprocess.run(
+        ["git", "-C", str(sub), "tag", "-d", "v1.3.2"], check=True, capture_output=True
+    )
+    _make_release_tag(sub, "1.3.2", annotated=False)
+    assert "annotated" in _push_reason("git push origin v1.3.2", sub)
+    subprocess.run(
+        ["git", "-C", str(sub), "tag", "-d", "v1.3.2"], check=True, capture_output=True
+    )
+    _make_release_tag(sub, "1.3.2")
+    assert guard.pretool_decision(_bash_payload("git push origin v1.3.2", sub)) is None
+
+    # 授权不覆盖其它 tag 名称。
+    assert "不是当前分支" in _push_reason("git push origin v9.9.9", sub)
+
+
+def test_push_tag_delete_and_bulk_flags_denied(env, monkeypatch):
+    """N3：授权后 tag 删除/--all/--mirror/--tags/--follow-tags 仍 deny。"""
+    _root, contract, sub = env
+    _init_push_repo(sub)
+    _make_release_tag(sub, "1.3.2")
+    _write_release_manifest(contract, "1.3.2")
+    monkeypatch.setenv("MF_ROLE", "maintainer")
+    roles.authorize_external("git push", "T024 发布 tag 授权", cwd=sub, tty=True)
+
+    assert "删除" in _push_reason("git push origin :refs/tags/v1.3.2", sub)
+    assert "删除" in _push_reason("git push --delete origin v1.3.2", sub)
+    assert "全量" in _push_reason("git push --all", sub)
+    assert "镜像" in _push_reason("git push --mirror", sub)
+    assert "标签" in _push_reason("git push --tags", sub)
+    assert "标签" in _push_reason("git push --follow-tags", sub)
+
+
+def test_push_other_branch_and_dynamic_ref_denied(env, monkeypatch):
+    """N4/N7：授权不放大普通分支限制；动态 ref 仍 fail-closed。"""
+    _root, _contract, sub = env
+    _init_push_repo(sub)
+    monkeypatch.setenv("MF_ROLE", "maintainer")
+    roles.authorize_external("git push", "T024 发布 tag 授权", cwd=sub, tty=True)
+
+    assert "不是当前分支" in _push_reason("git push origin feature-x", sub)
+    assert "动态" in _push_reason("git push origin $(cat ref.txt)", sub)

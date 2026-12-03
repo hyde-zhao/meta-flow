@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import subprocess
 import tomllib
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -780,16 +781,408 @@ def _manifest_meta_checks(
     return checks
 
 
+PREFLIGHT_SCHEMA = 1
+PREFLIGHT_TTL = timedelta(hours=24)
+
+
+def _workspace_root_for_preflight(contract: Path) -> Path | None:
+    from .workspace import find_workspace_root
+
+    root = find_workspace_root(contract)
+    if root is not None:
+        return root
+    if (contract / "workspace" / "mf.workspace.yaml").is_file():
+        return contract.parent
+    return None
+
+
+def preflight_record_path(contract: str | Path, version: str) -> Path | None:
+    """preflight 记录路径（workspace 本地 .meta-flow，不污染 contract）。"""
+    contract_path = Path(contract).expanduser().resolve()
+    root = _workspace_root_for_preflight(contract_path)
+    if root is None:
+        return None
+    return root / ".meta-flow" / "release-preflight" / f"{version}.yaml"
+
+
+def _release_manifest_digest(contract: Path, version: str) -> str | None:
+    path = contract / "release" / f"RELEASE-{version}.yaml"
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _preflight_gate_error(contract: Path, version: str) -> str | None:
+    """发布前 preflight 门禁（MFP-0118 INV-4/N7）：缺失/失败/过期/漂移均拒绝。"""
+    from . import __version__
+
+    path = preflight_record_path(contract, version)
+    if path is None:
+        return "未找到 workspace 根，无法校验 preflight 记录；先接入 workspace 并运行 mf upgrade"
+    if not path.is_file():
+        return (
+            f"发布前必须运行 mf release preflight --version {version} "
+            f'--source-dir <交付库>（记录缺失: {path}）'
+        )
+    data = _load_yaml(path)
+    if not data:
+        return f"preflight 记录无法解析: {path}"
+    if str(data.get("version") or "") != version:
+        return "preflight 记录版本与校验版本不一致"
+    if not data.get("ok"):
+        return "preflight 存在失败记录；修复后重新运行 mf release preflight"
+    if str(data.get("tool_version") or "") != __version__:
+        return (
+            f"preflight 记录 tool_version={data.get('tool_version') or '缺失'} "
+            f"与当前 mf {__version__} 不一致；重新运行 mf release preflight"
+        )
+    expires = str(data.get("expires_at") or "")
+    try:
+        deadline = datetime.fromisoformat(expires)
+    except ValueError:
+        return f"preflight 记录缺少有效 expires_at: {expires or '-'}"
+    if deadline.tzinfo is None:
+        deadline = deadline.replace(tzinfo=UTC)
+    if deadline <= datetime.now(UTC):
+        return "preflight 记录已过期；重新运行 mf release preflight"
+    current_digest = _release_manifest_digest(contract, version)
+    if current_digest is not None and str(
+        data.get("manifest_digest") or ""
+    ) != current_digest:
+        return "release manifest 在 preflight 之后变更；重新运行 mf release preflight"
+    return None
+
+
+def release_preflight(
+    project: str | Path,
+    *,
+    version: str,
+    role: str,
+    source_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """发布/升级 preflight（MFP-0118 A1）：固定清单 fail-closed。
+
+    一次检查角色、外部动作授权、全局模板版本、workspace/子项目 install
+    版本与 upgrade dry-run、doctor、skill validate、发布版本单源与 push
+    guard；任一失败记录 ok=False，CLI 非零退出并给出可执行修复命令。
+    ``require_preflight`` 的 freeze/check 门禁读取本记录。
+    """
+    from . import __version__, global_store
+    from . import guard as guard_mod
+    from .install import load_install_manifest, upgrade_project
+    from .workspace import (
+        doctor as workspace_doctor,
+    )
+    from .workspace import (
+        doctor_global,
+        registered_subprojects,
+    )
+
+    contract = resolve_contract(project)
+    version = str(version or "")
+    if VERSION_RE.fullmatch(version) is None:
+        raise VerifyError(f"版本必须形如 x.y.z[-pre]: {version}")
+    checks: list[dict[str, Any]] = []
+    errors: list[str] = []
+    fixes: list[str] = []
+
+    def add(
+        name: str,
+        ok: bool,
+        detail: str = "",
+        fix: str | None = None,
+        *,
+        skipped: bool = False,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        item: dict[str, Any] = {
+            "name": name,
+            "ok": bool(ok),
+            "detail": detail,
+            "skipped": skipped,
+        }
+        if fix:
+            item["fix"] = fix
+        if extra:
+            item["extra"] = extra
+        checks.append(item)
+        if not ok and not skipped:
+            errors.append(f"{name}: {detail}" if detail else name)
+            if fix:
+                fixes.append(fix)
+
+    workspace_root = _workspace_root_for_preflight(contract)
+    add(
+        "role",
+        role == "maintainer",
+        f"当前角色 {role}",
+        '在用户终端运行 mf role --as maintainer --reason "发布" 后重新执行 mf release preflight',
+    )
+
+    required_actions = ("release", "git push", "git tag")
+    if workspace_root is None:
+        add(
+            "external_authorization",
+            False,
+            "未找到 workspace 根，无法读取外部动作授权",
+            "在 workspace 根运行 mf upgrade 或 mf workspace attach 后重试",
+        )
+    else:
+        missing = [
+            action
+            for action in required_actions
+            if not guard_mod._external_authorization_valid(workspace_root, action)
+        ]
+        add(
+            "external_authorization",
+            not missing,
+            "已具备 release/git push/git tag 用户授权"
+            if not missing
+            else "缺少外部动作授权: " + ", ".join(missing),
+            '在用户终端运行 mf maintainer authorize-external --action "<动作>" '
+            '--reason "发布"（release/git push/git tag 各一次，短时有效）',
+        )
+
+    global_errors: list[str] = []
+    try:
+        global_errors.extend(doctor_global())
+    except Exception as exc:  # noqa: BLE001 - preflight 汇总所有失败项
+        global_errors.append(f"全局 doctor 失败: {exc}")
+    try:
+        global_errors.extend(global_store.template_drift_warnings())
+    except Exception as exc:  # noqa: BLE001
+        global_errors.append(f"全局模板漂移检测失败: {exc}")
+    add(
+        "global_templates",
+        not global_errors,
+        "; ".join(global_errors) or "全局工具/agents/CLAUDE 模板与当前版本一致",
+        "先 mf dev install --yes 刷新全局工具，再 mf bootstrap --force 刷新 "
+        "全局 agents/CLAUDE 模板（旧的全局模板会被刷新前备份为 .bak）",
+    )
+
+    upgrade_errors: list[str] = []
+    upgrade_fixes: list[str] = []
+    try:
+        current_template = str(
+            global_store.load_manifest().get("template_version") or ""
+        )
+    except Exception:  # noqa: BLE001
+        current_template = ""
+    if workspace_root is None:
+        upgrade_errors.append("未找到 workspace 根")
+        upgrade_fixes.append("在 workspace 根运行 mf upgrade")
+    else:
+        targets: list[tuple[str, Path]] = [("根安装", workspace_root)]
+        contract_install = contract / ".meta-flow" / "install.yaml"
+        if contract_install.is_file():
+            targets.append(("contract 安装", contract))
+        try:
+            subprojects = registered_subprojects(contract)
+        except Exception:  # noqa: BLE001
+            subprojects = []
+        targets.extend(
+            (f"子项目 {item.get('id')}", Path(item["path"]))
+            for item in subprojects
+        )
+        for label, target in targets:
+            install_path = target / ".meta-flow" / "install.yaml"
+            if not install_path.is_file():
+                upgrade_errors.append(f"{label} 缺少安装记录: {install_path}")
+                upgrade_fixes.append(f"mf upgrade --project-dir {target}")
+                continue
+            try:
+                data = load_install_manifest(target)
+            except Exception as exc:  # noqa: BLE001
+                upgrade_errors.append(f"{label} 安装记录无法读取: {exc}")
+                upgrade_fixes.append(f"mf upgrade --project-dir {target}")
+                continue
+            tool_version = str(data.get("tool_version") or "")
+            template_version = str(data.get("template_version") or "")
+            stale = False
+            if tool_version != __version__:
+                upgrade_errors.append(
+                    f"{label} tool_version={tool_version or '缺失'} "
+                    f"≠ 当前 mf {__version__}"
+                )
+                stale = True
+            if current_template and template_version != current_template:
+                upgrade_errors.append(
+                    f"{label} template_version={template_version or '缺失'} "
+                    f"≠ 全局 {current_template}"
+                )
+                stale = True
+            try:
+                plan = upgrade_project(target, dry_run=True)
+                mutations = int((plan.get("plan") or {}).get("mutations") or 0)
+            except Exception as exc:  # noqa: BLE001
+                upgrade_errors.append(f"{label} upgrade --dry-run 失败: {exc}")
+                stale = True
+                mutations = 0
+            if mutations:
+                upgrade_errors.append(
+                    f"{label} upgrade --dry-run mutations={mutations}（安装镜像未同步）"
+                )
+                stale = True
+            if stale:
+                upgrade_fixes.append(f"mf upgrade --project-dir {target}")
+    add(
+        "workspace_upgrade",
+        not upgrade_errors,
+        "; ".join(upgrade_errors)
+        or "workspace/子项目 install 版本与当前工具一致，upgrade dry-run 无变更",
+        "；".join(dict.fromkeys(upgrade_fixes)) or None,
+    )
+
+    doctor_errors: list[str] = []
+    if workspace_root is None:
+        doctor_errors = ["未找到 workspace 根"]
+    else:
+        try:
+            doctor_errors = workspace_doctor(workspace_root)
+        except Exception as exc:  # noqa: BLE001
+            doctor_errors = [f"mf doctor 失败: {exc}"]
+    add(
+        "doctor",
+        not doctor_errors,
+        "; ".join(doctor_errors) or "mf doctor 通过",
+        f"修复后运行 mf doctor --path {workspace_root or project}"
+        "（安装镜像问题先 mf upgrade）",
+    )
+
+    skill_errors: list[str] = []
+    try:
+        from . import skills as skills_mod
+
+        results = skills_mod.validate_skills(workspace_root or contract)
+        skill_errors = [
+            f"{item['name']}: " + "；".join(item["errors"])
+            for item in results
+            if item["errors"]
+        ]
+    except Exception as exc:  # noqa: BLE001
+        skill_errors = [f"skill validate 失败: {exc}"]
+    add(
+        "skill_validate",
+        not skill_errors,
+        "; ".join(skill_errors) or "mf skill validate 通过",
+        "修正 skill front matter/章节后运行 "
+        f"mf skill validate --project-dir {workspace_root or contract}",
+    )
+
+    source: Path | None = None
+    consistency_errors: list[str] = []
+    try:
+        source = _resolve_source_dir(source_dir, contract)
+    except VerifyError as exc:
+        consistency_errors.append(str(exc))
+    if source is None and not consistency_errors:
+        consistency_errors.append(
+            "找不到交付源码目录（用 --source-dir 指定 pyproject/delivery.yaml 所在目录）"
+        )
+    if source is not None:
+        try:
+            consistent = release_check(
+                contract, version=version, source_dir=source
+            )
+            consistency_errors.extend(consistent.get("errors") or [])
+        except VerifyError as exc:
+            consistency_errors.append(str(exc))
+    add(
+        "release_consistency",
+        not consistency_errors,
+        "; ".join(consistency_errors) or "版本单源与发布清单一致",
+        "同步 pyproject/源码版本/RELEASE-NOTES/delivery.yaml 后运行 "
+        f"mf release check --version {version} --source-dir <交付库>",
+    )
+
+    if source is None:
+        add(
+            "push_guard",
+            False,
+            "缺少交付源码目录，无法验证 push guard",
+            "用 --source-dir 指向交付库后重试",
+        )
+    else:
+        try:
+            probe = guard_mod.release_preflight_push_probe(
+                contract,
+                version,
+                role=role,
+                source_dir=source,
+                workspace_root=workspace_root,
+            )
+            probe_errors = list(probe.get("errors") or [])
+            add(
+                "push_guard",
+                not probe_errors,
+                "; ".join(probe_errors)
+                or "授权管道 push 可放行；未授权/非法 push 被拒绝",
+                '在用户终端运行 mf maintainer authorize-external --action "git push" '
+                '--reason "发布"；创建 annotated tag 后重试：'
+                f'git tag -a v{version} -m "Release {version}"',
+                extra={
+                    "checks": probe.get("checks") or [],
+                    "repo": probe.get("repo"),
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            add(
+                "push_guard",
+                False,
+                f"push guard 探针失败: {exc}",
+                "检查交付库 git 状态（main 分支、annotated tag）后重试",
+            )
+
+    checked_at = _now()
+    try:
+        template_version = str(
+            global_store.load_manifest().get("template_version") or ""
+        )
+    except Exception:  # noqa: BLE001
+        template_version = ""
+    record = {
+        "schema": PREFLIGHT_SCHEMA,
+        "version": version,
+        "ok": not errors,
+        "role": role,
+        "checked_at": checked_at,
+        "expires_at": (datetime.now(UTC) + PREFLIGHT_TTL).isoformat(),
+        "tool_version": __version__,
+        "template_version": template_version,
+        "workspace_root": str(workspace_root) if workspace_root else None,
+        "source_dir": str(source) if source else None,
+        "manifest_digest": _release_manifest_digest(contract, version),
+        "checks": checks,
+        "errors": errors,
+        "fixes": list(dict.fromkeys(fixes)),
+    }
+    record_path = preflight_record_path(contract, version)
+    if record_path is not None:
+        record_path.parent.mkdir(parents=True, exist_ok=True)
+        record_path.write_text(
+            yaml.safe_dump(record, sort_keys=False, allow_unicode=True),
+            encoding="utf-8",
+        )
+    return {
+        **record,
+        "record": str(record_path) if record_path is not None else None,
+    }
+
+
 def release_check(
     project: str | Path,
     *,
     version: str | None = None,
     source_dir: str | Path | None = None,
     require_tag: bool = False,
+    require_preflight: bool = False,
 ) -> dict[str, Any]:
     """发布一致性校验：发布清单 + 交付库版本单源（MFP-0028）。
 
     任一处不一致时 ok=False，调用方必须非零退出；不得静默沿用旧版本号。
+    ``require_preflight=True``（CLI 默认）时还要求该版本存在未过期、未失败且
+    与当前 manifest/tool 版本匹配的 preflight 记录（MFP-0118 INV-4）。
     """
     contract = resolve_contract(project)
     state = read_current(contract)
@@ -818,6 +1211,21 @@ def release_check(
             errors.append(f"{item['name']}：{item['detail']}")
         else:
             errors.append(f"{item['name']}：期望 {item['expected']}，实际 {item.get('actual')}")
+    if require_preflight:
+        gate_error = _preflight_gate_error(contract, version)
+        checks.append(
+            {
+                "name": "release_preflight",
+                "path": None,
+                "expected": "preflight ok",
+                "actual": "ok" if gate_error is None else "缺失/失败",
+                "ok": gate_error is None,
+                "skipped": False,
+                "detail": gate_error or "",
+            }
+        )
+        if gate_error is not None:
+            errors.append(f"release_preflight：{gate_error}")
     return {
         "version": version,
         "ok": not errors,
@@ -917,6 +1325,7 @@ def release_freeze(
     approved_by: str | None = None,
     source_dir: str | Path | None = None,
     task: str | None = None,
+    require_preflight: bool = False,
 ) -> dict[str, Any]:
     contract = resolve_contract(project)
     state = read_current(contract)
@@ -931,6 +1340,17 @@ def release_freeze(
     version_match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?", str(version))
     if version_match is None:
         raise VerifyError(f"版本必须形如 x.y.z[-pre]: {version}")
+    if require_preflight:
+        # MFP-0118 N7：已存在失败 preflight 记录时禁止继续冻结；
+        # 无记录时允许（正常顺序为 freeze -> preflight -> check/发布）。
+        record_file = preflight_record_path(contract, str(version))
+        record_data = _load_yaml(record_file) if record_file is not None else {}
+        if record_data and not record_data.get("ok"):
+            raise VerifyError(
+                f"版本 {version} 存在失败的发布 preflight 记录；"
+                f"先修复 preflight 输出项并重新运行 "
+                f"mf release preflight --version {version}，再冻结"
+            )
     version_major = int(version_match.group(1))
     version_minor = int(version_match.group(2))
     version_patch = int(version_match.group(3))

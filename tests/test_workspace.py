@@ -36,6 +36,64 @@ def ws(tmp_path, monkeypatch):
     return {"home": home, "root": root, "contract": root / "demo-app-contract"}
 
 
+def test_upgrade_backfills_workspace_project_kind(ws):
+    """N5：workspace.yaml 缺 project_kind 时 upgrade 回填，doctor 不再 warning。"""
+    from meta_flow.install import upgrade_project
+    from meta_flow.workspace import doctor_warnings
+
+    root = ws["root"]
+    local = root / ".meta-flow" / "workspace.yaml"
+    data = yaml.safe_load(local.read_text(encoding="utf-8"))
+    expected_kind = data.pop("project_kind")
+    assert expected_kind
+    local.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    assert any("缺少 project_kind" in item for item in doctor_warnings(root))
+
+    plan = upgrade_project(root, dry_run=True)["plan"]
+    assert plan["workspace"]["action"] == "update"
+    assert plan["workspace"]["fields"]["project_kind"] == expected_kind
+    assert "project_kind" not in yaml.safe_load(
+        local.read_text(encoding="utf-8")
+    )  # dry-run 不写文件
+
+    upgrade_project(root)
+    restored = yaml.safe_load(local.read_text(encoding="utf-8"))
+    assert restored["project_kind"] == expected_kind
+    assert not any("缺少 project_kind" in item for item in doctor_warnings(root))
+    assert doctor(root) == []
+
+
+def test_upgrade_backfills_workspace_kind_without_contract_dir(ws):
+    """S3：install.yaml 缺 contract_dir 时仍用 project 兜底完成身份回填。"""
+    from meta_flow.install import upgrade_project
+    from meta_flow.workspace import doctor_warnings
+
+    root = ws["root"]
+    local = root / ".meta-flow" / "workspace.yaml"
+    data = yaml.safe_load(local.read_text(encoding="utf-8"))
+    expected_kind = data["project_kind"]
+    data.pop("project_kind")
+    local.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    manifest_path = root / ".meta-flow" / "install.yaml"
+    manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    manifest.pop("contract_dir", None)
+    manifest_path.write_text(
+        yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+
+    upgrade_project(root)
+
+    restored = yaml.safe_load(local.read_text(encoding="utf-8"))
+    assert restored["project_kind"] == expected_kind
+    assert not any("缺少 project_kind" in item for item in doctor_warnings(root))
+
+
+
 def test_workspace_layout(ws):
     root = ws["root"]
     contract = ws["contract"]

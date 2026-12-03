@@ -2,7 +2,274 @@
 
 from __future__ import annotations
 
-from meta_flow import templates
+import json
+
+import pytest
+import yaml
+
+from meta_flow import template_sync, templates
+from meta_flow.cli import main
+from meta_flow.global_store import bootstrap, template_drift_warnings
+
+
+@pytest.fixture()
+def mf_env(tmp_path, monkeypatch):
+    home = tmp_path / "global"
+    monkeypatch.setenv("META_FLOW_HOME", str(home))
+    bootstrap()
+    return {"home": home, "tmp": tmp_path}
+
+
+def test_upgrade_refreshes_untouched_global_agents_and_claude(mf_env, monkeypatch):
+    """N1：未定制的旧版 agents/CLAUDE 在版本升级后更新，并保留 .bak。"""
+    home = mf_env["home"]
+    new_agent = templates.AGENT_WORKER
+    new_claude = templates.WORKER_CLAUDE
+    monkeypatch.setattr(templates, "AGENT_WORKER", "旧版 worker agent\n")
+    monkeypatch.setattr(templates, "WORKER_CLAUDE", "旧版 worker CLAUDE\n")
+    bootstrap()
+    assert (home / "agents" / "worker.md").read_text(encoding="utf-8") == "旧版 worker agent\n"
+    assert (
+        home / "templates" / "CLAUDE.worker.md"
+    ).read_text(encoding="utf-8") == "旧版 worker CLAUDE\n"
+
+    monkeypatch.setattr(templates, "AGENT_WORKER", new_agent)
+    monkeypatch.setattr(templates, "WORKER_CLAUDE", new_claude)
+    bootstrap()
+
+    assert (home / "agents" / "worker.md").read_text(encoding="utf-8") == new_agent
+    assert (
+        home / "agents" / "worker.md.bak"
+    ).read_text(encoding="utf-8") == "旧版 worker agent\n"
+    assert (home / "templates" / "CLAUDE.worker.md").read_text(
+        encoding="utf-8"
+    ) == new_claude
+    assert (
+        home / "templates" / "CLAUDE.worker.md.bak"
+    ).read_text(encoding="utf-8") == "旧版 worker CLAUDE\n"
+
+
+def test_legacy_version_upgrade_refreshes_templates_with_backup(mf_env):
+    """N1：旧版本（无模板状态）升级时自动刷新受管模板并写 .bak。"""
+    home = mf_env["home"]
+    (home / "agents" / "worker.md").write_text("1.2.3 worker\n", encoding="utf-8")
+    (home / "templates" / "CLAUDE.worker.md").write_text(
+        "1.2.3 worker claude\n", encoding="utf-8"
+    )
+    manifest_path = home / "manifest.yaml"
+    manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    manifest["tool_version"] = "1.2.3"
+    manifest_path.write_text(
+        yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+    (home / template_sync.STATE_FILE).unlink()
+
+    plan: dict = {}
+    bootstrap(plan_out=plan)
+
+    assert (home / "agents" / "worker.md").read_text(
+        encoding="utf-8"
+    ) == templates.AGENT_WORKER
+    assert (
+        home / "agents" / "worker.md.bak"
+    ).read_text(encoding="utf-8") == "1.2.3 worker\n"
+    assert (home / "templates" / "CLAUDE.worker.md").read_text(
+        encoding="utf-8"
+    ) == templates.WORKER_CLAUDE
+    assert (
+        home / "templates" / "CLAUDE.worker.md.bak"
+    ).read_text(encoding="utf-8") == "1.2.3 worker claude\n"
+    assert "worker.md" in plan["managed_templates"]["agents"]["updated"]
+
+
+def test_custom_global_template_not_overwritten_writes_sidecar(mf_env):
+    """N2：自定义全局模板不覆盖，写 .new 并报告。"""
+    home = mf_env["home"]
+    path = home / "agents" / "worker.md"
+    custom = "# 我的自定义 worker\n"
+    path.write_text(custom, encoding="utf-8")
+
+    plan: dict = {}
+    bootstrap(dry_run=True, plan_out=plan)
+    assert "worker.md" in plan["managed_templates"]["agents"]["custom_skipped"]
+
+    bootstrap()
+    assert path.read_text(encoding="utf-8") == custom
+    sidecar = home / "agents" / "worker.md.new"
+    assert sidecar.read_text(encoding="utf-8") == templates.AGENT_WORKER
+    assert not (home / "agents" / "worker.md.bak").exists()
+
+
+def test_custom_template_sidecar_dry_run_idempotent(mf_env):
+    """N6：自定义模板处理后，连续 dry-run 不再报告 mutation。"""
+    home = mf_env["home"]
+    (home / "agents" / "worker.md").write_text("custom\n", encoding="utf-8")
+    bootstrap()
+    first: dict = {}
+    second: dict = {}
+    bootstrap(dry_run=True, plan_out=first)
+    bootstrap(dry_run=True, plan_out=second)
+    assert first["templates"]["mutations"] == 0
+    assert second["templates"]["mutations"] == 0
+
+
+def test_doctor_global_reports_template_drift(mf_env, capsys):
+    """N7：全局模板停留在旧版本时 doctor 必须 warning，不得静默 OK。"""
+    home = mf_env["home"]
+    (home / "agents" / "worker.md").write_text("旧模板\n", encoding="utf-8")
+
+    warnings = template_drift_warnings()
+    assert any("worker.md" in item and "不一致" in item for item in warnings)
+
+    code = main(["doctor", "--global", "--json"])
+    assert code == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["ok"] is True
+    assert any("worker.md" in item for item in data["warnings"])
+
+
+def test_doctor_global_reports_manifest_version_drift(mf_env):
+    home = mf_env["home"]
+    manifest_path = home / "manifest.yaml"
+    manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    manifest["tool_version"] = "1.3.0"
+    manifest_path.write_text(
+        yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+    warnings = template_drift_warnings()
+    assert any("1.3.0" in item and "不一致" in item for item in warnings)
+
+
+def test_dev_install_refreshes_global_templates(mf_env, monkeypatch):
+    """A1：mf dev install 入口也刷新全局 agents/CLAUDE（MFP-0115）。"""
+    from meta_flow import global_store
+
+    home = mf_env["home"]
+    source = mf_env["tmp"] / "source"
+    (source / "src" / "meta_flow").mkdir(parents=True)
+    (source / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+    (source / "src" / "meta_flow" / "__init__.py").write_text(
+        f'__version__ = "{global_store.__version__}"\n', encoding="utf-8"
+    )
+
+    class _Result:
+        returncode = 0
+        stdout = f"mf {global_store.__version__}"
+        stderr = ""
+
+    monkeypatch.setattr(global_store, "_run", lambda *args, **kwargs: _Result())
+    original = templates.AGENT_WORKER
+    monkeypatch.setattr(templates, "AGENT_WORKER", "旧版 worker\n")
+    bootstrap()
+    monkeypatch.setattr(templates, "AGENT_WORKER", original)
+
+    global_store.dev_install(source=source, yes=True)
+
+    assert (home / "agents" / "worker.md").read_text(encoding="utf-8") == original
+    assert (
+        home / "agents" / "worker.md.bak"
+    ).read_text(encoding="utf-8") == "旧版 worker\n"
+
+
+def test_manifest_current_but_missing_managed_tree_state_refreshes(mf_env):
+    """M1/N8：manifest 版本已一致但缺受管三树状态时，仍按一次性迁移刷新并写 .bak。
+
+    真实 1.3.1→1.3.2 路径：旧 mf 进程执行 dev install 时已把 manifest
+    ``tool_version`` 改写为新版本，但全局不存在 agents/claude/workspace 状态树；
+    迁移检测必须覆盖该路径。
+    """
+    home = mf_env["home"]
+    old_agent = "1.3.1 worker agent\n"
+    old_claude = "1.3.1 worker claude\n"
+    old_workspace = "1.3.1 workspace claude\n"
+    (home / "agents" / "worker.md").write_text(old_agent, encoding="utf-8")
+    (home / "templates" / "CLAUDE.worker.md").write_text(
+        old_claude, encoding="utf-8"
+    )
+    (home / "templates" / "workspace" / "CLAUDE.md").write_text(
+        old_workspace, encoding="utf-8"
+    )
+
+    # 模拟 1.3.1 模板状态：只有 standards/artifacts/skills，没有三树记录；
+    # manifest.tool_version 保持当前版本（旧 mf dev install 已提前改写）。
+    state_path = home / template_sync.STATE_FILE
+    state = yaml.safe_load(state_path.read_text(encoding="utf-8"))
+    for kind in ("agents", "claude", "workspace"):
+        state["trees"].pop(kind, None)
+    state_path.write_text(
+        yaml.safe_dump(state, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    manifest = yaml.safe_load((home / "manifest.yaml").read_text(encoding="utf-8"))
+    from meta_flow import __version__ as current_version
+
+    assert manifest["tool_version"] == current_version
+
+    plan: dict = {}
+    bootstrap(plan_out=plan)
+
+    assert (home / "agents" / "worker.md").read_text(
+        encoding="utf-8"
+    ) == templates.AGENT_WORKER
+    assert (
+        home / "agents" / "worker.md.bak"
+    ).read_text(encoding="utf-8") == old_agent
+    assert (home / "templates" / "CLAUDE.worker.md").read_text(
+        encoding="utf-8"
+    ) == templates.WORKER_CLAUDE
+    assert (
+        home / "templates" / "CLAUDE.worker.md.bak"
+    ).read_text(encoding="utf-8") == old_claude
+    assert (home / "templates" / "workspace" / "CLAUDE.md").read_text(
+        encoding="utf-8"
+    ) == templates.MANAGER_CLAUDE
+    assert (
+        home / "templates" / "workspace" / "CLAUDE.md.bak"
+    ).read_text(encoding="utf-8") == old_workspace
+    assert "worker.md" in plan["managed_templates"]["agents"]["updated"]
+    assert "CLAUDE.worker.md" in plan["managed_templates"]["claude"]["updated"]
+    assert "CLAUDE.md" in plan["managed_templates"]["workspace"]["updated"]
+
+
+def test_dev_install_migrates_legacy_store_with_current_manifest(mf_env, monkeypatch):
+    """M1：manifest 已被旧 dev install 改写为新版本时，新 mf 仍完成模板迁移。"""
+    from meta_flow import global_store
+
+    home = mf_env["home"]
+    source = mf_env["tmp"] / "source"
+    (source / "src" / "meta_flow").mkdir(parents=True)
+    (source / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+    (source / "src" / "meta_flow" / "__init__.py").write_text(
+        f'__version__ = "{global_store.__version__}"\n', encoding="utf-8"
+    )
+
+    class _Result:
+        returncode = 0
+        stdout = f"mf {global_store.__version__}"
+        stderr = ""
+
+    monkeypatch.setattr(global_store, "_run", lambda *args, **kwargs: _Result())
+
+    # 旧全局库：旧模板内容 + 无三树状态 + manifest 已是当前版本。
+    old_agent = "1.3.1 worker agent\n"
+    (home / "agents" / "worker.md").write_text(old_agent, encoding="utf-8")
+    state_path = home / template_sync.STATE_FILE
+    state = yaml.safe_load(state_path.read_text(encoding="utf-8"))
+    for kind in ("agents", "claude", "workspace"):
+        state["trees"].pop(kind, None)
+    state_path.write_text(
+        yaml.safe_dump(state, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+
+    global_store.dev_install(source=source, yes=True)
+
+    assert (home / "agents" / "worker.md").read_text(
+        encoding="utf-8"
+    ) == templates.AGENT_WORKER
+    assert (
+        home / "agents" / "worker.md.bak"
+    ).read_text(encoding="utf-8") == old_agent
 
 
 def _standard(name: str) -> str:

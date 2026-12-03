@@ -2064,6 +2064,202 @@ GIT_KNOWN_SUBCOMMANDS = frozenset(
 GIT_PUSH_SAFE_DEFAULT = {"nothing", "current", "simple"}
 DYNAMIC_REF_RE = re.compile(r"\$\(|`|\$\{")
 
+# MFP-0114：shell 重定向/文件描述符复制片段不是 git push 的 positional
+# refspec；解析 push 参数前按 shell 语法丢弃（不改变 fail-closed 语义）。
+_REDIRECT_OPS = ("<<<", "<<", "<&", "<>", ">>", ">|", ">&", ">", "<")
+_REDIRECT_WORD_STOP = set(" \t\r\n;&|<>()")
+
+
+def _skip_shell_word(text: str, position: int) -> int:
+    """跳过重定向目标词（支持引号与反斜杠），返回下一个扫描位置。"""
+    index = position
+    length = len(text)
+    while index < length and text[index] in " \t":
+        index += 1
+    if index >= length:
+        return index
+    if text[index] in {"'", '"'}:
+        quote = text[index]
+        index += 1
+        while index < length:
+            if text[index] == "\\" and quote == '"' and index + 1 < length:
+                index += 2
+                continue
+            if text[index] == quote:
+                return index + 1
+            index += 1
+        return index
+    while index < length and text[index] not in _REDIRECT_WORD_STOP:
+        if text[index] == "\\" and index + 1 < length:
+            index += 2
+            continue
+        index += 1
+    return index
+
+
+def _strip_shell_redirects_text(text: str) -> str:
+    """按 shell 语法移除未加引号的重定向片段（操作符与目标）。
+
+    必须基于原始命令文本判断引号：``git push origin '2>&1'`` 中带引号的
+    词元是 refspec 而非重定向，不能因为 shlex 丢失引号信息而误删（否则会
+    放宽 branch guard）。只移除未加引号的 ``>``/``<`` 重定向与其目标。
+    """
+    output: list[str] = []
+    index = 0
+    length = len(text)
+    quote: str | None = None
+    while index < length:
+        char = text[index]
+        if quote is not None:
+            output.append(char)
+            if char == "\\" and quote == '"' and index + 1 < length:
+                output.append(text[index + 1])
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in {"'", '"'}:
+            quote = char
+            output.append(char)
+            index += 1
+            continue
+        if char == "\\" and index + 1 < length:
+            output.append(char)
+            output.append(text[index + 1])
+            index += 2
+            continue
+        if char not in "<>":
+            output.append(char)
+            index += 1
+            continue
+        # 处理 fd 前缀（`2>`）与 `&>`：只在前缀本身是未加引号词元时移除。
+        if char == ">" and output and output[-1] == "&":
+            if len(output) >= 2 and output[-2] == "\\":
+                # `\&>`：转义的 & 属于前一个词元，`>` 才是重定向。
+                pass
+            else:
+                # `&>`/`main&>out`：`&>` 是操作符词元，`&` 不属于 refspec。
+                output.pop()
+        else:
+            cursor = len(output) - 1
+            while cursor >= 0 and output[cursor].isdigit():
+                cursor -= 1
+            # fd 前缀必须是独立的未加引号词元（`2>`），不能跨引号/转义删除：
+            # `'main'2>f` 中的 2 属于 `'main'2` 词元，删除会放宽 refspec。
+            if cursor < len(output) - 1 and (
+                cursor < 0 or output[cursor] in _REDIRECT_WORD_STOP
+            ):
+                del output[cursor + 1 :]
+        operator = next((op for op in _REDIRECT_OPS if text.startswith(op, index)), ">")
+        index += len(operator)
+        index = _skip_shell_word(text, index)
+    return "".join(output)
+
+
+# MFP-0113：发布 tag 只能经用户显式授权推送，且必须与 release manifest
+# （contract/release/RELEASE-<version>.yaml）匹配并指向 annotated tag。
+RELEASE_TAG_RE = re.compile(r"^v(\d+\.\d+\.\d+)$")
+
+
+def _git_ref_object_type(repo: Path, ref: str) -> str | None:
+    """返回 git ref 指向的对象类型（tag/commit/...）；不存在或失败返回 None。"""
+    result = subprocess.run(
+        ["git", "-C", str(repo), "cat-file", "-t", ref],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip() or None
+
+
+def _release_tag_manifest_error(contract: Path | None, version: str) -> str | None:
+    """校验 release manifest：版本一致且处于 frozen/published 状态。"""
+    if contract is None:
+        return "无法解析 contract，无法验证 release manifest"
+    relative = f"release/RELEASE-{version}.yaml"
+    path = contract / "release" / f"RELEASE-{version}.yaml"
+    if not path.is_file():
+        return f"release manifest 不存在: {relative}"
+    data = _load_yaml(path)
+    if not data:
+        return f"release manifest 无法解析: {relative}"
+    if str(data.get("project_version") or "") != version:
+        return (
+            f"release manifest 版本 {data.get('project_version') or '-'} "
+            f"与 tag v{version} 不匹配"
+        )
+    if str(data.get("status") or "") not in {"frozen", "published"}:
+        return f"release manifest 状态 {data.get('status') or '-'} 不允许发布 tag"
+    return None
+
+
+def _release_tag_push_check(
+    spec: str,
+    repo: Path,
+    contract: Path | None,
+    *,
+    allow_unobservable: bool,
+    role: str,
+) -> tuple[bool, str | None]:
+    """MFP-0113：授权后仅放行与 release manifest 匹配的 annotated tag。
+
+    返回 ``(是否已按 tag 语义处理, deny reason)``；未按 tag 处理时回落到
+    普通分支 refspec 校验，既有 fail-closed 不变。授权检查在放行 tag
+    之前执行（INV-3），无授权时不会因 tag 名称匹配 manifest 而放行。
+    """
+    raw = spec.strip("'\"")
+    if not raw or raw.startswith((":", "+")) or DYNAMIC_REF_RE.search(raw):
+        return False, None
+    if ":" in raw:
+        src, dst = raw.split(":", 1)
+        if not (src.startswith("refs/tags/") or dst.startswith("refs/tags/")):
+            return False, None
+        src_name = src[len("refs/tags/") :] if src.startswith("refs/tags/") else src
+        dst_name = dst[len("refs/tags/") :] if dst.startswith("refs/tags/") else dst
+        if src_name != dst_name:
+            return True, f"tag push 源/目标不一致: {spec}"
+        tag_part = f"refs/tags/{src_name}"
+        explicit_tag = True
+    elif raw.startswith("refs/tags/"):
+        tag_part = raw
+        explicit_tag = True
+    else:
+        tag_part = f"refs/tags/{raw}"
+        explicit_tag = False
+    tag_name = tag_part[len("refs/tags/") :]
+    match = RELEASE_TAG_RE.fullmatch(tag_name)
+    if match is None:
+        if explicit_tag:
+            return True, f"仅允许推送发布 tag v<version>；拒绝 tag {tag_name}"
+        return False, None
+    if not explicit_tag and _git_ref_object_type(repo, tag_part) is None:
+        # 裸 ref 可能同名分支；本地不是 tag 时按普通分支 refspec 校验。
+        return False, None
+    if role not in {"manager", "maintainer"} or not allow_unobservable:
+        return True, (
+            f"release tag push 需要用户显式外部授权: {spec}；"
+            '请在用户终端运行 mf maintainer authorize-external --action "git push"'
+        )
+    version = match.group(1)
+    manifest_error = _release_tag_manifest_error(contract, version)
+    if manifest_error is not None:
+        return True, f"{manifest_error}；拒绝 tag push {spec}"
+    if _git_ref_object_type(repo, tag_part) != "tag":
+        return True, f"git push tag {tag_name} 必须是 annotated tag（轻量 tag 拒绝）"
+    peeled = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", f"{tag_part}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if peeled.returncode != 0:
+        return True, f"annotated tag {tag_name} 未指向 commit，拒绝 push"
+    return True, None
+
 
 def _observe_push_branch(repo: Path) -> dict[str, Any]:
     """观察 push 目标仓库当前分支（只读；失败返回 None，由调用方 fail-closed）。"""
@@ -2088,6 +2284,112 @@ def _observe_push_branch(repo: Path) -> dict[str, Any]:
         "is_repo": True,
         "branch": None if raw == "HEAD" else raw,
         "detached": raw == "HEAD",
+    }
+
+
+def release_preflight_push_probe(
+    contract: str | Path,
+    version: str,
+    *,
+    role: str,
+    source_dir: str | Path,
+    workspace_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """MFP-0118 A1/N6：发布 preflight 的 push guard 固定探针（只读）。
+
+    在真实交付仓库上按固定命令清单验证 guard 判定：
+    - 当前分支管道 push（含 ``2>&1 | tail``，MFP-0114）在已授权时可解析通过；
+    - 未授权 release tag push 一律拒绝（需用户显式外部授权）；
+    - ``--all``/``--mirror`` 等全量/镜像 push 即使授权也拒绝；
+    - 已授权且与 frozen manifest 匹配的 annotated tag push 通过；tag 尚未
+      创建时记为 pending（preflight 不创建 tag，不伪造 tag 证据）。
+    """
+    repo = Path(source_dir).expanduser().resolve()
+    contract_path = Path(contract).expanduser().resolve()
+    role_root = (
+        Path(workspace_root).expanduser().resolve()
+        if workspace_root is not None
+        else repo
+    )
+    checks: list[dict[str, Any]] = []
+
+    def record(
+        name: str, ok: bool, detail: str, *, skipped: bool = False
+    ) -> None:
+        checks.append(
+            {"name": name, "ok": bool(ok), "detail": detail, "skipped": skipped}
+        )
+
+    def deny_reason(command: str, allow: bool) -> str | None:
+        return _git_push_command_error(
+            command,
+            repo,
+            role=role,
+            role_root=role_root,
+            allow_unobservable=allow,
+            contract=contract_path,
+        )
+
+    observed = _observe_push_branch(repo)
+    branch = observed.get("branch")
+    if not observed["is_repo"] or not branch:
+        record(
+            "push_pipeline_authorized",
+            False,
+            f"无法观察交付仓库当前分支: {repo}",
+        )
+    else:
+        command = f"git push origin {branch} 2>&1 | tail -20"
+        error = deny_reason(command, True)
+        record(
+            "push_pipeline_authorized",
+            error is None,
+            "已授权管道 push 可按当前分支解析"
+            if error is None
+            else error,
+        )
+    for flag, label in (("--all", "全量"), ("--mirror", "镜像")):
+        error = deny_reason(f"git push {flag}", True)
+        record(
+            f"push_{label}_denied",
+            error is not None,
+            error or f"{flag} 未被拒绝",
+        )
+    tag_ref = f"refs/tags/v{version}"
+    tag_exists = _git_ref_object_type(repo, tag_ref) is not None
+    unauthorized = deny_reason(f"git push origin v{version}", False)
+    record(
+        "tag_push_unauthorized_denied",
+        unauthorized is not None,
+        unauthorized or "未授权 tag push 未被拒绝",
+    )
+    if not tag_exists:
+        record(
+            "tag_push_authorized",
+            True,
+            f"tag v{version} 尚未创建；推送前用 "
+            f'git tag -a v{version} -m "Release {version}" 创建',
+            skipped=True,
+        )
+    else:
+        authorized = deny_reason(f"git push origin v{version}", True)
+        record(
+            "tag_push_authorized",
+            authorized is None,
+            "已授权 annotated tag push 与 frozen manifest 匹配"
+            if authorized is None
+            else authorized,
+        )
+    errors = [
+        item["detail"]
+        for item in checks
+        if not item["ok"] and not item["skipped"]
+    ]
+    return {
+        "repo": str(repo),
+        "branch": branch,
+        "checks": checks,
+        "errors": errors,
     }
 
 
@@ -2326,6 +2628,7 @@ def _git_push_args_error(
     role: str,
     role_root: Path | None,
     allow_unobservable: bool = False,
+    contract: Path | None = None,
 ) -> str | None:
     """校验 git push 参数（含 flags/refspec）与当前分支；无法证明即拒绝。"""
     if any(DYNAMIC_REF_RE.search(token) for token in args):
@@ -2396,6 +2699,15 @@ def _git_push_args_error(
         return None
     if len(positional) > 2:
         return "仅允许单个 refspec（fail-closed）"
+    handled, tag_error = _release_tag_push_check(
+        positional[1],
+        repo,
+        contract,
+        allow_unobservable=allow_unobservable,
+        role=role,
+    )
+    if handled:
+        return tag_error
     return _push_refspec_error(positional[1], current)
 
 
@@ -2729,9 +3041,12 @@ def _git_push_segment_error(
     seen: set[str],
     allow_unobservable: bool = False,
     command_env_unprovable: bool = False,
+    contract: Path | None = None,
 ) -> tuple[str | None, Path | None]:
     """分析单个命令段；返回 (deny reason, 段后 cwd；None 表示不可证明)。"""
-    tokens = _bash_tokens(segment)
+    # MFP-0114：先按 shell 语法剔除未加引号的重定向片段，避免 `2>&1`/`> file`
+    # 的目标被当作 refspec；带引号的同名词元保留为 refspec（fail-closed）。
+    tokens = _bash_tokens(_strip_shell_redirects_text(segment))
     index = 0
     env_vars: set[str] = set()
     while index < len(tokens):
@@ -2783,6 +3098,7 @@ def _git_push_segment_error(
                 seen=seen,
                 allow_unobservable=allow_unobservable,
                 command_env_unprovable=command_env_unprovable,
+                contract=contract,
             ),
             base,
         )
@@ -2797,6 +3113,7 @@ def _git_push_segment_error(
                 seen=seen,
                 allow_unobservable=allow_unobservable,
                 command_env_unprovable=command_env_unprovable,
+                contract=contract,
             ),
             base,
         )
@@ -2830,7 +3147,9 @@ def _git_push_segment_error(
     if name != "git":
         return None, base
     lowered = segment.lower()
-    if DYNAMIC_REF_RE.search(segment) and "push" in lowered:
+    if "push" in lowered and (
+        DYNAMIC_REF_RE.search(segment) or "<(" in segment or ">(" in segment
+    ):
         return "git 命令含动态替换，无法证明 push 目标，保守拒绝", base
     config_error = _git_config_injection_error(tokens[index:])
     if config_error is not None:
@@ -2898,6 +3217,7 @@ def _git_push_segment_error(
                 role=role,
                 role_root=role_root,
                 allow_unobservable=allow_unobservable,
+                contract=contract,
             ),
             base,
         )
@@ -2934,6 +3254,7 @@ def _git_push_command_error(
     seen: set[str] | None = None,
     allow_unobservable: bool = False,
     command_env_unprovable: bool = False,
+    contract: Path | None = None,
 ) -> str | None:
     """分析 shell 命令（含嵌套 shell/eval/操作符）中的 git push；保守 fail-closed。"""
     if seen is None:
@@ -2953,6 +3274,7 @@ def _git_push_command_error(
             seen=seen,
             allow_unobservable=allow_unobservable,
             command_env_unprovable=risky_env,
+            contract=contract,
         )
         if error is not None:
             return error
@@ -3168,6 +3490,7 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
         role=role,
         role_root=role_root,
         allow_unobservable=authorized_external,
+        contract=contract,
     )
     if push_error is not None:
         _audit_guard(

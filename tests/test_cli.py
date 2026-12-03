@@ -8,7 +8,7 @@ import subprocess
 import pytest
 import yaml
 
-from meta_flow import state
+from meta_flow import roles, state
 from meta_flow.cli import main
 from meta_flow.install import install_root
 from meta_flow.task import (
@@ -932,6 +932,15 @@ def test_cli_release_check_detects_drift(tmp_path, monkeypatch, capsys):
     (delivery / "RELEASE-NOTES.md").write_text(
         "# 发布说明\n\n## 1.0.1（测试）\n", encoding="utf-8"
     )
+    for command in (
+        ["git", "init", "-b", "main", str(delivery)],
+        ["git", "-C", str(delivery), "config", "user.email", "test@example.com"],
+        ["git", "-C", str(delivery), "config", "user.name", "Test"],
+        ["git", "-C", str(delivery), "add", "-A"],
+        ["git", "-C", str(delivery), "commit", "-m", "release"],
+        ["git", "-C", str(delivery), "tag", "-a", "v1.0.1", "-m", "Release 1.0.1"],
+    ):
+        subprocess.run(command, check=True, capture_output=True)
 
     capsys.readouterr()
     assert (
@@ -949,6 +958,30 @@ def test_cli_release_check_detects_drift(tmp_path, monkeypatch, capsys):
         )
         == 0
     )
+    for action in ("release", "git push", "git tag"):
+        roles.authorize_external(action, "CLI release check 测试", cwd=project, tty=True)
+    monkeypatch.setenv("MF_ROLE", "maintainer")
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "release",
+                "preflight",
+                "--project-dir",
+                str(project),
+                "--version",
+                "1.0.1",
+                "--source-dir",
+                str(delivery),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    preflight = json.loads(capsys.readouterr().out)
+    assert preflight["ok"] is True, preflight["errors"]
+    monkeypatch.delenv("MF_ROLE", raising=False)
+
     capsys.readouterr()
     assert (
         main(

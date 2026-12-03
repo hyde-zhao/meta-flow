@@ -84,6 +84,62 @@ def load_manifest() -> dict[str, Any]:
     return data
 
 
+def _managed_agent_templates() -> dict[str, str]:
+    return {
+        "manager": templates.AGENT_MANAGER,
+        "designer": templates.AGENT_DESIGNER,
+        "maintainer": templates.AGENT_MAINTAINER,
+        "worker": templates.AGENT_WORKER,
+        "reviewer": templates.AGENT_REVIEWER,
+    }
+
+
+def _managed_claude_templates() -> dict[str, str]:
+    return {
+        "CLAUDE.manager.md": templates.MANAGER_CLAUDE,
+        "CLAUDE.designer.md": templates.DESIGNER_CLAUDE,
+        "CLAUDE.maintainer.md": templates.MAINTAINER_CLAUDE,
+        "CLAUDE.worker.md": templates.WORKER_CLAUDE,
+    }
+
+
+def _managed_templates() -> dict[str, str]:
+    """全局受管模板（相对 global_home）：agents 与 CLAUDE 模板。"""
+    files: dict[str, str] = {}
+    for name, content in _managed_agent_templates().items():
+        files[f"agents/{name}.md"] = content
+    for name, content in _managed_claude_templates().items():
+        files[f"templates/{name}"] = content
+    files["templates/workspace/CLAUDE.md"] = templates.MANAGER_CLAUDE
+    return files
+
+
+# MFP-0115 / M1：1.3.1 及以前的 template-state.yaml 只记录
+# standards/artifacts/skills；这三个受管树是 1.3.2 才纳入状态跟踪的。
+_MANAGED_TREE_KINDS = ("agents", "claude", "workspace")
+
+
+def _missing_managed_tree_state(state_path: Path) -> bool:
+    """全局模板状态是否缺少 agents/claude/workspace 树记录（旧库迁移信号）。
+
+    跨版本 ``mf dev install`` 由旧 mf 进程执行时不会走新增的 bootstrap 调用，
+    且既有尾部逻辑会先把 manifest ``tool_version`` 改写为新版本；因此迁移检测
+    不能只看版本号，必须同时识别缺少受管三树状态的旧全局库。
+    """
+    if not state_path.is_file():
+        return True
+    try:
+        data = yaml.safe_load(state_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return True
+    if not isinstance(data, dict):
+        return True
+    trees = data.get("trees")
+    if not isinstance(trees, dict):
+        return True
+    return any(kind not in trees for kind in _MANAGED_TREE_KINDS)
+
+
 def bootstrap(
     repo_url: str | None = None,
     force: bool = False,
@@ -93,11 +149,36 @@ def bootstrap(
 ) -> Path:
     """创建或刷新 ~/.meta-flow 全局模板库。
 
-    standards/artifacts/skills 按 ``template_sync`` 语义增量分发：缺失补齐、
-    未修改旧版更新（覆盖前备份）、自定义不覆盖并写 ``.new``、只读报告；
-    ``dry_run=True`` 只计算计划，不写任何文件。
+    standards/artifacts/skills 以及全局 agents/CLAUDE 模板按 ``template_sync``
+    语义增量分发：缺失补齐、未修改旧版更新（覆盖前备份）、自定义不覆盖并写
+    ``.new``、只读报告；``dry_run=True`` 只计算计划，不写任何文件。
+
+    MFP-0115：全局 manifest 的工具版本与当前版本不一致（从旧版本升级）时，
+    旧工具没有模板状态记录，无法区分“未定制的旧版”与自定义内容；此时对
+    agents/CLAUDE 受管模板按 ``force`` 语义刷新（覆盖前写 ``.bak``），并在
+    计划/输出中列出备份，避免继续静默沿用旧模板。
+
+    M1：跨版本 ``mf dev install`` 可能由旧 mf 进程执行，先把 manifest
+    ``tool_version`` 改写为新版本，之后新 mf 无法仅凭版本号识别迁移；因此
+    ``template-state.yaml`` 缺少 agents/claude/workspace 任一树记录时同样按
+    一次性迁移语义强制刷新受管模板并写 ``.bak``。
     """
     home = global_home()
+    old: dict[str, Any] = {}
+    if manifest_path().is_file():
+        try:
+            loaded = yaml.safe_load(manifest_path().read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                old = loaded
+        except yaml.YAMLError:
+            old = {}
+    legacy_manifest = bool(old) and str(old.get("tool_version") or "") != __version__
+    legacy_state = bool(old) and _missing_managed_tree_state(
+        home / template_sync.STATE_FILE
+    )
+    legacy_upgrade = legacy_manifest or legacy_state
+    managed_force = force or legacy_upgrade
+
     if not dry_run:
         for directory in (
             home / "agents",
@@ -109,15 +190,6 @@ def bootstrap(
         ):
             directory.mkdir(parents=True, exist_ok=True)
         (home / "VERSION").write_text(__version__ + "\n", encoding="utf-8")
-
-    for name, content in {
-        "manager": templates.AGENT_MANAGER,
-        "designer": templates.AGENT_DESIGNER,
-        "maintainer": templates.AGENT_MAINTAINER,
-        "worker": templates.AGENT_WORKER,
-        "reviewer": templates.AGENT_REVIEWER,
-    }.items():
-        _write_if_changed(home / "agents" / f"{name}.md", content, force, dry_run=dry_run)
 
     # REQ-0020 / R2-P4-T003：skills 与 standards/artifacts 一样走增量分发；
     # 内容来自 templates.SKILL_TEMPLATES（嵌入副本，wheel 安装亦可用）。
@@ -156,9 +228,37 @@ def bootstrap(
             force=force,
             dry_run=dry_run,
         ),
+        # MFP-0115：全局 agents 与 CLAUDE 模板也必须随版本升级刷新。
+        template_sync.sync_tree(
+            "agents",
+            {f"{name}.md": content for name, content in _managed_agent_templates().items()},
+            home / "agents",
+            state_path=state_path,
+            force=managed_force,
+            dry_run=dry_run,
+        ),
+        template_sync.sync_tree(
+            "claude",
+            _managed_claude_templates(),
+            home / "templates",
+            state_path=state_path,
+            force=managed_force,
+            dry_run=dry_run,
+        ),
+        template_sync.sync_tree(
+            "workspace",
+            {"CLAUDE.md": templates.MANAGER_CLAUDE},
+            home / "templates" / "workspace",
+            state_path=state_path,
+            force=managed_force,
+            dry_run=dry_run,
+        ),
     ]
     if plan_out is not None:
         plan_out["templates"] = template_sync.summarize(trees)
+        plan_out["managed_templates"] = {
+            str(tree.get("kind")): tree for tree in trees
+        }
 
     # 自动评审 verdict schema（T6-M5）：源码安装从 templates/schemas 复制。
     repo_schemas = Path(__file__).resolve().parents[2] / "templates" / "schemas"
@@ -172,24 +272,10 @@ def bootstrap(
             )
 
     for name, content in {
-        "CLAUDE.manager.md": templates.MANAGER_CLAUDE,
-        "CLAUDE.designer.md": templates.DESIGNER_CLAUDE,
-        "CLAUDE.maintainer.md": templates.MAINTAINER_CLAUDE,
-        "CLAUDE.worker.md": templates.WORKER_CLAUDE,
         "README.project.md": templates.PROJECT_README,
-        "workspace/CLAUDE.md": templates.MANAGER_CLAUDE,
         "workspace/README.md": templates.PROJECT_README,
     }.items():
         _write_if_changed(home / "templates" / name, content, force, dry_run=dry_run)
-
-    old: dict[str, Any] = {}
-    if manifest_path().is_file():
-        try:
-            loaded = yaml.safe_load(manifest_path().read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                old = loaded
-        except yaml.YAMLError:
-            old = {}
 
     if not dry_run:
         _dump_yaml(
@@ -202,7 +288,7 @@ def bootstrap(
                 "source_dir": old.get("source_dir") or str(home / "source"),
                 "installed_at": old.get("installed_at") or _now(),
                 "updated_at": _now(),
-                "agents": ["manager", "designer", "maintainer", "worker"],
+                "agents": ["manager", "designer", "maintainer", "worker", "reviewer"],
             },
         )
     return home
@@ -299,6 +385,10 @@ def dev_install(source: str | Path | None = None, yes: bool = False) -> Path:
                 "拒绝假成功（检查 uv 缓存与 PATH 中的 mf 入口）",
                 1,
             )
+    if version == __version__:
+        # MFP-0115：mf dev install 也必须刷新全局 agents/CLAUDE 模板，
+        # 不再要求额外执行 mf bootstrap --force。
+        bootstrap(force=False)
     if version and manifest_path().is_file():
         manifest = load_manifest()
         manifest["tool_version"] = version
@@ -346,6 +436,41 @@ def copy_global_asset(relative: str) -> str:
     if not path.is_file():
         raise GlobalStoreError(f"缺少全局资产: {path}")
     return path.read_text(encoding="utf-8")
+
+
+def template_drift_warnings() -> list[str]:
+    """检测全局受管模板/manifest 与当前工具版本的不一致（MFP-0115）。
+
+    只在全局库已 bootstrap（存在 manifest）时检查；返回 warning 列表，
+    供 ``mf doctor --global``/``mf doctor`` 展示，不抛错。
+    """
+    home = global_home()
+    if not manifest_path().is_file():
+        return []
+    warnings: list[str] = []
+    try:
+        manifest = load_manifest()
+    except GlobalStoreError:
+        manifest = {}
+    tool_version = str(manifest.get("tool_version") or "")
+    if tool_version and tool_version != __version__:
+        warnings.append(
+            f"全局 manifest 工具版本 {tool_version} 与当前 mf {__version__} 不一致；"
+            "运行 mf dev install 或 mf bootstrap 刷新"
+        )
+    for relative, content in _managed_templates().items():
+        path = home / relative
+        try:
+            if not path.is_file():
+                warnings.append(f"全局模板缺失: {relative}（运行 mf bootstrap 刷新）")
+            elif path.read_text(encoding="utf-8") != content:
+                warnings.append(
+                    f"全局模板与当前工具版本不一致: {relative}"
+                    "（运行 mf bootstrap --force 刷新，或合并 .new 后重试）"
+                )
+        except OSError as exc:
+            warnings.append(f"全局模板无法读取: {relative}（{exc}）")
+    return warnings
 
 
 def reset_for_tests(path: Path) -> None:

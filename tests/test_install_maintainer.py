@@ -128,6 +128,57 @@ def test_manager_install_unaffected(mf_env):
 
 
 
+def test_upgrade_maintainer_uses_maintainer_claude(mf_env, monkeypatch, capsys):
+    """N3：maintainer 独立安装目录 upgrade 使用 MAINTAINER_CLAUDE（MFP-0111）。"""
+    import hashlib
+
+    from meta_flow import templates
+    from meta_flow.cli import main
+    from meta_flow.install import _managed_block, upgrade_project
+
+    install_dir = mf_env["install_dir"]
+    install_root(
+        install_dir,
+        agent="maintainer",
+        workspace_root=mf_env["workspace"],
+        contract_dir=mf_env["contract"],
+    )
+    # 模拟旧版错误渲染：受管块被写成 worker 模板内容
+    (install_dir / "CLAUDE.md").write_text(
+        _managed_block("maintainer", templates.WORKER_CLAUDE), encoding="utf-8"
+    )
+
+    plan = upgrade_project(install_dir, dry_run=True)["plan"]
+    expected = "sha256:" + hashlib.sha256(
+        templates.MAINTAINER_CLAUDE.encode("utf-8")
+    ).hexdigest()
+    worker_digest = "sha256:" + hashlib.sha256(
+        templates.WORKER_CLAUDE.encode("utf-8")
+    ).hexdigest()
+    assert plan["claude"]["managed_role"] == "maintainer"
+    assert plan["claude"]["digest"] == expected
+    assert plan["claude"]["digest"] != worker_digest
+    monkeypatch.chdir(install_dir)
+    assert (
+        main(["upgrade", "--project-dir", str(install_dir), "--dry-run"]) == 0
+    )
+    output = capsys.readouterr().out
+    assert '"managed_role": "maintainer"' in output
+    assert (install_dir / "CLAUDE.md").read_text(
+        encoding="utf-8"
+    ) == _managed_block("maintainer", templates.WORKER_CLAUDE)
+
+    upgrade_project(install_dir, force=True)
+
+    text = (install_dir / "CLAUDE.md").read_text(encoding="utf-8")
+    assert text == _managed_block("maintainer", templates.MAINTAINER_CLAUDE)
+    assert templates.WORKER_CLAUDE.rstrip() not in text
+    settings = json.loads(
+        (install_dir / ".claude" / "settings.json").read_text(encoding="utf-8")
+    )
+    assert settings["agent"] == "maintainer"
+
+
 def test_maintainer_bootstrap_does_not_override_manager(mf_env, monkeypatch):
     """A3：未接入项目 bootstrap maintainer 不覆盖已有 manager 根安装。"""
     from meta_flow.cli import main

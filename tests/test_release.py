@@ -20,11 +20,11 @@ from pathlib import Path
 import pytest
 import yaml
 
-from meta_flow import __version__, roadmap, state, task, verify
+from meta_flow import __version__, guard, roadmap, roles, state, task, verify
 from meta_flow.cli import main
 from meta_flow.global_store import bootstrap
 from meta_flow.install import install_root, upgrade_project
-from meta_flow.workspace import workspace_init
+from meta_flow.workspace import workspace_add_project, workspace_init
 
 
 @pytest.fixture()
@@ -930,3 +930,274 @@ def test_release_task_step_fields_required_everywhere(env):
     assert any("next_owner" in item for item in validation["errors"])
     with pytest.raises(task.TaskError, match="next_owner"):
         task.submit_task(root, task_id)
+
+
+# --- MFP-0118：发布/升级 preflight（A1/A2，N1–N7） ---
+
+
+def _authorize_release(root):
+    for action in ("release", "git push", "git tag"):
+        roles.authorize_external(action, "preflight 测试", cwd=root, tty=True)
+
+
+def _preflight_delivery(tmp_path, version="1.0.1"):
+    """一致的交付库（git main）并创建 annotated 发布 tag。"""
+    delivery = _r2_delivery(tmp_path, version)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(delivery),
+            "tag",
+            "-a",
+            f"v{version}",
+            "-m",
+            f"Release {version}",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return delivery
+
+
+def _frozen_for_preflight(env, tmp_path, version="1.0.1"):
+    root, contract = env
+    _set_stage(contract, phase="P4")
+    delivery = _preflight_delivery(tmp_path, version)
+    verify.release_freeze(root, version=version)
+    return root, contract, delivery
+
+
+def _preflight_check(result, name):
+    return next(item for item in result["checks"] if item["name"] == name)
+
+
+def test_release_preflight_passes_and_gates_release_check(env, tmp_path):
+    """A1：固定清单全通过并写记录；release check 读取通过记录。"""
+    root, _contract, delivery = _frozen_for_preflight(env, tmp_path)
+    _authorize_release(root)
+    result = verify.release_preflight(
+        root, version="1.0.1", role="maintainer", source_dir=delivery
+    )
+    assert result["ok"] is True, result["errors"]
+    names = {item["name"] for item in result["checks"]}
+    assert {
+        "role",
+        "external_authorization",
+        "global_templates",
+        "workspace_upgrade",
+        "doctor",
+        "skill_validate",
+        "release_consistency",
+        "push_guard",
+    } <= names
+    record_path = root / ".meta-flow" / "release-preflight" / "1.0.1.yaml"
+    assert record_path.is_file()
+    record = yaml.safe_load(record_path.read_text(encoding="utf-8"))
+    assert record["ok"] is True
+    assert record["manifest_digest"]
+
+    assert (
+        main(
+            [
+                "release",
+                "check",
+                "--project-dir",
+                str(root),
+                "--version",
+                "1.0.1",
+                "--source-dir",
+                str(delivery),
+                "--json",
+            ]
+        )
+        == 0
+    )
+
+
+def test_release_preflight_role_mismatch_denied(env, tmp_path, monkeypatch, capsys):
+    """N1：manager/worker 锚点执行 preflight 拒绝并给出 mf role --as maintainer。"""
+    root, _contract, delivery = _frozen_for_preflight(env, tmp_path)
+    _authorize_release(root)
+    result = verify.release_preflight(
+        root, version="1.0.1", role="manager", source_dir=delivery
+    )
+    assert result["ok"] is False
+    role_check = _preflight_check(result, "role")
+    assert role_check["ok"] is False
+    assert "mf role --as maintainer" in role_check["fix"]
+
+    for anchor_role, cwd in (("manager", root), ("worker", tmp_path)):
+        monkeypatch.setenv("MF_ROLE", anchor_role)
+        monkeypatch.chdir(cwd)
+        capsys.readouterr()
+        assert (
+            main(
+                [
+                    "release",
+                    "preflight",
+                    "--project-dir",
+                    str(root),
+                    "--version",
+                    "1.0.1",
+                    "--source-dir",
+                    str(delivery),
+                ]
+            )
+            == 1
+        )
+        captured = capsys.readouterr()
+        assert "mf role --as maintainer" in captured.out, captured
+
+
+def test_release_preflight_missing_authorization_denied(env, tmp_path, capsys):
+    """N2/N7：缺外部授权 deny + 修复命令；失败记录阻止继续冻结。"""
+    root, _contract, delivery = _frozen_for_preflight(env, tmp_path)
+    result = verify.release_preflight(
+        root, version="1.0.1", role="maintainer", source_dir=delivery
+    )
+    assert result["ok"] is False
+    auth_check = _preflight_check(result, "external_authorization")
+    assert auth_check["ok"] is False
+    assert "authorize-external" in auth_check["fix"]
+    record_path = root / ".meta-flow" / "release-preflight" / "1.0.1.yaml"
+    assert yaml.safe_load(record_path.read_text(encoding="utf-8"))["ok"] is False
+
+    # N7：失败记录存在时，freeze 被拒绝（未创建新版本即被 preflight 门挡住）。
+    failed = root / ".meta-flow" / "release-preflight" / "1.0.2.yaml"
+    failed.write_text(
+        yaml.safe_dump(
+            {"schema": 1, "version": "1.0.2", "ok": False, "errors": ["测试"]},
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "release",
+                "freeze",
+                "--project-dir",
+                str(root),
+                "--version",
+                "1.0.2",
+            ]
+        )
+        == 1
+    )
+    assert "preflight" in capsys.readouterr().err
+
+
+def test_release_preflight_detects_global_template_drift(env, tmp_path):
+    """N3：全局 agents/CLAUDE 旧模板必须检出，修复指向 mf bootstrap --force。"""
+    root, _contract, delivery = _frozen_for_preflight(env, tmp_path)
+    _authorize_release(root)
+    stale = tmp_path / "global" / "agents" / "worker.md"
+    stale.write_text(
+        stale.read_text(encoding="utf-8") + "\n<!-- old template -->\n",
+        encoding="utf-8",
+    )
+    result = verify.release_preflight(
+        root, version="1.0.1", role="maintainer", source_dir=delivery
+    )
+    assert result["ok"] is False
+    template_check = _preflight_check(result, "global_templates")
+    assert template_check["ok"] is False
+    assert "bootstrap --force" in template_check["fix"]
+
+
+@pytest.mark.parametrize("target", ["root", "subproject"])
+def test_release_preflight_detects_pending_upgrade(env, tmp_path, target):
+    """N4：workspace/子项目安装版本落后时 deny，修复指向 mf upgrade。"""
+    root, _contract, delivery = _frozen_for_preflight(env, tmp_path)
+    _authorize_release(root)
+    if target == "subproject":
+        workspace_add_project(root, "frontend", "frontend")
+        project = root / "frontend"
+    else:
+        project = root
+    install_path = project / ".meta-flow" / "install.yaml"
+    data = yaml.safe_load(install_path.read_text(encoding="utf-8"))
+    data["tool_version"] = "0.0.0"
+    install_path.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+
+    result = verify.release_preflight(
+        root, version="1.0.1", role="maintainer", source_dir=delivery
+    )
+    assert result["ok"] is False
+    upgrade_check = _preflight_check(result, "workspace_upgrade")
+    assert upgrade_check["ok"] is False
+    assert "mf upgrade" in upgrade_check["fix"]
+    assert "tool_version=0.0.0" in upgrade_check["detail"]
+
+
+def test_release_preflight_push_guard_tag_and_illegal(env, tmp_path):
+    """N6/INV-3：授权 annotated tag/管道 push 通过；未授权与 --all/--mirror 拒绝。"""
+    root, contract, delivery = _frozen_for_preflight(env, tmp_path)
+    _authorize_release(root)
+    result = verify.release_preflight(
+        root, version="1.0.1", role="maintainer", source_dir=delivery
+    )
+    push_check = _preflight_check(result, "push_guard")
+    assert push_check["ok"] is True, push_check["detail"]
+    probe = {item["name"]: item for item in push_check["extra"]["checks"]}
+    assert probe["tag_push_authorized"]["ok"] is True
+    assert probe["tag_push_authorized"]["skipped"] is False
+    assert "授权" in probe["tag_push_unauthorized_denied"]["detail"]
+    assert probe["push_全量_denied"]["ok"] is True
+    assert probe["push_镜像_denied"]["ok"] is True
+    assert probe["push_pipeline_authorized"]["ok"] is True
+
+    # 轻量 tag 即使授权也拒绝（annotated 要求）。
+    subprocess.run(
+        ["git", "-C", str(delivery), "tag", "-d", "v1.0.1"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(delivery), "tag", "v1.0.1"],
+        check=True,
+        capture_output=True,
+    )
+    probe = guard.release_preflight_push_probe(
+        contract,
+        "1.0.1",
+        role="maintainer",
+        source_dir=delivery,
+        workspace_root=root,
+    )
+    tag_check = next(
+        item for item in probe["checks"] if item["name"] == "tag_push_authorized"
+    )
+    assert tag_check["ok"] is False
+    assert "annotated" in tag_check["detail"]
+
+
+def test_release_check_requires_preflight_record(env, tmp_path, capsys):
+    """N7：跳过 preflight 直接 release check 拒绝（fail-closed）。"""
+    root, _contract, delivery = _frozen_for_preflight(env, tmp_path)
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "release",
+                "check",
+                "--project-dir",
+                str(root),
+                "--version",
+                "1.0.1",
+                "--source-dir",
+                str(delivery),
+                "--json",
+            ]
+        )
+        == 1
+    )
+    data = json.loads(capsys.readouterr().out)
+    assert data["ok"] is False
+    assert any("release_preflight" in error for error in data["errors"])
+    assert not (root / ".meta-flow" / "release-preflight" / "1.0.1.yaml").exists()
+

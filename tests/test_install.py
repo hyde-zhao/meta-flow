@@ -354,3 +354,78 @@ def test_upgrade_backfills_missing_contract_files_without_overwrite(mf_env):
     assert (contract / "improvements" / "README.md").is_file()
     assert (contract / "standards" / "CONTEXT.md").read_text(encoding="utf-8") == custom
     assert result["contract"]["force"] is False
+
+
+def test_upgrade_refreshes_auxiliary_agents(mf_env):
+    """N4：install.yaml 声明的 reviewer 等辅助 agent 随 upgrade 升级（MFP-0111）。"""
+    from meta_flow import templates
+    from meta_flow.install import load_install_manifest
+
+    project = mf_env["project"]
+    sub = project / "frontend"
+    install_worker(sub, "frontend", workspace_root=project)
+    manifest_path = sub / ".meta-flow" / "install.yaml"
+    data = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    data["agents"] = ["worker"]  # 模拟 1.2.3 安装记录：只记录 worker
+    manifest_path.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    reviewer = sub / ".claude" / "agents" / "reviewer.md"
+    reviewer.write_text("旧版 reviewer\n", encoding="utf-8")
+
+    result = upgrade_project(sub, force=True)
+
+    assert reviewer.read_text(encoding="utf-8") == templates.AGENT_REVIEWER
+    assert (sub / ".claude" / "agents" / "reviewer.md.bak").read_text(
+        encoding="utf-8"
+    ) == "旧版 reviewer\n"
+    refreshed = load_install_manifest(sub)
+    assert "reviewer" in refreshed["agents"]
+    assert ".claude/agents/reviewer.md" in result["updated"]
+
+
+def test_upgrade_dry_run_is_idempotent(mf_env):
+    """N6：升级完成后连续 dry-run 幂等（mutation=0）。"""
+    project = mf_env["project"]
+    sub = project / "frontend"
+    install_worker(sub, "frontend", workspace_root=project)
+    upgrade_project(sub, force=True)
+
+    first = upgrade_project(sub, dry_run=True)
+    second = upgrade_project(sub, dry_run=True)
+
+    assert first["plan"]["mutations"] == 0
+    assert first["plan"] == second["plan"]
+
+
+def test_upgrade_cli_reports_global_template_backups(mf_env, monkeypatch, capsys):
+    """S1：用户可见路径报告全局模板 backup，dry-run 计划含 global.backups。"""
+    from meta_flow import templates
+    from meta_flow.cli import main
+
+    home = mf_env["home"]
+    project = mf_env["project"]
+    install_root(project)
+
+    # 模拟 1.3.1 全局库：旧版 manager agent 由旧工具写入且未修改。
+    original = templates.AGENT_MANAGER
+    monkeypatch.setattr(templates, "AGENT_MANAGER", "旧版 manager agent\n")
+    bootstrap()
+    monkeypatch.setattr(templates, "AGENT_MANAGER", original)
+
+    assert main(["upgrade", "--project-dir", str(project), "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    plan = json.loads(out.split("\n", 1)[1])
+    # dry-run 只报告将刷新的受管模板；.bak 在真实执行时才写入。
+    assert "manager.md" in plan["global"]["updated"]
+
+    assert main(["upgrade", "--project-dir", str(project)]) == 0
+    out = capsys.readouterr().out
+    assert f"backup: {home / 'agents' / 'manager.md.bak'}" in out
+    assert (home / "agents" / "manager.md").read_text(
+        encoding="utf-8"
+    ) == templates.AGENT_MANAGER
+    assert (
+        home / "agents" / "manager.md.bak"
+    ).read_text(encoding="utf-8") == "旧版 manager agent\n"
+

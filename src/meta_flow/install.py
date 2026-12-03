@@ -83,11 +83,44 @@ def _remove_managed_block(text: str, role: str) -> str:
     return (before.rstrip() + "\n" + after.lstrip("\n")).strip() + "\n"
 
 
-def _global_template(name: str, fallback: str) -> str:
-    try:
-        return global_store.copy_global_asset(f"templates/{name}")
-    except global_store.GlobalStoreError:
+def _planned_template_change(name: str, plan: dict[str, Any]) -> bool:
+    """dry-run 时判断某全局模板在本轮 bootstrap 计划中会被刷新。"""
+    managed = plan.get("managed_templates")
+    if not isinstance(managed, dict):
+        return False
+    if name.startswith("agents/"):
+        summary = managed.get("agents") or {}
+        filename = name.split("/", 1)[1]
+    elif name.startswith("CLAUDE."):
+        summary = managed.get("claude") or {}
+        filename = name
+    else:
+        return False
+    changed = list(summary.get("updated") or []) + list(summary.get("created") or [])
+    return filename in changed
+
+
+def _global_template(
+    name: str,
+    fallback: str,
+    *,
+    plan: dict[str, Any] | None = None,
+    dry_run: bool = False,
+) -> str:
+    """读取全局模板；缺失时回退包内模板。
+
+    MFP-0115：dry-run 时若 bootstrap 计划会刷新该全局模板，直接使用包内
+    新模板计算安装镜像计划，保证 dry-run 与实际升级一致。
+    """
+    if dry_run and plan is not None and _planned_template_change(name, plan):
         return fallback
+    # 先查 templates/<name>（历史覆盖位置），再查全局 agents/ 等实际位置。
+    for relative in (f"templates/{name}", name):
+        try:
+            return global_store.copy_global_asset(relative)
+        except global_store.GlobalStoreError:
+            continue
+    return fallback
 
 
 def _workspace_claude_import(project: Path) -> str | None:
@@ -784,7 +817,8 @@ def install_worker(
         else None,
         "delivery": delivery,
         "remote": remote,
-        "agents": ["worker"],
+        # MFP-0111：reviewer 与 worker 一起安装，也必须在 upgrade 时一起升级。
+        "agents": ["worker", "reviewer"],
         "tool_version": __version__,
         "template_version": global_store.load_manifest().get("template_version"),
         "installed_at": _now(),
@@ -956,6 +990,82 @@ def uninstall_claude(
     }
 
 
+def _auxiliary_agents(role: str, declared: list[str] | None) -> list[str]:
+    """安装记录声明的 agents + 该角色随装辅助 agent（MFP-0111：reviewer）。
+
+    旧版 install.yaml 可能只记录 ``["worker"]``；upgrade 也要把随装的
+    reviewer 一并升级，而不是依赖额外 ``mf install worker --force``。
+    """
+    defaults = {
+        "manager": ["manager", "reviewer"],
+        "maintainer": ["manager", "maintainer", "reviewer"],
+        "worker": ["worker", "reviewer"],
+        "designer": ["designer"],
+    }.get(role, [role])
+    result: list[str] = []
+    for name in [*(declared or []), *defaults]:
+        if name and name not in result:
+            result.append(name)
+    return result
+
+
+def _backfill_workspace_identity(
+    project: Path, manifest: dict[str, Any], *, dry_run: bool
+) -> dict[str, Any] | None:
+    """回填 workspace.yaml 缺失的 project_id/project_kind（MFP-0111）。
+
+    ``mf doctor`` 读取 ``.meta-flow/workspace.yaml``；旧版 workspace 只写
+    project_id，缺少 project_kind 时会持续 warning。upgrade 用安装记录/
+    身份推导值显式回填，不覆盖已有显式值。
+    """
+    path = project / ".meta-flow" / "workspace.yaml"
+    if not path.is_file():
+        return None
+    relative = ".meta-flow/workspace.yaml"
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return {"path": relative, "action": "invalid"}
+    if not isinstance(data, dict):
+        return {"path": relative, "action": "invalid"}
+    missing_id = str(data.get("project_id") or "") in {"", identity.PENDING}
+    missing_kind = str(data.get("project_kind") or "") in {"", identity.PENDING}
+    if not missing_id and not missing_kind:
+        return {"path": relative, "action": "unchanged"}
+    fields = _install_identity_fields(
+        role=str(manifest.get("role") or "manager"),
+        workspace_root=manifest.get("workspace_root") or project,
+        # S3：与主流程一致，contract_dir 缺失时用 project 兜底，保证身份推导一致。
+        contract_dir=manifest.get("contract_dir") or project,
+        project=project,
+    )
+    changed: dict[str, Any] = {}
+    if missing_id:
+        value = manifest.get("project_id")
+        if not value or value == identity.PENDING:
+            value = fields.get("project_id")
+        if value and value != identity.PENDING:
+            data["project_id"] = value
+            changed["project_id"] = value
+    if missing_kind:
+        value = manifest.get("project_kind")
+        if not value or value == identity.PENDING:
+            value = fields.get("project_kind")
+        if value and value != identity.PENDING:
+            data["project_kind"] = value
+            changed["project_kind"] = value
+    if changed and not dry_run:
+        path.write_text(
+            yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
+            encoding="utf-8",
+        )
+    return {
+        "path": relative,
+        "action": "update" if changed else "unchanged",
+        "fields": changed,
+    }
+
+
 def upgrade_project(
     project_dir: str | Path, *, force: bool = False, dry_run: bool = False
 ) -> dict[str, Any]:
@@ -980,18 +1090,24 @@ def upgrade_project(
         "contract": None,
         "gitignore": None,
         "global": None,
+        "workspace": None,
         "conflicts": [],
+        "mutations": 0,
     }
+    # MFP-0115：upgrade 的 bootstrap 按 template_sync 语义刷新全局
+    # agents/CLAUDE（旧版本升级时对受管模板写 .bak 后刷新）。
     global_store.bootstrap(dry_run=dry_run, plan_out=plan)
     plan["global"] = plan.pop("templates", None)
-    role = manifest.get("role", "manager")
-    agents = manifest.get("agents", ["manager"] if role == "manager" else ["worker"])
+    role = str(manifest.get("role", "manager"))
+    agents = _auxiliary_agents(role, manifest.get("agents"))
 
     updated: list[str] = []
     for name in agents:
         content = _global_template(
             f"agents/{name}.md",
             getattr(templates, f"AGENT_{name.upper()}"),
+            plan=plan,
+            dry_run=dry_run,
         )
         info = _install_file(
             project, Path(".claude/agents") / f"{name}.md", content, force, dry_run=dry_run
@@ -1016,16 +1132,45 @@ def upgrade_project(
         if contract_dir:
             body = "@" + str(contract_dir).replace(" ", "\\ ") + "/workspace/CLAUDE.md"
         else:
-            body = _global_template("CLAUDE.manager.md", templates.MANAGER_CLAUDE)
+            body = _global_template(
+                "CLAUDE.manager.md",
+                templates.MANAGER_CLAUDE,
+                plan=plan,
+                dry_run=dry_run,
+            )
     elif role == "designer":
-        body = _global_template("CLAUDE.designer.md", templates.DESIGNER_CLAUDE)
+        body = _global_template(
+            "CLAUDE.designer.md",
+            templates.DESIGNER_CLAUDE,
+            plan=plan,
+            dry_run=dry_run,
+        )
+    elif role == "maintainer":
+        # MFP-0111：maintainer 独立安装目录必须使用 MAINTAINER_CLAUDE，
+        # 不得走 worker 分支渲染。
+        body = _global_template(
+            "CLAUDE.maintainer.md",
+            templates.MAINTAINER_CLAUDE,
+            plan=plan,
+            dry_run=dry_run,
+        )
     else:
-        body = _global_template("CLAUDE.worker.md", templates.WORKER_CLAUDE)
+        body = _global_template(
+            "CLAUDE.worker.md",
+            templates.WORKER_CLAUDE,
+            plan=plan,
+            dry_run=dry_run,
+        )
     claude_path = project / CLAUDE_REL
     current = claude_path.read_text(encoding="utf-8") if claude_path.exists() else ""
     new_claude = _replace_managed_block(current, role, body)
     action = "unchanged" if current == new_claude else ("create" if not current else "update")
-    plan["claude"] = {"path": str(CLAUDE_REL), "action": action}
+    plan["claude"] = {
+        "path": str(CLAUDE_REL),
+        "action": action,
+        "managed_role": role,
+        "digest": _digest_text(body),
+    }
     if not dry_run:
         claude_path.write_text(new_claude, encoding="utf-8")
 
@@ -1042,23 +1187,33 @@ def upgrade_project(
 
     plan["gitignore"] = ensure_gitignore(project, dry_run=dry_run)
 
+    # ROLE-R07 / MFP-0111：upgrade 回填 pending/缺失的项目身份（不覆盖显式值）。
+    identity_fields = _install_identity_fields(
+        role=role,
+        workspace_root=manifest.get("workspace_root") or project,
+        contract_dir=manifest.get("contract_dir") or project,
+        project=project,
+    )
+    if not manifest.get("project_id") or manifest.get(
+        "project_id"
+    ) == identity.PENDING:
+        if identity_fields["project_id"] != identity.PENDING:
+            manifest["project_id"] = identity_fields["project_id"]
+    # MFP-0111：旧版可能只有 project_id；project_kind 单独回填。
+    if not manifest.get("project_kind") or manifest.get(
+        "project_kind"
+    ) == identity.PENDING:
+        if identity_fields["project_kind"] != identity.PENDING:
+            manifest["project_kind"] = identity_fields["project_kind"]
+    plan["workspace"] = _backfill_workspace_identity(
+        project, manifest, dry_run=dry_run
+    )
+
     if not dry_run:
         try:
             template_version = global_store.load_manifest().get("template_version")
         except global_store.GlobalStoreError:
             template_version = None
-        # ROLE-R07：upgrade 回填 pending/缺失的项目身份（不覆盖显式值）。
-        if not manifest.get("project_id") or manifest.get(
-            "project_id"
-        ) == identity.PENDING:
-            fields = _install_identity_fields(
-                role=role,
-                workspace_root=manifest.get("workspace_root") or project,
-                contract_dir=manifest.get("contract_dir") or project,
-                project=project,
-            )
-            manifest["project_id"] = fields["project_id"]
-            manifest["project_kind"] = fields["project_kind"]
         if not manifest.get("install_scope"):
             manifest["install_scope"] = identity.ROLE_SCOPES.get(role)
         # GUARD-R11：upgrade 回填缺失的 workspace_root 与 contract_dir（不覆盖显式值）
@@ -1080,12 +1235,50 @@ def upgrade_project(
         manifest["tool_version"] = __version__
         manifest["template_version"] = template_version
         manifest["updated_at"] = _now()
-        for item in manifest.get("files", []):
+        # MFP-0111：把实际升级的 agents 清单写回安装记录，并补齐缺失的
+        # files 条目（旧记录可能没有 reviewer）。
+        manifest["agents"] = agents
+        files = [
+            item for item in manifest.get("files") or [] if isinstance(item, dict)
+        ]
+        known = {str(item.get("path")): item for item in files}
+        for name in agents:
+            relative = str(Path(".claude/agents") / f"{name}.md")
+            path = project / relative
+            if not path.is_file():
+                continue
+            entry = known.get(relative)
+            if entry is None:
+                files.append(
+                    {"path": relative, "digest": _digest_file(path), "action": "create"}
+                )
+            else:
+                entry["digest"] = _digest_file(path)
+        manifest["files"] = files
+        for item in files:
             path = project / str(item.get("path", ""))
             if path.is_file():
                 item["digest"] = _digest_file(path)
         manifest["gitignore"] = plan["gitignore"]
         _write_manifest(project, manifest)
+
+    # N6：dry-run 与实际升级一致；升级完成后连续 dry-run 的 mutations 应为 0。
+    mutations = int(((plan.get("global") or {}).get("mutations")) or 0)
+    mutations += sum(
+        1 for item in plan["agents"] if item.get("action") in {"create", "update"}
+    )
+    if plan["settings"] and (
+        plan["settings"].get("created")
+        or plan["settings"].get("agent_before") not in (None, role)
+    ):
+        mutations += 1
+    if (plan.get("claude") or {}).get("action") in {"create", "update"}:
+        mutations += 1
+    if (plan.get("gitignore") or {}).get("updated"):
+        mutations += 1
+    if (plan.get("workspace") or {}).get("action") == "update":
+        mutations += 1
+    plan["mutations"] = mutations
     return {
         "project_dir": str(project),
         "updated": updated,

@@ -38,6 +38,7 @@ from .global_store import (
     dev_install,
     dev_status,
     dev_update,
+    template_drift_warnings,
 )
 from .improve import (
     ImproveError,
@@ -378,6 +379,10 @@ def _enforce_role(args: argparse.Namespace) -> None:
             "archive 只允许 manager/designer（默认 deny，需用户 grant）；worker 不得读取",
             3,
         )
+    if command == "release" and action == "preflight":
+        # MFP-0118 N1：preflight 由命令自身校验 maintainer 角色并给出修复命令；
+        # manager/worker/unbound 也进入命令，看到可执行的角色修复提示。
+        return
     if command in MANAGER_PROJECT_COMMANDS:
         if role != "manager":
             raise WorkspaceError(f"{command} 命令只允许 manager", 3)
@@ -777,6 +782,18 @@ def _cmd_upgrade(args: argparse.Namespace) -> int:
         return 0
     print(f"已更新: {result['project_dir']} ({result['role']})")
     print("updated: " + ", ".join(result["updated"]))
+    plan = result.get("plan") or {}
+    summary = plan.get("global") or {}
+    for sidecar in summary.get("sidecars") or []:
+        print(f"warning: 自定义全局模板未覆盖，已写 {sidecar}")
+    for backup in summary.get("backups") or []:
+        print(f"backup: {backup}")
+    workspace = plan.get("workspace") or {}
+    if workspace.get("action") == "update":
+        print(
+            "workspace: 已回填 "
+            + ", ".join(sorted(workspace.get("fields") or {}))
+        )
     return 0
 
 
@@ -1066,7 +1083,11 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             print(f"doctor {scope}: OK")
         return 0 if not issues else 1
     if args.global_scope:
-        return _print_doctor(doctor_global(), args.json)
+        # MFP-0115：全局 agents/CLAUDE 与工具版本漂移必须显式 warning，
+        # 不得静默 OK。
+        return _print_doctor(
+            doctor_global(), args.json, template_drift_warnings()
+        )
     path = Path(args.path).expanduser().resolve()
     root = find_workspace_root(path)
     if root is None:
@@ -1074,7 +1095,11 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             root = path
         else:
             raise WorkspaceError("未找到工作区或项目安装", 2)
-    return _print_doctor(doctor(root), args.json, doctor_warnings(root))
+    return _print_doctor(
+        doctor(root),
+        args.json,
+        doctor_warnings(root) + template_drift_warnings(),
+    )
 
 
 def _cmd_dev_clone(args: argparse.Namespace) -> int:
@@ -2615,6 +2640,7 @@ def _cmd_release_freeze(args: argparse.Namespace) -> int:
         approved_by=args.approved_by,
         source_dir=args.source_dir,
         task=getattr(args, "task", None),
+        require_preflight=True,
     )
     print(f"已冻结: {result['version']} ({result['roadmap']}, {result.get('kind') or '-'})")
     stage = result.get("stage") or {}
@@ -2642,6 +2668,7 @@ def _cmd_release_check(args: argparse.Namespace) -> int:
         version=args.version,
         source_dir=args.source_dir,
         require_tag=args.require_tag,
+        require_preflight=True,
     )
     if args.json:
         _print_json(result)
@@ -2659,6 +2686,35 @@ def _cmd_release_check(args: argparse.Namespace) -> int:
                 print(f"       {item['detail']}")
         for error in result["errors"]:
             print(f"错误: {error}", file=sys.stderr)
+    return 0 if result["ok"] else 1
+
+
+def _cmd_release_preflight(args: argparse.Namespace) -> int:
+    role, _ = _effective_role(args)
+    result = verify.release_preflight(
+        args.project_dir,
+        version=args.version,
+        role=role,
+        source_dir=args.source_dir,
+    )
+    if args.json:
+        _print_json(result)
+        return 0 if result["ok"] else 1
+    status = "OK" if result["ok"] else "FAIL"
+    print(f"发布 preflight: {status} ({result['version']})")
+    for item in result["checks"]:
+        if item.get("skipped"):
+            mark = "SKIP"
+        else:
+            mark = "OK" if item["ok"] else "FAIL"
+        print(f"  {mark} {item['name']}: {item['detail']}")
+        if item.get("fix"):
+            print(f"       修复: {item['fix']}")
+    if result.get("fixes"):
+        print("修复顺序:")
+        for fix in result["fixes"]:
+            print(f"  - {fix}")
+    print(f"记录: {result.get('record') or '-'}")
     return 0 if result["ok"] else 1
 
 
@@ -4217,6 +4273,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="release task ID（R2+ 正式发布必填；任务需 release_version 匹配）",
     )
     release_freeze.set_defaults(func=_cmd_release_freeze)
+    release_preflight_p = release_sub.add_parser(
+        "preflight",
+        help=(
+            "发布/升级 preflight（MFP-0118）：角色/外部授权/全局模板/升级/"
+            "doctor/skill/push guard 固定清单，失败 fail-closed"
+        ),
+    )
+    release_preflight_p.add_argument("--project-dir", default=".")
+    release_preflight_p.add_argument("--version", required=True)
+    release_preflight_p.add_argument(
+        "--source-dir",
+        help="交付源码目录（默认探测当前目录与契约同级交付库）",
+    )
+    release_preflight_p.add_argument("--json", action="store_true")
+    release_preflight_p.set_defaults(func=_cmd_release_preflight)
     release_check_p = release_sub.add_parser(
         "check", help="发布一致性校验（pyproject/源码版本/RELEASE-NOTES/清单/tag）"
     )

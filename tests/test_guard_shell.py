@@ -76,3 +76,73 @@ def test_operator_substitution_denied(tmp_path, monkeypatch):
     assert guard.pretool_decision(_bash(sensitive, sub)) is not None
     substitution = "cat " + chr(36) + "(echo x)"
     assert guard.pretool_decision(_bash(substitution, sub)) is not None
+
+
+def _make_initial_commit(repo):
+    """空仓库无 HEAD 时 branch guard 会 fail-closed；补初始提交后再测 push。"""
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "test@example.com"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name", "Test"],
+        check=True,
+        capture_output=True,
+    )
+    (repo / "README.md").write_text("# repo\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "init"],
+        check=True,
+        capture_output=True,
+    )
+
+
+def test_push_redirect_and_pipe_parsing(tmp_path, monkeypatch):
+    """MFP-0114 / N5：重定向与管道片段不计入 refspec；N6：真实多 refspec 仍拒。"""
+    _root, _contract, sub = _env(tmp_path, monkeypatch)
+    _make_initial_commit(sub)
+    allowed = (
+        "git push origin main",
+        "git push origin main 2>&1",
+        "git push origin main 2>&1 | tail -5",
+        "git push origin main > /tmp/out",
+        "git push origin main >> /tmp/out",
+        "git push origin main < /dev/null",
+        "git push origin main 2>/dev/null",
+        "git push origin main &>/dev/null",
+    )
+    for command in allowed:
+        assert guard.pretool_decision(_bash(command, sub)) is None, command
+
+    denied = (
+        "git push origin main other",
+        "git push origin main other 2>&1",
+        "git push origin main main other",
+    )
+    for command in denied:
+        decision = guard.pretool_decision(_bash(command, sub))
+        assert decision is not None, command
+        reason = decision["hookSpecificOutput"]["permissionDecisionReason"]
+        assert "refspec" in reason, (command, reason)
+
+
+def test_push_quoted_redirect_like_refspec_not_stripped(tmp_path, monkeypatch):
+    """MFP-0114：带引号的 `2>&1`/`<x>` 是 refspec，不能被当作重定向剔除。"""
+    _root, _contract, sub = _env(tmp_path, monkeypatch)
+    _make_initial_commit(sub)
+    for ref in ("'2>&1'", '"2>&1"', "'<evil>'", '">evil"'):
+        command = f"git push origin {ref}"
+        decision = guard.pretool_decision(_bash(command, sub))
+        assert decision is not None, command
+        reason = decision["hookSpecificOutput"]["permissionDecisionReason"]
+        assert "不是当前分支" in reason, (command, reason)
+    # 引号词元后的数字属于词元本身（'main'2 => main2），不能当作 fd 前缀删除。
+    command = "git push origin 'main'2>/dev/null"
+    decision = guard.pretool_decision(_bash(command, sub))
+    assert decision is not None, command
+    reason = decision["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "不是当前分支" in reason, (command, reason)
