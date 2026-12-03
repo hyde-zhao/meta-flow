@@ -1,0 +1,22 @@
+id: CHG-0026
+kind: change
+title: mf release check 对生产交付库硬编码 src/meta_flow 版本源与同级目录推导
+status: open
+source_mfp: MFP-ptm-team-0010
+source_project: ptm-team
+acceptance:
+- id: A1
+  text: release check 支持通过配置指定版本源路径，或显式声明不使用 src/meta_flow 布局
+- id: A2
+  text: 未传 --source-dir 时按 workspace 注册表解析同级交付库，不依赖 contract 名称推导
+- id: A3
+  text: 可对 ptm-team、ptm-atomic 分别执行 release check 并得到可解释结果
+- id: A4
+  text: meta-flow 自身发布检查行为保持向后兼容，并有回归用例
+- id: A5
+  text: 文档说明 production 项目的版本源配置与包版本/项目版本分离口径
+created_at: '2026-12-03T02:48:13.065762+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

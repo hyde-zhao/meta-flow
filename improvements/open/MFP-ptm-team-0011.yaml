@@ -1,0 +1,97 @@
+id: MFP-ptm-team-0011
+title: 任务 bundle 派生产物治理：packet 重复落盘、worktree 快照过大与 diff 证据策略缺失
+status: accepted
+priority: should
+category: feature
+classification: change
+source:
+  project: ptm-team
+  role: manager
+  created_by: manager
+  created_at: '2026-12-03T02:21:40.685949+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: manager
+problem: "任务 bundle 中的派生产物缺少统一策略，导致重复、体积膨胀与证据可复核性不一致：\n1) `mf task show <id> --packet`\
+  \ 每次调用无条件重写 `packet.md` + `packet.sha256`（task.py:4778-4781），\n   无法只输出不落盘；packet\
+  \ 与 TASK.yaml 行级重合 28%-85%（0.0.4 T087-T090 实测）。\n2) `worktree-start.json` / `worktree-start-meta.json`\
+  \ 每任务约 776KB（239KB + 537KB），\n   占任务目录 94%（T088-T090），信息密度低。\n3) `evidence/diff.patch`\
+  \ 策略两极：0.0.4 T088/T089 为 0 字节，历史 T058/T059 各约 7MB 全量 diff；\n   无统一 commit/文件清单/摘要格式。\n\
+  结果是 bundle 名义体积大、重复文本进入上下文与评审包，而手写文档仅占小部分\n（0.0.4 平均 39KB/任务）。\n"
+context:
+  scenario: '0.0.4 任务 T087-T090（design/implement/frontend/fix）在 contract 任务 bundle
+    中生成 packet、
+
+    worktree 快照与 diff 证据；T088 经历三次派发、T089 一次 reject→重开。
+
+    分析见 manager 2026-12-03 生成的 0.0.4 文档与上下文成本分析报告（保存在工作区
+
+    `.meta-flow` 分析目录，路径由 handoff 引用）。
+
+    '
+  reproduction:
+  - '`mf task show R0-P4-T088 --packet` 生成/覆盖 tasks/T088/packet.md 与 packet.sha256；
+    再次执行仍重写（内容未变也更新文件）。'
+  - '`stat -c%s tasks/T088/worktree-start.json tasks/T088/worktree-start-meta.json`
+    → 239KB / 537KB； T088 手写文档合计约 66KB。'
+  - '`cmp` T058/T059 evidence 输入：入侵防御特性测试用例.md（1,321,813B）、 DESIGN-TDE-VIZ-FRONTEND-001.md（34,706B）、SPEC-TDE-VIZ-001.md（11,327B）逐字节相同；
+    两者 diff.patch 各约 7.1MB；T088/T089 diff.patch 0B。'
+  - 行级重合脚本（去短行）：TASK~packet = T087 50%、T088 85%、T089 72%、T090 28%； dev-record~handoff
+    7-8%。
+  expected: 'packet 支持 stdout-only / 缓存落盘 / 增量模式；worktree 快照外置或摘要化；
+
+    diff 证据统一为 commit + 变更文件清单（+ 可选截断 diff）；
+
+    内容未变化时重复调用不产生无意义重写。
+
+    '
+  actual: 'packet 无条件落盘且与 TASK.yaml 大量重复；worktree 快照全量落 contract；
+
+    diff 证据无统一策略（0B 与 7MB 并存）。
+
+    '
+  evidence:
+  - 0.0.4 文档与上下文成本分析报告（manager 2026-12-03 生成；路径见 handoff 与会话记录）
+  - meta_flow/task.py:4396 packet_text(); task.py:4778-4781 写 packet.md/packet.sha256；
+    cli.py:1381-1385 --packet 入口
+  - roadmap/R0/phases/P4/tasks/T088/{packet.md,worktree-start.json,worktree-start-meta.json,evidence/diff.patch}
+  - roadmap/R0/phases/P4/tasks/T058/T059 evidence 输入文件与 diff.patch 对比
+  affected:
+  - 所有任务 bundle（尤其 review 任务）的上下文/评审包体积与重复率
+  - contract git 体积（worktree 快照、全量 diff）
+  - 0.0.4 T087-T090；历史 T058/T059
+  - 与 MFP-ptm-team-0003（review-packet 生成失败）、MFP-ptm-team-0004（快照 mtime 误判）主题不同： 本
+    MFP 聚焦落盘策略/体积/重复，不重复报生成失败或误判。
+acceptance:
+- A. `mf task show <id> --packet` 提供 stdout-only（或 --no-write）模式；默认落盘可配置； 内容未变时重复调用不重写/不更新
+  mtime。
+- B. packet 与 TASK.yaml 的重复率降至 <20%（以 T088/T089 为样本，沿用行级重合脚本）； 或提供 --incremental 只输出
+  TASK 之外信息。
+- C. worktree 快照移出任务 bundle 或压缩为摘要，单任务快照 <50KB， 且 commit/base/分支等可复核信息不丢失。
+- D. diff 证据统一为 commit + 变更文件清单 + 行数（可选截断 diff）； 空 diff 标注原因；T088/T089 可回填 commit
+  指针。
+- E. 新增回归测试覆盖 A-D；`mf doctor` 或 `mf task validate` 对 bundle 体积/重复给出 warning（不阻断）。
+testing_plan: '以 T088/T089 样本构造测试任务：断言 --packet 各模式输出与文件写入行为、mtime 稳定性；
+
+  断言 packet 重复率阈值；断言 worktree 快照体积与摘要字段；断言 diff 摘要字段与空 diff 原因；
+
+  运行现有 task/guard/doctor 回归。
+
+  '
+rollback: '纯生成策略/格式变更，无数据迁移；历史 bundle 保持只读，可选择性迁移/忽略快照。
+
+  '
+privacy:
+  sanitized: true
+  removed: []
+source_record: CHG-0027
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-12-03T02:23:16.297943+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0011.yaml
+digest: sha256:83f90679e119ee4370bfee034f217502cfe7fbe88036f328921adb17f690d5f3

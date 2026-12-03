@@ -1,0 +1,98 @@
+id: MFP-ptm-team-0010
+title: mf release check 对生产交付库硬编码 src/meta_flow 版本源与同级目录推导
+status: accepted
+priority: should
+category: feature
+classification: change
+source:
+  project: ptm-team
+  role: manager
+  created_by: manager
+  created_at: '2026-12-02T08:46:25.968637+00:00'
+  mf_version: 1.3.0
+  platform: linux
+  agent: manager
+problem: '`mf release check` 的版本单源校验假定交付库是 meta-flow 自身布局：
+
+  硬编码 `pyproject.toml` 与 `src/meta_flow/__init__.py`，并要求
+
+  `delivery.yaml`/`RELEASE-NOTES.md`/git tag 全部等于目标版本。
+
+  生产项目交付库（ptm-team、ptm-atomic）没有 `src/meta_flow/__init__.py`，
+
+  包版本（pyproject 0.1.0）与项目交付版本（0.0.4）也不同源，导致发布检查必然失败。
+
+
+  另外，未显式传 `--source-dir` 时，工具用
+
+  `contract.name.removesuffix("-contract")` 推导同级交付库：
+
+  `ptm-contract` → `ptm`，而实际目录是 `ptm-team`，因此找不到源码目录。
+
+  '
+context:
+  scenario: '0.0.4 发布准备中执行发布一致性检查，需要覆盖 ptm-team 与 ptm-atomic
+
+    两个安装型交付库；ptm-cases 为资产库不参与版本发布。
+
+    '
+  reproduction:
+  - cd /home/hyde/projects/ptm-team/ptm-contract && mf release check --version 0.0.4
+  - mf release check --version 0.0.4 --source-dir /home/hyde/projects/ptm-team/ptm-team
+  expected: '工具应支持生产项目配置交付库版本源（如 project.yaml/delivery.yaml 指定
+
+    version_source 路径或声明包版本与项目版本分离），并按 workspace 注册表
+
+    解析同级交付库，而不是按 `<name>-contract` 名称推导；可对 ptm-team、
+
+    ptm-atomic 分别校验。
+
+    '
+  actual: "1) 不带 --source-dir 报“找不到交付源码目录”；\n2) 指定 ptm-team 后报：\n   - release_manifest:\
+    \ RELEASE-0.0.4.yaml 不存在（预期，未创建）\n   - pyproject: 0.1.0 ≠ 0.0.4\n   - source_version:\
+    \ src/meta_flow/__init__.py 不存在\n   - delivery_yaml: 0.0.3 ≠ 0.0.4\n   - release_notes:\
+    \ 缺少 ## 0.0.4 小节\n3) 即使把 delivery.yaml/RELEASE-NOTES 改到 0.0.4，source_version 仍必然失败。\n"
+  evidence:
+  - meta_flow/verify.py:367-370 PYPROJECT_REL/SOURCE_VERSION_REL 硬编码
+  - meta_flow/verify.py:491-527 delivery_version_checks
+  - meta_flow/verify.py:652-667 _resolve_source_dir 按 <name>-contract 推导
+  - 本机命令输出（2026-12-02）：`mf release check --version 0.0.4 --source-dir .../ptm-team`
+  affected:
+  - 所有 production 项目的发布检查
+  - ptm-team / ptm-atomic 0.0.4 发布门禁
+  - 当前变通：项目版本独立（delivery.yaml/RELEASE-NOTES/manifest 用 0.0.4， pyproject/源码保持包版本 0.1.0），并记录用户批准例外
+acceptance:
+- id: A1
+  text: release check 支持通过配置指定版本源路径，或显式声明不使用 src/meta_flow 布局
+- id: A2
+  text: 未传 --source-dir 时按 workspace 注册表解析同级交付库，不依赖 contract 名称推导
+- id: A3
+  text: 可对 ptm-team、ptm-atomic 分别执行 release check 并得到可解释结果
+- id: A4
+  text: meta-flow 自身发布检查行为保持向后兼容，并有回归用例
+- id: A5
+  text: 文档说明 production 项目的版本源配置与包版本/项目版本分离口径
+testing_plan: '1) 用 ptm-team/ptm-atomic 0.0.4 场景复现当前失败；
+
+  2) 增加配置后复跑，检查 release_manifest/delivery_yaml/RELEASE-NOTES/tag 校验；
+
+  3) 回归 meta-flow 自身 `mf release check`（默认路径不变）；
+
+  4) 为目录解析与版本源配置增加单元测试。
+
+  '
+rollback: 新增配置项与 workspace 解析作为兼容增强；未配置时保持现有默认行为。
+privacy:
+  sanitized: true
+  removed: []
+source_record: CHG-0026
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-12-02T08:46:45.858685+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0010.yaml
+digest: sha256:f5ba192895a1bc5c861f2765658d87f00f5f08a52c56d6ec288f462cb5955551
