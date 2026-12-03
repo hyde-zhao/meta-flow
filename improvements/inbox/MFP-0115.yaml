@@ -1,0 +1,79 @@
+id: MFP-0115
+title: 1.3.1 升级未刷新全局 agent/CLAUDE 模板，子项目升级沿用 1.3.0 旧模板
+status: submitted
+priority: should
+category: install
+classification: bug
+source:
+  project: meta-flow
+  role: maintainer
+  created_by: maintainer
+  created_at: '2026-12-03T01:28:58+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: maintainer
+problem: 1.3.1 升级路径不会刷新已存在的全局 agent/CLAUDE 模板：bootstrap 的 `_write_if_changed(force=False)`
+  对已存在且内容不同的文件直接返回 False，`mf upgrade` 调用 bootstrap 时不传 force，`mf dev install` 也不执行
+  bootstrap。结果 1.3.0 → 1.3.1 升级后 `~/.meta-flow/agents/*.md` 与 `~/.meta-flow/templates/CLAUDE.worker.md`
+  仍是 1.3.0；子项目 `mf upgrade --force` 用不带 1.3.1 内容的全局模板渲染，worker `CLAUDE.md` 缺少心跳/会话边界/输出压缩要求，且无
+  warning、无 `.new` 侧车，`mf doctor` 仍报 OK。本 MFP 只记录全局模板刷新缺口；maintainer-standalone 升级误用
+  worker 模板的问题已由 MFP-0111 覆盖，不在此重复。
+context:
+  scenario: 2026-12-03 在 meta-flow 工作区从 1.3.0 升级 1.3.1：`mf dev install --yes` → `mf
+    upgrade` 项目根/contract/子项目 `--force` → `mf doctor`，全部显示 OK；但子项目 worker `CLAUDE.md`
+    仍无 1.3.1 的心跳/会话边界/输出压缩内容，需额外执行 `mf bootstrap --force` 并重跑子项目升级才恢复。
+  reproduction:
+  - 在 1.3.0 安装的机器执行 `mf dev install --yes` 后检查 `~/.meta-flow/VERSION`，仍为 1.3.0（未执行
+    bootstrap）。
+  - 执行 `mf upgrade --project-dir <子项目> --force` 后 `grep heartbeat <子项目>/CLAUDE.md`
+    为 0；dry-run 显示 claude action=unchanged。
+  - 对比 `~/.meta-flow/templates/CLAUDE.worker.md` 与包内 `WORKER_CLAUDE`：旧文件无 heartbeat/会话边界段（2765B
+    vs 3594B）。
+  - '`mf bootstrap --force` 后再次执行 `mf upgrade --project-dir <子项目> --force`：worker
+    `CLAUDE.md` 更新，含 heartbeat 与会话边界。'
+  expected: 版本升级后（`mf dev install` 或 `mf upgrade` 任一入口），全局 `agents/*.md` 与 `templates/CLAUDE.*.md`
+    自动更新到当前工具版本；未定制的旧版覆盖前写 `.bak`；自定义内容不覆盖并写 `.new` 或明确报告，不静默跳过；子项目 upgrade 取到新模板；`mf
+    doctor` 能报告全局模板与工具版本不一致。
+  actual: bootstrap 非 force 时静默跳过已存在且不同的文件；`mf dev install` 不 bootstrap；全局 agents/CLAUDE
+    模板停留在旧版本；子项目 upgrade 沿用旧模板且无任何提示；`mf doctor --global` 仅检查文件存在，不检查版本/内容漂移。
+  evidence:
+  - '`~/.meta-flow/agents/manager.md` 与 `git show v1.3.0:agents/manager.md` 字节一致（10438B，mtime
+    未变）。'
+  - '`~/.meta-flow/templates/CLAUDE.worker.md` 无 heartbeat（2765B）；包内 `WORKER_CLAUDE`
+    含 heartbeat（3594B）。'
+  - '`mf upgrade --dry-run` 子项目 claude action=unchanged；`mf bootstrap --force` 后重跑
+    claude action=update，worker CLAUDE.md 含 heartbeat 与会话边界。'
+  - 全局 `templates/standards|artifacts` 的 `.new` 侧车与当前文件内容相同，说明刷新缺失不限于新增模板。
+  affected:
+  - src/meta_flow/global_store.py（_write_if_changed / bootstrap）
+  - src/meta_flow/install.py（upgrade_project 调用 bootstrap）
+  - src/meta_flow/cli.py（dev install 路径）
+  - ~/.meta-flow/agents 与 ~/.meta-flow/templates/CLAUDE.*.md 升级语义
+  - 子项目及无 contract 的 manager/worker CLAUDE 渲染
+acceptance:
+- 版本升级后（mf dev install 或 mf upgrade 任一入口），全局 agents/*.md 与 templates/CLAUDE.*.md 自动更新到当前工具版本；未定制的旧版覆盖前写
+  .bak；自定义内容不覆盖并写 .new 或明确报告，不静默跳过。
+- 1.3.0 → 1.3.1 迁移：子项目 mf upgrade --force 后 worker CLAUDE.md 含 1.3.1 心跳/会话边界/输出压缩内容；dry-run
+  与实际升级一致，重复 dry-run 幂等。
+- mf doctor 能发现全局模板与工具版本不一致（至少 warning），不再静默 OK。
+- 回归测试覆盖：全局 agents/CLAUDE 升级、自定义保留与 .new 提示、子项目 upgrade 取新模板。
+testing_plan: 用 1.3.0 全局模板 fixture（旧 agents/CLAUDE.worker）执行 mf dev install 与 mf upgrade；断言全局与子项目
+  CLAUDE 更新、.bak 生成、自定义文件写 .new、doctor warning；bootstrap 连续执行幂等。
+rollback: 恢复 bootstrap 非覆盖语义，或回退为显式 mf bootstrap --force 升级步骤；无数据迁移。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+related_mfp: MFP-0111（maintainer CLAUDE 误渲染已由该 MFP 覆盖；本 MFP 只补全局模板刷新缺口）
+references:
+- MFP-0111
+submitted_at: '2026-12-03T01:29:37.554707+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/meta-flow/MFP-0115.yaml
+digest: sha256:38bfdff6195cfea8a8b18db69aafe358105f21f4d7ae1283637ceb361f269890
