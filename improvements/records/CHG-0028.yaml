@@ -1,0 +1,24 @@
+id: CHG-0028
+kind: change
+title: manager 批次边界过程控制缺口：派发失败误用 reject+恢复会话，且未提醒 /clear 新会话
+status: open
+source_mfp: MFP-ptm-team-0012
+source_project: ptm-team
+acceptance:
+- id: A1
+  text: manager 提示词/技能补充「派发失败 fail-closed 处置树」：环境/工具阻塞保留 blocked 证据，修复环境后全新 worker
+    会话；明确禁止用 reject+resume/fork 或 manager 会话执行实现
+- id: A2
+  text: 派发卡模板增加派发模式与角色锚点校验（spawn 前后 mf role --json；锚点不是 worker 立即停止且不得写入），并记录误写回退步骤
+- id: A3
+  text: 批次/阶段交接模板新增「下一会话开场」小节（mf role --json、读 handoff、mf task prompt），manager 收口回复必须包含
+    /clear 或新会话提醒
+- id: A4
+  text: 提供可检查的门禁（mf doctor/任务自检/清单）能发现交接缺「下一会话开场」或批次收口缺 /clear 提醒
+- id: A5
+  text: 回归场景覆盖：worktree guard 阻塞下的正确处置（不产生无租约写入）与批次收口后的新会话恢复流程
+created_at: '2026-12-03T04:49:58.419566+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

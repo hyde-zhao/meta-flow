@@ -1,0 +1,85 @@
+id: MFP-ptm-team-0012
+title: manager 批次边界过程控制缺口：派发失败误用 reject+恢复会话，且未提醒 /clear 新会话
+status: accepted
+priority: should
+category: change
+classification: change
+source:
+  project: ptm-team
+  role: manager
+  created_by: manager
+  created_at: '2026-12-03T04:46:38.043036+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: manager
+problem: '问题 1（派发失败处置越界）：后台 worker 被 worktree 隔离 guard 阻塞后，manager 直接 `mf task reject`
+  重置任务，并用前台 print / `--resume --fork-session` 会话恢复执行。 恢复会话继承 user-tty manager 锚点（`mf
+  role`=manager），无法 `mf task start`，却继续对交付库 Write/Edit，形成无租约、非 worker 锚点的代码改动；随后只能人工保存补丁、回退并重新派发。
+  正确路径应是：判定为环境/工具阻塞 → 保留 blocked 证据 → 修复派发环境 → 全新 worker 会话； 禁止用 manager/恢复会话执行实现，禁止在角色未确认前继续写入。
+
+  问题 2（批次边界未提醒清理会话）：W2 批次完成、即将进入 W3 时，manager 只写了批次交接， 未按 PROC-R01–R04 提醒用户 `/clear`
+  或开新会话，仍在旧会话继续推进；交接中也缺少显式的 「下一会话开场」提醒（`mf role --json`、读 handoff、`mf task prompt`）。
+
+  '
+context:
+  scenario: '2026-12-03 R0-P4 W2 并行派发 T093（前端）/T095（migrate）。T093 首轮后台 worker 被 worktree
+    隔离 guard 拒绝写入；manager 用 reject + print/fork 恢复，产生 manager 锚点会话的 无租约改动；随后回退并改用全新
+    `--bg --agent worker` 会话完成。W2 验收后 manager 在旧会话 继续汇报并准备 W3，未提醒用户 `/clear`。
+
+    '
+  reproduction:
+  - manager 以 `claude --bg "<prompt>" --agent worker` 派发实现任务；worker Write 被 worktree
+    隔离 guard 拒绝
+  - manager 执行 `mf task reject <task>`，再用 `claude -p --resume <worker-session> --fork-session`
+    继续
+  - 恢复会话 `mf role --json` 返回 manager（user-tty 锚点覆盖），`mf task start` 被角色检查拒绝
+  - 但该会话仍成功 Write/Edit 交付库文件（无 lease），git status 出现未归属改动；manager 需 kill 进程、保存 WIP
+    补丁、git checkout 回退、重新派发
+  - W2 两任务 accept 后，manager 写 handoff 并直接计划 W3，未输出 /clear 或新会话提醒
+  expected: 1) 派发失败按 fail-closed 处置树：环境/工具阻塞保留 blocked 证据，修复环境后全新 worker 会话； 禁止 manager/恢复/fork
+    会话代执行；任何写入前先校验 `mf role --json` 角色与锚点。 2) 批次/阶段收口时 manager 必须显式提醒 `/clear` 或新会话，并给出下一会话开场命令序列；
+    交接模板包含「下一会话开场」小节，旧会话不得继续下一批次。
+  actual: 1) 实际使用 reject+resume/fork，恢复会话误以 manager 锚点写入交付库，产生无租约改动与额外回退/重派； 2) W2
+    收口未提醒 /clear，交接缺「下一会话开场」小节，旧会话直接准备 W3。
+  evidence:
+  - ptm-contract/roadmap/R0/phases/P4/tasks/T093/handoff.md（首轮 BLOCKED：worktree 隔离；后续角色锚点不匹配）
+  - ptm-contract/roadmap/R0/phases/P4/tasks/T093/evidence/fork-wip.patch（越权会话 WIP，需回退）
+  - /home/hyde/projects/ptm-team/.meta-flow/dispatch/DISPATCH-R0-P4-T093.md（reject/重派记录）
+  - ptm-contract/handoffs/HANDOFF-R0-P4-W2.md（批次交接，缺下一会话开场提醒）
+  - 关联：MFP-0002（worktree 隔离工具缺口）、MFP-0039/MFP-0072（user-tty 锚点全局覆盖）
+  affected:
+  - meta-flow manager prompt / skills（派发失败处置、阶段批次收口）
+  - templates/DISPATCH-CARD.md、templates/HANDOFF.md
+  - manager/worker 角色文档与会话边界规则（PROC-R01–R04）
+  - 后续并行 worker 派发与阶段切换
+acceptance:
+- id: A1
+  text: manager 提示词/技能补充「派发失败 fail-closed 处置树」：环境/工具阻塞保留 blocked 证据，修复环境后全新 worker
+    会话；明确禁止用 reject+resume/fork 或 manager 会话执行实现
+- id: A2
+  text: 派发卡模板增加派发模式与角色锚点校验（spawn 前后 mf role --json；锚点不是 worker 立即停止且不得写入），并记录误写回退步骤
+- id: A3
+  text: 批次/阶段交接模板新增「下一会话开场」小节（mf role --json、读 handoff、mf task prompt），manager 收口回复必须包含
+    /clear 或新会话提醒
+- id: A4
+  text: 提供可检查的门禁（mf doctor/任务自检/清单）能发现交接缺「下一会话开场」或批次收口缺 /clear 提醒
+- id: A5
+  text: 回归场景覆盖：worktree guard 阻塞下的正确处置（不产生无租约写入）与批次收口后的新会话恢复流程
+testing_plan: '1) 在临时生产工作区模拟后台 worker 被 worktree guard 阻塞，验证 manager 不 reject+resume，
+  保留 blocked 证据并用全新 worker 会话完成；2) 模拟 user-tty manager 锚点，验证恢复/ fork 会话在写入前停止； 3)
+  批次收口检查 handoff 是否含「下一会话开场」与回复是否含 /clear 提醒；4) 对模板与检查脚本做正负向用例。 '
+rollback: 仅文档/模板/检查清单变更；回退模板与提示词即可，不改变任务状态机。
+privacy:
+  sanitized: true
+  removed: []
+source_record: CHG-0028
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-12-03T04:47:44.238412+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0012.yaml
+digest: sha256:224ff903fd4a6cb66a1562dc23c0b668cf4576dee1a48ddf873a335d300702cd
