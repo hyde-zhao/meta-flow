@@ -4,7 +4,7 @@
 
 ## 状态
 
-**v1.3.1 / R3 1.3.x（P4：R3 上下文与文档冗余治理）**。当前已实现安装/升级、工作区、MFP、P1–P6 发布列车、WIDP、角色/守卫/状态/发布可用性治理、后台任务心跳/监视与质量/控制闭环：
+**v1.3.2 / R3 1.3.x（P4：发布/升级链、派发批次与记录模式治理）**。当前已实现安装/升级、工作区、MFP、P1–P6 发布列车、WIDP、角色/守卫/状态/发布可用性治理、后台任务心跳/监视与质量/控制闭环：
 
 ```text
 mf bootstrap
@@ -21,9 +21,11 @@ mf task graph/plan/next/release/summary
 mf task withdraw                         # 提交后自撤回（下游未处理）
 mf task review dispatch <review-id> ...  # 自动 reviewer（spawn-requested/fallback）
 mf bug add/list/show --packet/update/close
+mf bug triage <id> --decision fix|defer|reject --target <v/R> --reason <text>  # 记录/排期/实施三态（1.3.2）
 mf knowledge add/list/show/render
 mf verify record/list/show/index
 mf release freeze/check/list/show
+mf release preflight [--reset]           # 发布/升级固定清单与失败记录恢复（1.3.2）
 mf context show/expand/log/policy        # expand 支持 --start/--end/--max-bytes 分段
 mf archive list/show/authorize/revoke/export  # 默认 deny，需用户 TTY grant
 mf maintainer authorize-external --action '<动作>' --reason '<原因>'
@@ -35,17 +37,22 @@ mf role --as <role> --reason <text>   # 仅用户终端
 mf hook pretool / mf hook session-start
 ```
 
-1.3.1 聚焦 R3 P4 范围（REQ-0030：上下文与文档冗余治理；SP-06 W1–W3）：
-后台任务心跳/监视与派发卡、P4/P5 spec_lite 派发、packet/review-packet 瘦身与
-证据组织、读取策略与大文件入口索引、工具输出压缩、1.3.1 文档治理（F3/F6 修正）。
-1.3.0 为 R3 首发（REQ-0029：角色职责/项目身份/任务派发、guard 误伤与 shell 路径、
-提交/状态/rework、install/upgrade 与发布门禁、MFP 粒度规则；SP-01..05；历史）。
-1.3.0 只做“能用”，安全硬化（branch guard/外部动作绕过）延后 R4；
-REQ-0014/0022（DSH Web/非 CLI 确认渠道）保留长远目标。发布门残余风险（用户确认）：
-W4 PASS_WITH_RISK/F1/F2（1.3.1）、BUG-0026（F4）、BUG-0019/0020（branch guard）、
-F5/F7/F9、T014 R1–R4。R2 1.2.x（1.2.0 首发
-P1–P6/WIDP；1.2.1–1.2.3 热修复与增量）、R1 1.1.x 与 R0 1.0.x 历史见
-[RELEASE-NOTES](RELEASE-NOTES.md)。
+1.3.2 聚焦 R3 P4 补丁范围（REQ-0031：发布/升级链、派发批次与记录模式治理）：
+发布/升级 preflight 与 production 版本源配置、全局模板刷新与历史
+`templates/agents` 迁移、授权 annotated tag push 与 push 管道解析、后台 worker
+共享 checkout、记录/排期/实施三态、派发失败 fail-closed 与批次收口、任务卡
+`--from` 字段完整性。
+1.3.1 为 R3 P4 上下文与文档冗余治理（REQ-0030：心跳/监视、spec_lite、packet
+瘦身、读取策略、输出压缩、文档治理；历史）。1.3.0 为 R3 首发（REQ-0029：角色
+职责/项目身份/任务派发、guard 误伤与 shell 路径、提交/状态/rework、
+install/upgrade 与发布门禁、MFP 粒度规则；SP-01..05；历史）。
+1.3.2 非目标：R4 安全硬化（branch guard/外部动作绕过）、成本治理
+（MFP-0116/0117/0120）、REQ-0014/0022；MFP-0119 清单审批/例外字段消费为
+独立项。发布门残余风险（用户确认）：preflight 记录非防篡改（R4 签名）、
+MFP-0011 并行快照（P5）、宿主 `worktree.bgIsolation` 语义、W4
+PASS_WITH_RISK/F1/F2（1.3.1）、BUG-0026（F4）、BUG-0019/0020、F5/F7/F9、
+T014 R1–R4。R2 1.2.x（1.2.0 首发 P1–P6/WIDP；1.2.1–1.2.3 热修复与增量）、
+R1 1.1.x 与 R0 1.0.x 历史见 [RELEASE-NOTES](RELEASE-NOTES.md)。
 
 ## 安装
 
@@ -53,11 +60,12 @@ P1–P6/WIDP；1.2.1–1.2.3 热修复与增量）、R1 1.1.x 与 R0 1.0.x 历�
 
 ```bash
 UV_NO_CACHE=1 uv tool install --force git+ssh://git@github.com/hyde-zhao/meta-flow@main
-mf --version        # 应为 1.3.1
+mf --version        # 应为 1.3.2
 mf bootstrap
 ```
 
-> 1.3.1 为 R3 P4 维护发布；发布后可用 `@v1.3.1` 安装。1.3.0 为 R3 首发（历史）。同版本号源码迭代必须带
+> 1.3.2 为 R3 P4 维护发布；发布后可用 `@v1.3.2` 安装。1.3.1 为 R3 P4 维护发布
+> （历史），1.3.0 为 R3 首发（历史）。同版本号源码迭代必须带
 > `UV_NO_CACHE=1` 或 `--reinstall`（MFP-0029）。
 
 生成 `~/.meta-flow/`：
@@ -130,6 +138,14 @@ manager 的评审/变更流程。安装状态记录在工作区根 `.meta-flow/t
   `mf upgrade --dry-run` 对 install/全局 manifest 版本不一致给出 warning 或非零判定；
   `mf install claude --agent maintainer --project-dir <root>` 支持未接入项目的
   maintainer bootstrap（安装到 `<root>/.meta-flow/maintainer`）。
+
+1.3.2 安装/升级行为：worker 的项目级 `.claude/settings.json` 合并
+`worktree.bgIsolation=none`（已有值不覆盖，非法配置 fail-closed，卸载条件移除）；
+`mf dev install`/`mf upgrade`/`mf bootstrap` 刷新全局 agents/CLAUDE 模板并迁移
+历史 `templates/agents/*.md`（备份 `.bak`），未定制旧版写 `.bak`、自定义写
+`.new`；`mf upgrade` 升级 install.yaml 声明的全部 agents（含 reviewer）并回填
+workspace `project_kind`；`mf doctor` 报告全局模板漂移；`mf release preflight`
+校验安装面、授权与发布门禁。详见 [docs/UPGRADE-1.3.2.md](docs/UPGRADE-1.3.2.md)。
 
 1.3.1 安装/升级行为：无安装面变更；新增 `mf task heartbeat/watch`、
 `mf task create --spec-lite` 与后台派发卡模板 `templates/DISPATCH-CARD.md`，
@@ -567,11 +583,16 @@ mf release show
 - 版本一致性（MFP-0028）：冻结前校验交付库版本单源——`pyproject.toml`、
   源码 `__version__`、`delivery.yaml`、`RELEASE-NOTES.md`、git tag 与发布清单
   `release/RELEASE-<version>.yaml` 必须一致，任一处不一致时失败（不得静默沿用
-  旧版本号）。交付源码目录默认探测当前目录与契约同级交付库，也可显式
-  `--source-dir`。`mf release check [--require-tag] [--json]` 做发布前/后审计：
-  一致返回 0，不一致返回 1 并列出失败字段；`--require-tag` 要求 `v<version>`
-  tag 存在，且 tag 指向的 `pyproject.toml`/源码版本必须与目标版本一致。
-  版本一致性属技术校验，`--force` 不可绕过。
+  旧版本号）。production 交付库可在 `delivery.yaml` 用可选 `version_sources`
+  指定 `pyproject`/`source` 相对路径（`false` 关闭该项；key 缺失 = 默认
+  `pyproject.toml`/`src/meta_flow/__init__.py`；绝对路径与 `..` 越界被拒绝）。
+  交付源码目录按 `--source-dir` > release task 的 `project_dir`/`delivery` >
+  workspace 注册表（唯一候选或 cwd）解析；多个候选 fail-closed 并提示
+  `--source-dir`，无可用注册候选时回退契约同级目录。`mf release check
+  [--require-tag] [--json]` 做发布前/后审计：一致返回 0，不一致返回 1 并列出
+  失败字段；`--require-tag` 要求 `v<version>` tag 存在，且 tag 指向的
+  `pyproject.toml`/源码版本必须与目标版本一致。版本一致性属技术校验，
+  `--force` 不可绕过。
 - 版本策略：优先读取 ROADMAP 的 `version_major`/`version_range` 声明映射（支持
   R0/V1 1.0.x）；未声明的 MAJOR 不一致默认拒绝。`--force` 必须带
   `--reason` 与 `--approved-by`，并写入发布清单 `override` 与 ledger。

@@ -43,6 +43,7 @@ def _review_env(tmp_path, monkeypatch):
         "高风险改动",
         risk="high",
         delivery="frontend",
+        allowed_paths=["src/**"],
         review_scope=["src/**"],
         acceptance=_acceptance(),
     )

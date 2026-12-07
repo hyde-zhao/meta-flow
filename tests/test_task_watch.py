@@ -55,13 +55,15 @@ def env(tmp_path, monkeypatch):
     }
 
 
-def _create(env, *, risk="low"):
+def _create(env, *, risk="low", wave="W1"):
     result = create_task(
         env["root"],
         "heartbeat/watch 测试",
         risk=risk,
         delivery="frontend",
+        allowed_paths=["src/**"],
         acceptance=_acceptance(),
+        wave=wave,
     )
     return result["task"]
 
@@ -190,7 +192,8 @@ def test_heartbeat_requires_in_progress_and_valid_lease(env, monkeypatch):
     assert exc.value.code == 3
 
     # manager 不能给 worker 实现任务写心跳
-    task_id2 = _create(env)
+    # 不同 wave：本测试关注心跳角色校验，避免与已 in_progress 任务同 wave 写冲突
+    task_id2 = _create(env, wave="W2")
     start_task(env["root"], task_id2)
     monkeypatch.setenv("MF_ROLE", "manager")
     with pytest.raises(TaskError) as exc:

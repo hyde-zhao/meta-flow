@@ -119,6 +119,73 @@ def _managed_templates() -> dict[str, str]:
 _MANAGED_TREE_KINDS = ("agents", "claude", "workspace")
 
 
+def _legacy_agent_override_paths(home: Path) -> list[tuple[str, Path]]:
+    """列出历史覆盖位置 ``templates/agents/*.md`` 中的受管 agent 文件。
+
+    MFP-0125：1.3.2 之前的安装镜像读取顺序把该位置放在 ``agents/`` 之前，
+    升级后旧文件会遮蔽已刷新的当前模板。非受管文件保持原样。
+    """
+    directory = home / "templates" / "agents"
+    if not directory.is_dir():
+        return []
+    managed = set(_managed_agent_templates())
+    return [
+        (path.stem, path)
+        for path in sorted(directory.glob("*.md"))
+        if path.stem in managed
+    ]
+
+
+def _legacy_backup_path(path: Path) -> Path:
+    """历史模板备份路径：优先 ``<file>.bak``；已存在且内容不同则递增序号。"""
+    backup = path.with_suffix(path.suffix + ".bak")
+    if not backup.exists():
+        return backup
+    try:
+        if backup.read_text(encoding="utf-8") == path.read_text(encoding="utf-8"):
+            return backup
+    except OSError:
+        pass
+    index = 1
+    while True:
+        candidate = path.with_suffix(path.suffix + f".bak.{index}")
+        if not candidate.exists():
+            return candidate
+        index += 1
+
+
+def _migrate_legacy_agent_templates(
+    home: Path, *, dry_run: bool = False
+) -> list[dict[str, str]]:
+    """迁移历史 ``templates/agents/*.md`` 覆盖位置（MFP-0125）。
+
+    升级后当前模板位于 ``agents/*.md``；历史位置文件会遮蔽新内容。迁移时
+    先把历史文件内容备份为 ``<file>.bak``（不覆盖不同内容的既有备份），再删除
+    历史位置文件，并在计划中报告。``dry_run=True`` 只报告、不写文件。
+    """
+    migrations: list[dict[str, str]] = []
+    for name, path in _legacy_agent_override_paths(home):
+        backup = _legacy_backup_path(path)
+        entry = {
+            "agent": name,
+            "path": str(path),
+            "backup": str(backup),
+            "action": "migrate" if dry_run else "migrated",
+        }
+        if not dry_run:
+            try:
+                content = path.read_text(encoding="utf-8")
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                backup.write_text(content, encoding="utf-8")
+                path.unlink()
+            except OSError as exc:
+                # 单个历史文件迁移失败不阻断 bootstrap；在计划中显式报告
+                entry["action"] = "error"
+                entry["error"] = str(exc)
+        migrations.append(entry)
+    return migrations
+
+
 def _missing_managed_tree_state(state_path: Path) -> bool:
     """全局模板状态是否缺少 agents/claude/workspace 树记录（旧库迁移信号）。
 
@@ -162,6 +229,10 @@ def bootstrap(
     ``tool_version`` 改写为新版本，之后新 mf 无法仅凭版本号识别迁移；因此
     ``template-state.yaml`` 缺少 agents/claude/workspace 任一树记录时同样按
     一次性迁移语义强制刷新受管模板并写 ``.bak``。
+
+    MFP-0125：历史覆盖位置 ``templates/agents/*.md`` 会遮蔽已刷新的
+    ``agents/*.md``；bootstrap 会把受管 agent 的历史文件备份为 ``.bak`` 后
+    清理，并在计划/输出中报告迁移结果（``dry_run`` 只报告）。
     """
     home = global_home()
     old: dict[str, Any] = {}
@@ -254,8 +325,27 @@ def bootstrap(
             dry_run=dry_run,
         ),
     ]
+    legacy_migrations = _migrate_legacy_agent_templates(home, dry_run=dry_run)
+    migrated_backups = [
+        item["backup"] for item in legacy_migrations if item["action"] != "error"
+    ]
     if plan_out is not None:
-        plan_out["templates"] = template_sync.summarize(trees)
+        if migrated_backups:
+            agents_tree = next(
+                (tree for tree in trees if tree.get("kind") == "agents"), None
+            )
+            if isinstance(agents_tree, dict):
+                backups = agents_tree.setdefault("backups", [])
+                if isinstance(backups, list):
+                    backups.extend(migrated_backups)
+        summary = template_sync.summarize(trees)
+        if migrated_backups:
+            summary["mutations"] = int(summary.get("mutations") or 0) + len(
+                migrated_backups
+            )
+        if legacy_migrations:
+            summary["legacy_agent_templates"] = legacy_migrations
+        plan_out["templates"] = summary
         plan_out["managed_templates"] = {
             str(tree.get("kind")): tree for tree in trees
         }

@@ -59,6 +59,7 @@ def test_self_review_denied(env, monkeypatch):
         risk="medium",
         review_mode="independent",
         delivery="frontend",
+        allowed_paths=["src/**"],
         acceptance=_acceptance(),
     )
     task_id = result["task"]

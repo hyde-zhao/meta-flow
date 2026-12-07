@@ -72,6 +72,7 @@ def test_trace_closure_and_orphan_check(tmp_path, monkeypatch):
         root,
         "实现登录",
         risk="low",
+        allowed_paths=["src/**"],
         acceptance=_acceptance(),
         inputs={"requirements": ["REQ-0001"], "specs": ["SPEC-001"]},
     )
@@ -104,11 +105,13 @@ def test_accepted_fix_task_with_open_bug_is_orphan(tmp_path, monkeypatch):
     root, contract = _env(tmp_path, monkeypatch)
     req.add_requirement(root, "修复崩溃", acceptance=["不崩溃"])
     bug_item = bug.add_bug(root, "崩溃", severity="major", related_reqs=["REQ-0001"])
+    bug.triage_bug(root, bug_item["id"], decision="fix", target="R1", reason="测试排期")
     create_task(
         root,
         "修复崩溃",
         kind="fix",
         risk="low",
+        allowed_paths=["src/**"],
         fixes=[bug_item["id"]],
         acceptance=_acceptance(),
         inputs={"requirements": ["REQ-0001"]},
@@ -145,6 +148,7 @@ def test_task_minimal_fields_and_human_summary(tmp_path, monkeypatch):
         root,
         "登录接口",
         risk="low",
+        allowed_paths=["src/**"],
         acceptance=_acceptance(),
         module="auth",
         spec_ids=["SPEC-001"],
@@ -162,8 +166,12 @@ def test_cli_active_defaults_and_trace_check(tmp_path, monkeypatch, capsys):
     root, contract = _env(tmp_path, monkeypatch)
     req.add_requirement(root, "登录", acceptance=["成功"])
     req.update_requirement(root, "REQ-0001", status="in_roadmap")
-    create_task(root, "已完成", risk="low", acceptance=_acceptance())
-    create_task(root, "进行中", risk="low", acceptance=_acceptance())
+    create_task(
+        root, "已完成", risk="low", allowed_paths=["src/**"], acceptance=_acceptance()
+    )
+    create_task(
+        root, "进行中", risk="low", allowed_paths=["src/**"], acceptance=_acceptance()
+    )
     _finish_task(root, contract, "R1-P1-T001")
 
     capsys.readouterr()

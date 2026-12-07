@@ -1,5 +1,51 @@
 # Changelog
 
+## 1.3.2 — 2026-12-07
+
+R3 P4 维护发布（REQ-0031：1.3.2 方案 M：发布/升级链、派发批次与记录模式治理）。
+完整内容见 [RELEASE-NOTES](RELEASE-NOTES.md)。
+
+### Added
+
+- `mf release preflight`：发布/升级固定清单（角色/授权/模板/版本/doctor/
+  push guard 探针，fail-closed，24h 记录）；`--reset` 审计化清除失败记录并写
+  ledger（MFP-0118/0126）。
+- production 交付库 `delivery.yaml.version_sources`：`pyproject`/`source`
+  相对路径或 `false`，源码目录按 `--source-dir` → release task → workspace
+  注册表 → 旧名称回退解析（MFP-0119）。
+- 后台 worker 安装 `worktree.bgIsolation=none` 项目级合并（fail-closed、
+  不覆盖既有值、条件卸载）；派发卡共享 checkout 约束（MFP-0122）。
+- BUG `triage` 三态（pending/scheduled/deferred/rejected/implementing）、
+  `mf bug triage`、`--fixes` fail-closed、`next_action=triage_bug`、
+  manager `bug-intake` 技能（MFP-0127）。
+- 派发失败 fail-closed 处置树、派发卡角色锚点校验、交接「下一会话开场」与
+  `/clear` 收口提醒、`mf doctor process` 门禁（MFP-0121）。
+- `mf task create --from` 完整持久化 `allowed_paths`/`deliverables`/`inputs`，
+  空路径/不可读 inputs 在 create/validate/start 拒绝或警告（MFP-0123）。
+
+### Changed
+
+- `workspace_upgrade` 覆盖 `<root>/.meta-flow/maintainer`；preflight 只对失败项
+  打印 fix 并按固定修复顺序；补测过期/版本/digest/tag SKIP 路径（MFP-0126）。
+- 安装镜像优先 `agents/*.md`，历史 `templates/agents/*.md` 备份 `.bak` 后清理
+  （MFP-0125）。
+
+### Fixed
+
+- `mf upgrade` 升级 install.yaml 声明的全部 agents（含 reviewer）、回填
+  workspace `project_kind`、maintainer 目录使用 `MAINTAINER_CLAUDE`（MFP-0111）。
+- `mf dev install`/`mf upgrade`/`mf bootstrap` 刷新全局 agents/CLAUDE 模板，
+  未定制旧版写 `.bak`、自定义写 `.new`；一次性迁移检测不依赖 manifest 版本
+  （MFP-0115、BUG-0045）。
+- 授权后的 annotated `v<version>` tag push 可用；push 解析忽略 shell 重定向/
+  管道片段（MFP-0113/0114）。
+
+### Residual risks
+
+- preflight 记录非防篡改（同 OS 用户；签名/密钥锚留 R4，manager 接受）；
+  MFP-0011 并行快照互污染仍按 P5（1.3.2 以写域不重叠缓解）；宿主
+  `worktree.bgIsolation` 语义需升级复核；1.3.0/1.3.1 已接受风险不变。
+
 ## 1.3.1 — 2026-12-02
 
 R3 P4 维护发布（REQ-0030：R3 上下文与文档冗余治理；SP-06 W1–W3）。完整内容见

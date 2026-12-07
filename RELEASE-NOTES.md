@@ -1,5 +1,143 @@
 # 发布说明
 
+## 1.3.2（V1/R3 P4：发布/升级链、派发批次与记录模式治理）
+
+- 版本：1.3.2（V1/R3 P4 维护发布）
+- 日期：2026-12-07
+- 状态：**P4 发布候选（准备完成，未发布）**。版本单源同步
+  `pyproject.toml`、`src/meta_flow/__init__.py`、`delivery.yaml` 与本节；
+  正式 freeze、preflight、安装/升级 smoke、annotated tag、push 与安装面发布由
+  maintainer 在用户显式授权后执行；契约库 `release/RELEASE-1.3.2.yaml` 与真实
+  contract 同步同由 maintainer 完成。
+- 范围：REQ-0031（1.3.2 方案 M）。收口 1.3.0/1.3.1 暴露的发布/升级链缺陷，
+  并修复后台派发与批次边界的过程控制缺口：P0 修复 MFP-0111/0113/0114/0115/0118
+  与 1.3.2 新增 MFP-0119/0121/0122/0123/0125/0126/0127；关联 BUG-0045。
+- 非目标：R4 安全硬化（MFP-0046/0052/0053/0124、MFP-0126 R2 的签名/密钥锚、
+  BUG-0026/0019/0020）；MFP-0116/0117/0120 成本治理；REQ-0014/0022；
+  MFP-0119 的 `branch_override` 消费作为独立项，不在本版本。
+
+### Added
+
+- **发布/升级 preflight（MFP-0118，T028/T040）**：`mf release preflight --version <v>`
+  固定清单一次检查角色（maintainer）、外部授权（release/git push/git tag）、
+  全局模板与工具版本、根/contract/maintainer/子项目安装与 `mf upgrade --dry-run`
+  幂等、doctor/skill validate、版本单源与 push guard 探针；失败 fail-closed 且
+  只对失败项打印修复命令，修复顺序固定为 dev install → bootstrap → upgrade →
+  doctor/skill validate → 角色/授权 → preflight。preflight 记录写入
+  `<workspace>/.meta-flow/release-preflight/<v>.yaml`（24h 有效，含 manifest
+  digest 与 tool 版本）；`mf release check` 默认要求记录新鲜；`mf release
+  freeze` 仅在存在失败记录时拒绝，无记录时不阻塞。
+- **preflight 失败记录恢复（MFP-0126 R3，T040）**：
+  `mf release preflight --reset --version <v> --reason <原因>` 只删除失败/
+  无法解析记录并写 ledger `release.preflight.reset`；不改变发布清单/tag；
+  通过状态记录拒绝 reset。
+- **production 交付库版本源配置（MFP-0119，T036）**：`delivery.yaml` 可选
+  `version_sources`（`pyproject`/`source` 相对路径或 `false`；key 缺失 =
+  默认路径），绝对路径与 `..` 拒绝；源码目录按 `--source-dir` → release task
+  `project_dir` → workspace 注册表（唯一/cwd；多候选 fail-closed）→ 旧名称
+  回退解析；包版本与项目交付版本可分离。
+- **后台 worker 共享 checkout（MFP-0122，T037）**：worker 安装/升级/卸载合并
+  项目级 `.claude/settings.json` 的 `worktree.bgIsolation=none`（已有值不覆盖、
+  非法配置 fail-closed），后台 worker 可在共享 checkout 写 `allowed_paths`；
+  派发卡与 `docs/BACKGROUND-WORKER-1.3.2.md` 记录并行写域约束与 MFP-0011 残余。
+- **记录/排期/实施三态（MFP-0127，T039）**：BUG 可选 `triage`
+  （pending/scheduled/deferred/rejected/implementing）与 `mf bug triage`；
+  `mf task create --fixes` 对 pending/deferred/rejected fail-closed；
+  `next_action` 为 `triage_bug` 且不诱导建任务；manager `bug-intake` 技能；
+  旧 BUG 推导 `(derived)` 不批量写回。
+- **派发失败 fail-closed 与批次收口（MFP-0121，T042）**：manager 提示词/技能
+  派发失败处置树（保留 blocked 证据、全新 worker 会话、禁止 reject+resume/fork
+  或 manager 代执行）；派发卡增加 `dispatch_mode` 与 spawn 前后 `mf role --json`
+  锚点校验、误写回退步骤；交接模板增加「下一会话开场」与 `/clear` 收口提醒；
+  `mf doctor process` 可检查交接缺项。
+- **任务创建 --from 字段完整性（MFP-0123，T035）**：`mf task create --from`
+  完整持久化 `allowed_paths`/`deliverables`/`inputs`；fix/implement 任务的空
+  路径与不可读 inputs 在 create/validate/start 时给出 error/warning，不再静默
+  生成必然 BLOCKED 的卡。
+
+### Changed
+
+- **preflight 残余修复（MFP-0126 R1/R4/R5，T040）**：`workspace_upgrade` 覆盖
+  `<root>/.meta-flow/maintainer`（存在 `install.yaml` 时）；非 JSON 输出只对
+  失败项打印 fix；补测过期/tool_version 不一致/digest 漂移/tag 未创建 SKIP；
+  `release_check`/`release_freeze` API 的 `require_preflight` 默认 False 属内部
+  语义，CLI 默认 True，边界写入 docstring 并有对照测试。
+- **历史 `templates/agents` 迁移（MFP-0125，T041）**：安装镜像优先读取
+  `agents/*.md`；历史 `templates/agents/*.md` 在 bootstrap/upgrade/dev install
+  时备份为 `.bak` 后清理，结果在 dry-run 与 upgrade 输出报告；无历史文件时
+  行为不变。
+- **文档**：新增 `docs/UPGRADE-1.3.2.md`、`docs/USER-MANUAL-1.3.2-UPDATES.md`、
+  `docs/BACKGROUND-WORKER-1.3.2.md`、`docs/RECORD-MODE-1.3.2.md`、
+  `docs/DISPATCH-FAILURE-1.3.2.md`、`release/UPGRADE-1.3.2.md`；
+  `README`/`USER-MANUAL`/`CHANGELOG` 同步 1.3.2 范围。
+
+### Fixed
+
+- **MFP-0111（T026）**：`mf upgrade` 按 install.yaml 声明的 agents（含
+  reviewer）升级；回填 workspace.yaml 缺失的 `project_kind`；maintainer 独立
+  安装目录使用 `MAINTAINER_CLAUDE` 渲染 CLAUDE.md，不再落入 worker 分支。
+- **MFP-0115（T026）**：`mf dev install`/`mf upgrade`/`mf bootstrap` 刷新全局
+  `agents/*.md` 与 `templates/CLAUDE.*.md` 到当前工具版本；未定制旧版覆盖前写
+  `.bak`，自定义内容不覆盖并写 `.new`/显式报告；包含“旧 mf 先改写 manifest 版本”
+  场景下的一次性迁移检测（依据 `template-state.yaml` 缺失的 agents/claude/
+  workspace 状态树）。
+- **BUG-0045（T026）**：`mf doctor --global`/`mf doctor` 比较全局受管模板与
+  工具版本，模板漂移不再静默 OK。
+- **MFP-0113（T024）**：经用户授权的外部动作下，maintainer 可推送与发布清单
+  匹配的 annotated tag `v<version>`；tag 删除、`--all`/`--mirror`/`--tags` 与
+  动态/不可解析 ref 仍拒绝。
+- **MFP-0114（T024）**：git push 解析忽略 shell 重定向/管道片段（`2>&1`、
+  `| tail`、`> file`、`< /dev/null`），与无重定向判定一致；真实多 refspec 仍
+  拒绝。
+
+### Residual risks（DP-R3-P4-1.3.2 已接受；发布门由 manager/用户确认）
+
+- **MFP-0126 R2：preflight 记录不是防篡改安全边界（manager 接受，签名留 R4
+  保留/补齐）**：记录只防“旧记录复用/清单变更后复用”（同一 OS 用户信任；
+  24h 过期；`manifest_digest`/`tool_version`），不防伪造；HMAC/密钥锚、记录
+  纳入发布清单附件等硬化项留 R4 保留/补齐，1.3.2 不声称防伪造。
+- **MFP-0122：项目级 `worktree.bgIsolation=none` 影响面（manager 接受）**：
+  安装/升级向 worker 项目级 `.claude/settings.json` 写入该键，关闭宿主对后台
+  会话的 worktree 隔离要求；不放宽任务租约、`allowed_paths` 与外部动作 guard，
+  manager/designer/maintainer 的项目级 settings 不受影响。共享 checkout 下
+  并行任务快照互污染（MFP-0011）以写域不重叠 + `mf task graph` 冲突检查缓解
+  并在派发卡记录；MFP-0011 按 P5。
+- **MFP-0127 A5：LLM 自由文本行为仅靠会话验收证据（manager 接受）**：
+  LLM 自由文本歧义判断不在自动化范围（固定 CLI 场景由
+  `tests/test_record_mode.py` 与证据场景脚本覆盖），由会话验收证据补足；
+  1.3.2 不声称自动化覆盖该行为。
+- 宿主 Claude Code `worktree.bgIsolation` 键名/语义需在宿主升级后复核；
+  EnterWorktree 方案留 1.3.3+。
+- 1.3.1 及更早全局模板无状态记录，一次性迁移无法区分“未定制旧版”与“曾手工
+  修改”；升级时受管模板写 `.bak`，自定义内容需从 `.bak` 恢复后重新应用。
+- branch guard/外部动作绕过（BUG-0026、BUG-0019/0020）与 REQ-0014/0022 仍按
+  R4 / 长远目标处理，1.3.2 不降低也不新增相关承诺。
+
+### Upgrade notes
+
+- 详细步骤见 `docs/UPGRADE-1.3.2.md` 与 `release/UPGRADE-1.3.2.md`：
+  `mf dev install --yes` → `mf bootstrap --force`（如需）→ 根/contract/
+  maintainer/子项目 `mf upgrade --dry-run` 后实际 upgrade → `mf doctor --global`
+  与 `mf skill validate` → 角色切换/外部授权 → `mf release freeze` →
+  `mf release preflight` → annotated tag → `mf release check --require-tag`。
+  顺序不得颠倒：preflight 依赖 freeze 生成的发布清单。
+- 1.3.1→1.3.2 升级会刷新全局 agents/CLAUDE 模板（旧受管模板写 `.bak`）并迁移
+  历史 `templates/agents/*.md`；无数据迁移。
+- BUG 记录模式：新 BUG 默认 `triage: pending`；旧 BUG 按 status/fix_task 推导
+  `(derived)`，不批量写回；`--fixes` 建卡前需 `mf bug triage`。
+- production 交付库（非 meta-flow 布局）按 `docs/UPGRADE-1.3.2.md` §6.2 配置
+  `delivery.yaml.version_sources`；未配置且无默认路径时按默认检查失败并给出
+  配置指引。
+
+### Evidence
+
+- 版本一致性：`pyproject.toml`、`src/meta_flow/__init__.py`、`delivery.yaml`
+  与本节均为 1.3.2；交付库 `release/RELEASE-1.3.2.yaml` 同版本。
+- 回归：W1 任务 T036–T042 自验与本发布任务证据见任务 bundle；全量
+  `uv run --frozen pytest -q`、`uv run --frozen ruff check`。
+- freeze/preflight/smoke/tag/push 证据由 maintainer 在用户授权后按发布步骤表
+  执行；本发布说明不构成已发布声明。
+
 ## 1.3.1（V1/R3 P4：R3 上下文与文档冗余治理）
 
 - 版本：1.3.1（V1/R3）

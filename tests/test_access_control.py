@@ -343,7 +343,9 @@ def test_cli_task_create_autobinds_from_subproject_cwd(env, monkeypatch):
 def test_worker_guard_blocks_sibling_project_read_write(env, monkeypatch):
     root, frontend, backend = env["root"], env["frontend"], env["backend"]
     monkeypatch.chdir(frontend)
-    result = create_task(root, "前端任务", risk="low", acceptance=_acceptance())
+    result = create_task(
+        root, "前端任务", risk="low", allowed_paths=["src/**"], acceptance=_acceptance()
+    )
     start_task(root, result["task"], owner="worker1")
     backend_file = backend / "src" / "main.py"
     backend_file.parent.mkdir(parents=True, exist_ok=True)
@@ -366,6 +368,7 @@ def test_cross_subproject_read_allowed_write_denied(env, monkeypatch):
         "跨子项目只读验证",
         risk="low",
         delivery="frontend",
+        allowed_paths=["src/**"],
         scope_mode="cross_subproject",
         scope_projects=["frontend", "backend"],
         scope_operations=["read", "test"],
@@ -422,13 +425,19 @@ def test_worker_task_validate_scope_checks_sibling_and_workspace_tasks(env, monk
     """R2：validate 与 show/start/submit 同规则检查 task 作用域。"""
     root, frontend = env["root"], env["frontend"]
     own = create_task(
-        root, "前端任务", risk="low", delivery="frontend", acceptance=_acceptance()
+        root,
+        "前端任务",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
     )["task"]
     sibling = create_task(
         root,
         "后端任务",
         risk="low",
         delivery="backend",
+        allowed_paths=["src/**"],
         actor_role="manager",
         acceptance=_acceptance(),
     )["task"]
@@ -436,6 +445,7 @@ def test_worker_task_validate_scope_checks_sibling_and_workspace_tasks(env, monk
         root,
         "工作区任务",
         risk="low",
+        allowed_paths=["src/**"],
         scope_mode="workspace",
         scope_justification="跨子项目同步",
         actor_role="manager",
@@ -542,6 +552,7 @@ def test_security_task_complete_fields_pass(env):
         "安全任务",
         risk="low",
         delivery="frontend",
+        allowed_paths=["src/**"],
         security=_complete_security(),
         acceptance=_acceptance(),
     )
@@ -647,6 +658,7 @@ def test_doctor_reports_historical_security_warnings(env, capsys):
         "安全任务",
         risk="low",
         delivery="frontend",
+        allowed_paths=["src/**"],
         security=_complete_security(),
         acceptance=_acceptance(),
     )
@@ -683,6 +695,7 @@ def test_doctor_reports_historical_security_warnings(env, capsys):
         "覆盖不足安全任务",
         risk="low",
         delivery="frontend",
+        allowed_paths=["src/**"],
         security=coverage,
         acceptance=_acceptance(),
     )["task"]
@@ -711,6 +724,7 @@ def test_security_task_validate_and_start_reject_incomplete(tmp_path, monkeypatc
         "安全任务",
         risk="low",
         delivery="frontend",
+        allowed_paths=["src/**"],
         security=_complete_security(),
         acceptance=_acceptance(),
     )
@@ -748,6 +762,7 @@ def test_security_matrix_coverage_warning_not_error(env):
         "流程安全任务",
         risk="low",
         delivery="frontend",
+        allowed_paths=["src/**"],
         security=security,
         acceptance=_acceptance(),
     )

@@ -54,6 +54,12 @@ OPEN_STATUSES = {
     "reopened",
 }
 CLOSED_STATUSES = {"closed", "rejected", "duplicate", "deferred", "wontfix"}
+# MFP-0127：记录/排期/实施三态。triage 是可选字段，不新增 BUG status；
+# rejected 复用现有 status=rejected（历史 wontfix 按 rejected 推导）。
+TRIAGE_STATES = ("pending", "scheduled", "deferred", "rejected", "implementing")
+TRIAGE_DECISIONS = ("fix", "defer", "reject")
+# 允许关联修复任务的 triage（pending/deferred/rejected fail-closed）。
+TRIAGE_FIX_ALLOWED = {"scheduled", "implementing"}
 CONFIRMER_ROLE_WORDS = {
     "manager",
     "designer",
@@ -136,6 +142,227 @@ def _status_allowed(flow: str, status: str) -> bool:
     return status in EXTERNAL_STATUSES or status in LEGACY_STATUSES
 
 
+def effective_triage(data: dict[str, Any]) -> str | None:
+    """BUG 的记录/排期/实施态（MFP-0127 §3.3D）。
+
+    - 有 ``triage`` 字段时以其为准；
+    - 缺字段时按 status/fix_task 推导，只读、不写回（避免改写历史审计）；
+    - verification flow 是同子项目即时闭环，不受 triage 约束（返回 None）。
+    """
+    flow = str(data.get("flow") or "external")
+    if flow == "verification":
+        return None
+    triage = str(data.get("triage") or "").strip()
+    if triage in TRIAGE_STATES:
+        return triage
+    status = str(data.get("status") or "")
+    if status in {"rejected", "wontfix"}:
+        return "rejected"
+    if status == "deferred":
+        return "deferred"
+    if data.get("fix_task"):
+        return "implementing" if status in {"in_fix", "fixed"} else "scheduled"
+    return "pending"
+
+
+def _legacy_triage_value(data: dict[str, Any]) -> str:
+    """legacy BUG 首次关联任务时补写的值（§3.3C：补写 derived）。"""
+    status = str(data.get("status") or "")
+    if status in {"in_fix", "fixed"}:
+        return "implementing"
+    if status in {"rejected", "wontfix"}:
+        return "rejected"
+    if status == "deferred":
+        return "deferred"
+    return "scheduled"
+
+
+def _write_legacy_triage(
+    contract: Path, path: Path, data: dict[str, Any], *, reason: str
+) -> str:
+    """旧 BUG（无 triage 字段）首次关联任务时补写 derived 并写 ledger。"""
+    derived = _legacy_triage_value(data)
+    previous = effective_triage(data)
+    data["triage"] = derived
+    data["triage_decided_by"] = "legacy-derived"
+    data["triage_decided_at"] = _now()
+    _save(path, data)
+    ledger_append(
+        contract,
+        {
+            "event": "bug.triaged",
+            "bug": str(data.get("id") or path.stem),
+            "decision": "derived",
+            "triage": derived,
+            "previous": previous,
+            "reason": reason,
+            "by": "legacy-derived",
+        },
+    )
+    return derived
+
+
+def check_fixes_gate(contract: Path, fixes: list[str]) -> list[str]:
+    """``mf task create --fixes`` 的记录态门禁（§3.3C，fail-closed）。
+
+    返回补写 legacy derived 的 warning 列表；pending/deferred/rejected 抛
+    ``BugError``（CLI 非零退出）。不存在的 BUG 保持既有行为（不在此处报错）。
+    """
+    warnings: list[str] = []
+    for raw_id in fixes:
+        bug_id = str(raw_id or "").strip()
+        if not bug_id:
+            continue
+        try:
+            path, data = _find(contract, bug_id)
+        except BugError:
+            continue
+        if str(data.get("flow") or "external") == "verification":
+            continue
+        if data.get("triage") not in TRIAGE_STATES:
+            derived = _write_legacy_triage(
+                contract,
+                path,
+                data,
+                reason="task create --fixes legacy 兼容",
+            )
+            warnings.append(
+                f"{bug_id} triage 缺失，已按 legacy 推导补写 triage={derived}（legacy-derived）"
+            )
+        state = effective_triage(data)
+        if state in {"pending", "deferred", "rejected"}:
+            hint = "待排期" if state == "pending" else state
+            raise BugError(
+                f"BUG {bug_id} triage={state}（{hint}）不能创建修复任务；"
+                f"先 mf bug triage {bug_id} --decision fix --target <版本> --reason <原因>",
+                3,
+            )
+    return warnings
+
+
+def fix_task_gate(contract: Path, path: Path, data: dict[str, Any]) -> str | None:
+    """``mf bug fix --task`` 的 external 门禁（§3.3B/C）。
+
+    external 要求 triage ∈ {scheduled, implementing}；legacy 自动补写并返回
+    warning。verification flow 不受约束（返回 None）。
+    """
+    if str(data.get("flow") or "external") == "verification":
+        return None
+    warning: str | None = None
+    if data.get("triage") not in TRIAGE_STATES:
+        bug_id = str(data.get("id") or path.stem)
+        derived = _write_legacy_triage(
+            contract, path, data, reason="mf bug fix --task legacy 兼容"
+        )
+        warning = (
+            f"{bug_id} triage 缺失，已按 legacy 推导补写 triage={derived}（legacy-derived）"
+        )
+    state = effective_triage(data)
+    if state not in TRIAGE_FIX_ALLOWED:
+        bug_id = str(data.get("id") or path.stem)
+        raise BugError(
+            f"external BUG {bug_id} triage={state} 不能关联修复任务；"
+            f"先 mf bug triage {bug_id} --decision fix --target <版本> --reason <原因>",
+            3,
+        )
+    return warning
+
+
+def triage_bug(
+    project: str | Path,
+    bug_id: str,
+    *,
+    decision: str,
+    reason: str,
+    target: str | None = None,
+    by: str | None = None,
+) -> dict[str, Any]:
+    """记录/排期/实施分诊（MFP-0127 §3.3B）。
+
+    - fix：pending/deferred→scheduled（deferred 恢复 open，pending→triaged），
+      ``--target`` 必填；
+    - defer：pending/scheduled→deferred，``--target``/``--reason`` 必填；
+    - reject：pending/scheduled/deferred→rejected，要求无 fix_task。
+    所有决策要求 fix_task 为空；verification flow 不受 triage 约束。
+    """
+    contract = resolve_contract(project)
+    decision = str(decision or "").strip()
+    if decision not in TRIAGE_DECISIONS:
+        raise BugError(f"triage decision 只能是 {'|'.join(TRIAGE_DECISIONS)}")
+    text = str(reason or "").strip()
+    if not text:
+        raise BugError("triage 必须提供 --reason", 3)
+    path, data = _find(contract, bug_id)
+    flow = str(data.get("flow") or "external")
+    if flow == "verification":
+        raise BugError(
+            f"BUG {bug_id} 是 verification flow（同子项目即时修复），不受 triage 约束", 3
+        )
+    target_text = str(target or "").strip() or None
+    if decision in {"fix", "defer"} and not target_text:
+        raise BugError("triage --decision fix/defer 必须提供 --target <版本/路标>", 3)
+    if decision == "reject" and target_text:
+        raise BugError("triage --decision reject 不接受 --target", 3)
+    status = str(data.get("status") or "")
+    if status in {"closed", "duplicate"}:
+        raise BugError(f"BUG {bug_id} 状态 {status} 已关闭，需重新打开后再 triage", 3)
+    if data.get("fix_task"):
+        raise BugError(
+            f"BUG {bug_id} 已关联修复任务 {data.get('fix_task')}；"
+            "先处理任务（withdraw/rework）后再 triage",
+            3,
+        )
+    previous = effective_triage(data)
+    if decision == "fix":
+        if previous not in {"pending", "scheduled", "deferred"}:
+            raise BugError(
+                f"BUG {bug_id} 当前 triage={previous}，不能 triage fix（仅 pending/scheduled/deferred）",
+                3,
+            )
+        if status not in {"open", "triaged", "deferred"}:
+            raise BugError(
+                f"BUG {bug_id} 状态 {status} 不能 triage fix；先修正 BUG 状态", 3
+            )
+        data["triage"] = "scheduled"
+        data["triage_target"] = target_text
+        data["status"] = "open" if status == "deferred" else "triaged"
+    elif decision == "defer":
+        if previous == "implementing":
+            raise BugError(
+                f"BUG {bug_id} 正在实施（implementing），先处理修复任务后再 defer", 3
+            )
+        if previous == "rejected":
+            raise BugError(f"BUG {bug_id} 已 rejected，不能 defer", 3)
+        data["triage"] = "deferred"
+        data["triage_target"] = target_text
+        data["status"] = "deferred"
+    else:
+        if previous == "rejected":
+            raise BugError(f"BUG {bug_id} 已 rejected", 3)
+        data["triage"] = "rejected"
+        data["triage_target"] = None
+        data["status"] = "rejected"
+    decider = str(by or "").strip() or "manager"
+    data["triage_decided_by"] = decider
+    data["triage_decided_at"] = _now()
+    _save(path, data)
+    refresh_current(contract)
+    ledger_append(
+        contract,
+        {
+            "event": "bug.triaged",
+            "bug": bug_id,
+            "decision": decision,
+            "triage": data["triage"],
+            "previous": previous,
+            "target": data.get("triage_target"),
+            "reason": text,
+            "by": decider,
+        },
+    )
+    return data
+
+
 def _validate_confirmation(confirmed_by: str | None, note: str | None) -> tuple[str, str]:
     confirmer = str(confirmed_by or "").strip()
     text = str(note or "").strip()
@@ -209,6 +436,8 @@ def add_bug(
         "expected": expected,
         "actual": actual,
         "evidence": evidence or [],
+        # MFP-0127：external BUG 记录态 triage=pending；verification flow 不参与 triage。
+        **({"triage": "pending"} if flow == "external" else {}),
         "fix_task": None,
         "fix_owner": None,
         "verified_by": None,
@@ -320,6 +549,8 @@ def bug_packet(project: str | Path, bug_id: str) -> dict[str, Any]:
         "subproject": data.get("subproject") or data.get("delivery"),
         "severity": data.get("severity"),
         "status": data.get("status"),
+        "triage": effective_triage(data),
+        "triage_target": data.get("triage_target"),
         "roadmap": data.get("roadmap"),
         "reproduction": data.get("reproduction") or data.get("steps"),
         "expected": data.get("expected"),
@@ -376,6 +607,7 @@ def update_bug(
     contract = resolve_contract(project)
     path, data = _find(contract, bug_id)
     flow = str(data.get("flow") or "external")
+    fix_warning: str | None = None
     if status is not None:
         if status not in STATUSES:
             raise BugError(f"status 只能是 {'|'.join(STATUSES)}")
@@ -387,7 +619,14 @@ def update_bug(
             raise BugError(f"severity 只能是 {'|'.join(SEVERITIES)}")
         data["severity"] = severity
     if fix_task is not None:
+        # MFP-0127 §3.3B/C：external 关联修复任务要求 triage ∈ {scheduled, implementing}；
+        # legacy（无 triage 字段）先补写 derived 再放行；关联后进入 implementing。
+        fix_warning = fix_task_gate(contract, path, data)
         data["fix_task"] = fix_task
+        if str(data.get("flow") or "external") != "verification" and data.get(
+            "triage"
+        ) in TRIAGE_STATES:
+            data["triage"] = "implementing"
     if fix_owner is not None:
         data["fix_owner"] = fix_owner
     if fix_session is not None:
@@ -399,7 +638,10 @@ def update_bug(
     _save(path, data)
     refresh_current(contract)
     ledger_append(contract, {"event": "bug.update", "bug": bug_id, "status": data.get("status")})
-    return data
+    result = dict(data)
+    if fix_warning:
+        result["triage_warning"] = fix_warning
+    return result
 
 
 def mark_fixed(
@@ -616,6 +858,21 @@ def audit_bugs(contract: Path) -> list[str]:
             issues.append(f"{bug_id} 非法状态: {status}")
         if not _status_allowed(flow, status):
             issues.append(f"{bug_id} 状态 {status} 与 flow={flow} 不匹配")
+        # MFP-0127 §3.3D/E：triage 合法性、legacy 推导只读报告、记录态与任务矛盾。
+        triage_raw = str(data.get("triage") or "").strip()
+        if triage_raw and triage_raw not in TRIAGE_STATES:
+            issues.append(f"{bug_id} 非法 triage: {triage_raw}")
+        derived_triage = effective_triage(data)
+        if not triage_raw and flow == "external":
+            issues.append(
+                f"{bug_id} triage 缺失（derived: {derived_triage}）；"
+                "请复核后 mf bug triage（不自动迁移）"
+            )
+        elif triage_raw == "pending" and data.get("fix_task"):
+            issues.append(
+                f"{bug_id} 记录态 triage=pending 但已关联修复任务 "
+                f"{data.get('fix_task')}；需补排期记录"
+            )
         if status == "closed":
             legacy_schema = "flow" not in data
             if flow == "external" and not legacy_schema:

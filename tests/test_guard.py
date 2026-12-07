@@ -308,7 +308,12 @@ def test_worker_context_expand_scoped(env):
 def test_guard_review_task_reads_target_bundle_only(env, monkeypatch):
     root, contract, sub = env
     result = create_task(
-        root, "安装器改动", risk="high", delivery="frontend", acceptance=_acceptance()
+        root,
+        "安装器改动",
+        risk="high",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
     )
     task_id, review_id = result["task"], result["review_task"]
     from meta_flow.task import submit_task
@@ -1164,3 +1169,43 @@ def test_push_other_branch_and_dynamic_ref_denied(env, monkeypatch):
 
     assert "不是当前分支" in _push_reason("git push origin feature-x", sub)
     assert "动态" in _push_reason("git push origin $(cat ref.txt)", sub)
+
+
+def test_background_worker_shared_checkout_still_guarded(env):
+    """N1/N2/N3：bgIsolation=none 只关宿主隔离，guard 仍按任务/allowed_paths 拒绝。"""
+    root, _contract, sub = env
+    settings = json.loads(
+        (sub / ".claude" / "settings.json").read_text(encoding="utf-8")
+    )
+    assert settings["worktree"]["bgIsolation"] == "none"
+    # N4：手工篡改 settings 不改变 guard 判定（guard 不信任该配置）
+    settings["worktree"]["bgIsolation"] = "worktree"
+    (sub / ".claude" / "settings.json").write_text(
+        json.dumps(settings), encoding="utf-8"
+    )
+
+    backend = root / "backend"
+    workspace_add_project(root, "backend", "backend")
+    create_task(
+        root,
+        "后台共享 checkout 任务",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    start_task(sub, "R1-P1-T001")
+
+    # 有任务且 allowed_paths 内：放行（宿主不再强制 worktree）
+    assert guard.pretool_decision(_payload("Write", sub, sub / "src" / "main.py")) is None
+
+    # 有任务但越出 allowed_paths：仍拒绝
+    decision = guard.pretool_decision(_payload("Write", sub, sub / "outside.txt"))
+    assert decision is not None
+    assert "allowed_paths" in decision["hookSpecificOutput"]["permissionDecisionReason"]
+
+    # 另一交付库无任务/无租约：仍拒绝
+    decision = guard.pretool_decision(
+        _payload("Write", backend, backend / "src" / "main.py")
+    )
+    assert decision is not None

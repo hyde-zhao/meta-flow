@@ -19,15 +19,41 @@ budget: 任务包
 
 1. dev-record 写实现、测试、关键决策（D2）、残余风险。
 2. handoff 写结论、变更、证据、未决/阻塞、下一步与下一责任 agent；结论先行。
-3. 阶段点/批次结束写阶段交接（`HANDOFF-TO-P{next}`/`HANDOFF-TO-R{next}` 或任务 bundle handoff），含未决/决策清单与 next_owner；交接后 `/clear` 或开新会话，下一会话开场先 `mf role --json`、读交接与 `mf task prompt <id>`。
+3. 阶段点/批次结束写阶段交接（`HANDOFF-TO-P{next}`/`HANDOFF-TO-R{next}` 或任务 bundle handoff），含未决/决策清单与 next_owner；交接必须含下面的「下一会话开场」小节，收口回复必须显式给出 `/clear` 或退出后重新运行 `claude`（新会话）提醒；交接后旧会话不得继续下一批次。
 4. 阻塞：写最小阻塞证据与 `needs: acceptance|bug|mfp|chg` 标注。
 5. release task 必写发布步骤表（step / executor / next_owner / evidence / gate）；每一步交接前 next_owner 必填，handoff“下一步责任”不得为空。
 6. P6 关闭交接写 `main_handoff`（to/branch/head/note）与归档索引；不自动激活下一 R。
 7. 运行 `mf task prompt <id>` 确认 next_owner；`mf task submit`。
 
+## 批次/阶段交接模板（MFP-0121）
+
+```markdown
+# HANDOFF-<阶段/批次>
+
+## 结论与完成
+
+## 未完成/未决
+
+## 决策
+
+## 证据索引
+
+## 下一会话开场
+1. `mf role --json`（确认 role/project_id/delivery）
+2. 读本 handoff：<路径>
+3. `mf task prompt <next-task-id>`
+4. 新会话按任务包开始；旧会话不得继续
+
+## 收口提醒
+- `/clear` 或退出后重新运行 `claude`（新会话）；manager 收口回复必须包含本提醒。
+```
+
+`mf doctor process` 会检查当前路标的 `HANDOFF-*.md`：缺「下一会话开场」或收口缺 `/clear`/新会话提醒时返回非零。
+
 ## 门禁
 
 - 结论先行、证据可复核；未记录的风险不得留在对话。
+- 批次/阶段收口回复必须含 `/clear` 或新会话提醒；交接缺「下一会话开场」不得收口。
 - 实现者不自验收；评审结论只作 manager 决策输入。
 - 发布≠关闭：release task 在发布证据验收后结束；上一版本收尾/归档/close 归 P6。
 - 一个会话只处理一个任务/阶段点；提交或阻塞后结束会话；`/clear` 不改变评审独立性（评审需新 session + 不同 owner）。
@@ -44,6 +70,7 @@ budget: 任务包
 ## 反模式
 
 - 交接只写“完成”；遗漏失败/风险；next_owner 留空；同一会话连续跨任务/阶段；在对话里闭环问题。
+- 批次/阶段交接缺「下一会话开场」；收口不提醒 `/clear`/新会话；旧会话直接进入下一批次。
 
 ## 证据组织
 

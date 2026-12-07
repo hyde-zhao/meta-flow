@@ -1,10 +1,12 @@
 # UPGRADE 1.3.2 — 升级路径与全局模板刷新
 
 **状态**：随 1.3.2 交付；对应任务 R3-P4-T026（升级路径/全局模板刷新，
-MFP-0111/0115、BUG-0045）与 R3-P4-T028（发布/升级 preflight，MFP-0118）；
-push guard 授权 tag 与 shell 解析（MFP-0113/0114，T024）见发布说明。本文说明
-升级语义、`.bak`/`.new` 行为、发布 preflight 与迁移步骤；发布任务执行
-（版本号/tag/push）仍需按发布清单与用户授权进行。
+MFP-0111/0115、BUG-0045）、R3-P4-T028（发布/升级 preflight，MFP-0118）、
+R3-P4-T041（历史 `templates/agents` 优先级/迁移，MFP-0125）与 R3-P4-T045
+（1.3.2 发布/升级文档与版本准备）；push guard 授权 tag 与 shell 解析
+（MFP-0113/0114，T024）见发布说明。本文说明升级语义、`.bak`/`.new` 行为、
+发布 preflight 与迁移步骤；发布任务执行（版本号/tag/push）仍需按发布清单与
+用户授权进行。发布版精炼指南见 `release/UPGRADE-1.3.2.md`。
 
 ## 1. 全局 agents/CLAUDE 刷新
 
@@ -26,8 +28,16 @@ push guard 授权 tag 与 shell 解析（MFP-0113/0114，T024）见发布说明�
 模板缺失、内容不一致或 manifest `tool_version` 不一致时输出 warning，不再静默 OK。
 自定义模板保留时会持续 warning，直到合并/删除 `.new` 或显式强制刷新。
 
-补充：安装镜像读取全局 agent 模板时优先 `templates/agents/*.md`（历史覆盖位置），
-其次 `agents/*.md`；两者都没有时使用包内模板。
+**MFP-0125：历史 `templates/agents/*.md` 覆盖位置。** 1.3.2 起安装镜像读取
+agent 模板时**优先 `agents/*.md`（当前受管位置）**，仅当前文件缺失时才回退到
+历史位置 `templates/agents/*.md`，最后才使用包内模板。`mf bootstrap`/`mf upgrade`/
+`mf dev install` 会迁移受管 agent 的历史文件：先把旧内容备份为
+`templates/agents/<name>.md.bak`（若 `.bak` 已存在且内容不同则递增为
+`.bak.1`、`.bak.2`……），再删除历史位置文件，避免旧内容继续遮蔽已刷新的
+`agents/*.md`。迁移结果在 `mf upgrade --dry-run` 计划的
+`plan.global.legacy_agent_templates`（`path/backup/action`）与
+`plan.global.backups` 中报告；实际执行时同一备份也会出现在 `backup:` 输出。
+无历史文件时行为不变；该迁移不改变 §1 表格中的一次性模板刷新语义。
 
 ## 2. reviewer 等辅助 agents 随 upgrade 升级
 
@@ -69,6 +79,9 @@ push guard 授权 tag 与 shell 解析（MFP-0113/0114，T024）见发布说明�
 2. 对项目根/contract/子项目逐个执行 `mf upgrade --dry-run`，检查：
    - `plan.global.updated`：受管旧模板将被刷新；实际执行 `mf upgrade` 时输出
      `backup: <路径>.bak`（`.bak` 为旧内容，dry-run 不写备份）；
+   - `plan.global.legacy_agent_templates`：历史 `templates/agents/*.md` 将被
+     备份并清理（见 §1）；dry-run 不写文件，实际执行后该路径不再存在，
+     旧内容在对应 `.bak`；
    - `plan.global.custom_skipped`：自定义全局模板将不被覆盖；实际执行时写
      `.new` 并输出 warning，审阅 `.new` 后手工合并或删除；
    - `plan.workspace`：workspace 身份回填；
@@ -96,7 +109,8 @@ push guard 授权 tag 与 shell 解析（MFP-0113/0114，T024）见发布说明�
 - workspace 根存在 `release` / `git push` / `git tag` 三项用户外部授权
   （短时有效；缺失时提示 `mf maintainer authorize-external`）；
 - 全局工具/agents/CLAUDE 模板与当前版本一致（漂移提示 `mf bootstrap --force`）；
-- 根安装、contract 安装与所有注册子项目 `install.yaml` 的
+- 根安装、contract 安装、`<workspace>/.meta-flow/maintainer`（存在
+  `install.yaml` 时）与所有注册子项目 `install.yaml` 的
   `tool_version/template_version` 与当前一致，且 `mf upgrade --dry-run`
   的 `plan.mutations=0`；
 - `mf doctor` 与 `mf skill validate` 无错误；
@@ -109,15 +123,25 @@ preflight 结果写入 `<workspace>/.meta-flow/release-preflight/<v>.yaml`
 （24 小时有效，含 manifest digest 与 tool 版本）。`mf release check` 默认
 要求该记录存在且未过期；记录缺失、失败、过期或 manifest 在 preflight 后
 变更时 fail-closed。已存在**失败** preflight 记录时，`mf release freeze`
-也会拒绝，直到修复后重新运行 preflight。
+也会拒绝，直到修复后重新运行 preflight；恢复方式见 §6.3。
+
+**记录边界（MFP-0126 R2）**：preflight 记录是“发布状态新鲜度/防误操作门”，
+**不是防篡改安全边界**。信任边界为**同一 OS 用户**：同一用户既能修改
+contract/发布清单/ledger，也能修改本地记录；在无密钥锚的签名方案下，
+工具不承诺防同用户伪造。现有完整性手段仅防止“旧记录复用”（固定路径、
+`manifest_digest`、`tool_version`、24h 过期）。CLI 是唯一发布入口且默认
+`require_preflight=True`；`release_check`/`release_freeze` API 默认
+`require_preflight=False` 属内部语义（preflight 内部调用避免循环），
+调用方自行负责门禁，不承诺“API 默认安全”。HMAC/密钥锚、记录纳入发布
+清单附件等硬化项留 R4 评估，1.3.2 不实现。
 
 ### 6.1 修复顺序
 
 1. `mf dev install --yes`：刷新全局 mf 工具到源码 HEAD（含安装后自检）。
 2. `mf bootstrap --force`：强制刷新全局 agents/CLAUDE 模板（覆盖前写 `.bak`）。
-3. 对项目根、contract 与每个注册子项目执行
-   `mf upgrade --project-dir <路径>`；先 `--dry-run` 确认
-   `plan.mutations=0`，再实际执行。
+3. 对项目根、contract、`<workspace>/.meta-flow/maintainer`（存在安装记录时）
+   与每个注册子项目执行 `mf upgrade --project-dir <路径>`；先 `--dry-run`
+   确认 `plan.mutations=0`，再实际执行。
 4. `mf doctor --global`、`mf doctor --path <项目根>`、`mf doctor --path <子项目>` 与
    `mf skill validate --project-dir <项目根>` 全部通过。
 5. 用户在终端切换角色并授权：
@@ -130,8 +154,97 @@ preflight 结果写入 `<workspace>/.meta-flow/release-preflight/<v>.yaml`
 7. 发布 smoke 证据使用 `docs/templates/RELEASE-SMOKE-1.3.2.md` 模板，
    必须引用真实 workspace 路径、命令、退出码与 preflight 记录路径/digest。
 
+preflight 非 JSON 输出只对**失败项**打印修复命令；“修复顺序”按本节
+1→6 固定排序（dev install → bootstrap → upgrade（根/contract/maintainer/
+子项目）→ doctor/skill validate → 角色/授权 → preflight），与发布 smoke
+模板一致。通过项不打印修复命令，避免把已满足步骤误当成待修项。
+
 preflight 只做增量检查与文档，不降低 `mf release freeze/check` 的既有
 阶段门、版本单源与 tag 门禁。
+
+### 6.2 production 交付库版本源配置（MFP-0119）
+
+meta-flow 自身布局以外的 production 交付库（如 ptm-team、ptm-atomic）可在
+`delivery.yaml` 声明版本源；`--source-dir` 也可不传，由工具解析：
+
+```yaml
+version_sources:
+  pyproject: pyproject.toml            # 相对交付库根目录；false 关闭该项
+  source: script/ptm_team/__init__.py  # 相对交付库根目录；false 关闭该项
+```
+
+缺省/部分配置语义（key 缺失 = 默认路径，不是关闭）：
+
+| 配置 | `pyproject` 检查 | `source` 检查 |
+|---|---|---|
+| 无 `version_sources` 块 | 默认 `pyproject.toml` | 默认 `src/meta_flow/__init__.py` |
+| `version_sources: {}` | 默认 | 默认 |
+| 只写 `pyproject` | 指定路径 | 默认 |
+| 只写 `source` | 默认 | 指定路径 |
+| `pyproject: false` | SKIP（`detail` 说明关闭） | 按上 |
+| `source: false` | 按上 | SKIP；tag 内源码检查同步 SKIP |
+
+- 路径基准是交付库根目录，只接受相对路径；绝对路径、`..` 越界、非字符串
+  （除 `false`）按配置错误失败并给出修正提示。
+- 显式路径缺失/无法解析 → 失败，`detail` 指出 `version_sources.<key>` 与
+  路径，修复提示“修正 delivery.yaml 路径或设为 false（并在发布说明记录理由）”。
+- `source` 仍按 `__version__ = "..."` 解析；`pyproject` 用 tomllib 读
+  `[project].version`。tag 内读取**同一配置路径**，关闭项同步 SKIP。
+- 包版本与项目交付版本分离：production 项目可保持 `pyproject` 包版本
+  （如 0.1.0）不动，`source` 指向项目版本常量或设为 `false`，项目版本由
+  `delivery.yaml.version`、`RELEASE-NOTES.md` 与发布清单承载；关闭项须在
+  发布说明记录理由。
+- `release freeze`/`release check`/`release preflight` 共用同一版本源解析
+  （`delivery_version_checks`）与目录解析，一处生效。
+
+**交付源码目录解析优先级（MFP-0119 §3.1B）**
+
+1. 显式 `--source-dir`（最高优先）；
+2. release task 绑定：`mf release freeze --task <T>` 用任务卡的 `project_dir`；
+   `mf release check` 从发布清单 `release_task` 查任务卡 `project_dir`，
+   仅有 `delivery` 时按 workspace 注册表 id 匹配；
+3. workspace 注册表：筛选同时存在 `pyproject.toml` 与 `delivery.yaml` 的
+   注册子项目；唯一候选直接使用，cwd 在候选中时使用 cwd；多个候选
+   fail-closed 并列出候选，提示用 `--source-dir`；
+4. 旧名称约定回退：无可用注册候选时使用当前目录或
+   `<contract 名去 -contract>` 同级目录（老工作区兼容）。
+
+错误示例：
+
+```text
+$ mf release check --version 0.0.4
+错误: workspace 注册了多个可用交付库，无法唯一确定源码目录：
+  - /home/user/projects/ptm-team/ptm-team
+  - /home/user/projects/ptm-atomic/ptm-atomic
+用 --source-dir 指定交付库目录后重试
+
+$ mf release check --version 0.0.4 --source-dir /home/user/projects/ptm-team/ptm-team
+错误: source_version：version_sources.source 指向 script/ptm_team/__init__.py
+不存在；修正 delivery.yaml 路径或设为 false（并在发布说明记录理由）
+```
+
+清单中的其它审批/例外字段不在 1.3.2/MFP-0119 范围（独立项），本文与工具均
+不改变该行为。
+
+### 6.3 preflight 失败记录恢复（MFP-0126 R3）
+
+失败 preflight 记录会阻止 `mf release freeze`/`mf release check`。修复失败项
+后可以直接重新运行 preflight 覆盖记录；如需显式清除失败状态（例如记录损坏
+或需要审计轮换），使用：
+
+```text
+mf release preflight --reset --version <v> --reason "<重置原因>"
+```
+
+- 仅删除 `<workspace>/.meta-flow/release-preflight/<v>.yaml` 中的**失败/
+  无法解析**记录，并写 ledger 事件 `release.preflight.reset`（含版本、路径、
+  原因、角色与旧记录错误摘要）；
+- **不改变** `release/RELEASE-<v>.yaml` 清单、`state/current.json`、git
+  tag 或其他发布门禁；重置后必须重新运行 `mf release preflight`，否则
+  freeze/check 仍会因记录缺失而失败；
+- 通过状态的记录不允许用 `--reset` 删除（提示直接重跑 preflight）；
+- 记录本身不是防篡改安全边界（见 §6 记录边界），reset 只是可审计的本地
+  状态恢复入口。
 
 ## 7. 回滚
 
@@ -163,6 +276,9 @@ preflight 只做增量检查与文档，不降低 `mf release freeze/check` 的�
 5. **preflight 记录时效**：记录写入 `<workspace>/.meta-flow/release-preflight/<v>.yaml`，
    24 小时有效且含 manifest digest；manifest 在 preflight 后变更、记录过期或
    失败都会使 `mf release check` fail-closed，需修复后重新运行 preflight。
+   失败记录可用 `mf release preflight --reset --version <v> --reason ...`
+   审计化清除（见 §6.3）。记录不是防篡改安全边界（信任边界=同一 OS 用户；
+   签名/密钥锚留 R4）。
 6. **未完成的发布动作**：本文与 1.3.2 发布说明均不构成已发布声明；freeze、
    preflight、真实 1.3.1→1.3.2 升级 smoke、annotated tag、push 与终审由
    maintainer/manager 按发布步骤表在用户授权后执行。

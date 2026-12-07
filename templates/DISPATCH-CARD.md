@@ -2,6 +2,9 @@
 
 > 后台派发卡：manager 派发独立 CLI 会话（worker/reviewer）时记录。只记录派发状态
 > 与回退，不新增真实 spawn/自动回调。`submitted` 是唯一完成信号。
+> worker 安装后项目级 `.claude/settings.json` 含 `worktree.bgIsolation=none`（共享
+> checkout，Claude Code 2.1.335 适配）；后台会话不再强制 worktree，但仍受
+> mf guard 的任务/租约与 `allowed_paths` 约束。
 
 ```yaml
 task: R3-P4-T010
@@ -10,6 +13,13 @@ cwd: <子项目或 contract 绝对路径>
 agent: worker              # claude --agent 值
 owner: <owner>
 session_id: <新会话 id>
+worktree_isolation: none   # 共享 checkout；Claude Code 2.1.335 适配，宿主升级需复核
+dispatch_mode: background  # background|foreground；同一任务恢复/续跑必须全新会话
+role_anchor_before: worker # spawn 前在 cwd 执行 mf role --json 的结果
+role_anchor_after: worker  # spawn 后新会话首条命令再次校验
+anchor_check_command: mf role --json
+failure_handling: fail-closed  # 环境/工具阻塞：blocked 证据 → 修复环境 → 全新 worker 会话
+rollback: <误写回退步骤/证据路径>
 spawn_state: requested     # requested|spawned|running|done|stopped|fallback
 log: <session JSONL 或日志路径>
 next_owner: worker         # 提交后的下一责任
@@ -22,6 +32,25 @@ watch: mf task watch <task-id> --timeout <秒>   # 默认 notify-only；--stop-o
 ## 规则
 
 - `submitted` 是唯一完成信号；`done`/`stopped` 只是会话状态，不替代 `mf task submit`。
+- 共享 checkout：并行任务可见彼此未提交文件；派发前用 `mf task graph` 检查写域，
+  同一交付库并行任务写域必须不重叠（MFP-0011 残余风险由 manager 接受）。
+- `bgIsolation=none` 只关闭宿主 worktree 隔离；后台会话仍受任务/租约、`allowed_paths`
+  与 guard 的 git 边界约束，不得据此放宽写入。
 - `done`/`stopped` 且未提交 → 按 BLOCKED/fallback 处理（重派、补提交或人工接管），
   不自动回调、不自动接下一任务。
+- 恢复/续跑必须开全新 CLI 会话；不得用 `claude --resume`/`--fork-session` 冒充
+  worker（角色锚点按 session 判定）。新会话先 `mf role --json` 再 `mf task prompt <id>`。
+- 锚点校验（MFP-0121）：spawn 前在 cwd 执行 `mf role --json` 并记录
+  role/project_id/delivery；spawn 后新会话首条命令再次执行 `mf role --json`。
+  **锚点不是 worker 时立即停止，不得写入任何交付文件**（读也不得越过任务作用域），
+  保留会话日志/证据后按下面的处置树修复。
+- 派发失败 fail-closed 处置树（MFP-0121）：worktree 隔离 guard、角色锚点不是
+  worker、安装/升级失败等环境/工具阻塞 → 保留 blocked 证据（任务 bundle
+  `evidence/dispatch-failure-*.log`）→ handoff 结论写 BLOCKED 并标注
+  `needs: bug|mfp|chg` → 修复派发环境 → 用**全新 worker 会话**重试。
+  **禁止** `mf task reject` + `--resume`/`--fork-session`、禁止 manager/恢复会话
+  执行实现或写入交付库。
+- 误写回退：立即停止误写会话（不提交）→ `git status --short` 记录越界文件
+  → 保存越界改动 patch 作为证据 → 仅回退本会话越界文件（不得夹带他人改动）
+  → 重新派发全新 worker 会话；回退过程与结果写入 handoff/evidence。
 - 停止卡死会话仅用 `mf task watch --stop-on-stuck`，且以 heartbeat 的 `session_id` 为准。

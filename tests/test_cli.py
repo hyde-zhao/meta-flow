@@ -8,7 +8,7 @@ import subprocess
 import pytest
 import yaml
 
-from meta_flow import roles, state
+from meta_flow import roles, state, verify
 from meta_flow.cli import main
 from meta_flow.install import install_root
 from meta_flow.task import (
@@ -657,8 +657,8 @@ def test_cli_bootstrap_force_upgrade_force_preserve_contract(tmp_path, monkeypat
     assert (contract / "policies" / "CONTEXT-POLICY.yaml").read_text(encoding="utf-8") == custom_policy
     assert (contract / "improvements" / "README.md").read_text(encoding="utf-8") == custom_improvements
 
-    # 模拟全局安装镜像模板更新后执行 upgrade --force
-    global_agent = home / "templates" / "agents" / "manager.md"
+    # 模拟全局安装镜像模板更新后执行 upgrade --force；当前受管位置是 agents/
+    global_agent = home / "agents" / "manager.md"
     global_agent.parent.mkdir(parents=True, exist_ok=True)
     global_agent.write_text("# 全局 agent 模板更新\n", encoding="utf-8")
     mirror = project / ".claude" / "agents" / "manager.md"
@@ -960,6 +960,18 @@ def test_cli_release_check_detects_drift(tmp_path, monkeypatch, capsys):
     )
     for action in ("release", "git push", "git tag"):
         roles.authorize_external(action, "CLI release check 测试", cwd=project, tty=True)
+    # MFP-0126 R2 API 对照：默认/显式 False 无 preflight 记录可通过；
+    # require_preflight=True 失败（CLI 默认 True；API 默认 False 属内部语义）。
+    assert (
+        verify.release_check(project, version="1.0.1", source_dir=delivery)["ok"]
+        is True
+    )
+    assert (
+        verify.release_check(
+            project, version="1.0.1", source_dir=delivery, require_preflight=True
+        )["ok"]
+        is False
+    )
     monkeypatch.setenv("MF_ROLE", "maintainer")
     capsys.readouterr()
     assert (
@@ -980,6 +992,27 @@ def test_cli_release_check_detects_drift(tmp_path, monkeypatch, capsys):
     )
     preflight = json.loads(capsys.readouterr().out)
     assert preflight["ok"] is True, preflight["errors"]
+
+    # R4：非 JSON 成功输出只列检查项，不对通过项打印“修复/修复顺序”。
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "release",
+                "preflight",
+                "--project-dir",
+                str(project),
+                "--version",
+                "1.0.1",
+                "--source-dir",
+                str(delivery),
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "修复:" not in out
+    assert "修复顺序:" not in out
     monkeypatch.delenv("MF_ROLE", raising=False)
 
     capsys.readouterr()
@@ -1022,3 +1055,72 @@ def test_cli_release_check_detects_drift(tmp_path, monkeypatch, capsys):
     )
     err = capsys.readouterr().err
     assert "source_version" in err
+
+
+def test_cli_release_preflight_reset(tmp_path, monkeypatch, capsys):
+    """MFP-0126 R3：CLI --reset 删除失败记录并写 ledger；通过记录拒绝。"""
+    _, project = _prepare(tmp_path, monkeypatch)
+    assert main(["bootstrap"]) == 0
+    assert main(["install", "claude", "--project-dir", str(project), "--init-contract"]) == 0
+    contract = project / "project-contract"
+    record = project / ".meta-flow" / "release-preflight" / "1.0.1.yaml"
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(
+        yaml.safe_dump(
+            {"schema": 1, "version": "1.0.1", "ok": False, "errors": ["测试失败"]},
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "release",
+                "preflight",
+                "--project-dir",
+                str(project),
+                "--version",
+                "1.0.1",
+                "--reset",
+                "--reason",
+                "CLI 恢复测试",
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "已重置" in out
+    assert "清单与 tag 未改变" in out
+    assert not record.exists()
+    ledger = (contract / "state" / "ledger.ndjson").read_text(encoding="utf-8")
+    assert "release.preflight.reset" in ledger
+    assert "CLI 恢复测试" in ledger
+
+    # 通过状态记录不允许 reset。
+    record.write_text(
+        yaml.safe_dump(
+            {"schema": 1, "version": "1.0.1", "ok": True}, sort_keys=False
+        ),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "release",
+                "preflight",
+                "--project-dir",
+                str(project),
+                "--version",
+                "1.0.1",
+                "--reset",
+                "--reason",
+                "不应删除",
+            ]
+        )
+        == 1
+    )
+    assert "通过状态" in capsys.readouterr().err
+    assert record.is_file()

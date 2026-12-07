@@ -343,13 +343,23 @@ def test_direct_state_write_denied_and_audit_detects_bypass(tmp_path, monkeypatc
 def test_version_isolation_worker_reads_only_current_roadmap(tmp_path, monkeypatch):
     root, contract, sub = _env(tmp_path, monkeypatch)
     create_task(
-        root, "当前任务", risk="low", delivery="frontend", acceptance=_acceptance()
+        root,
+        "当前任务",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
     )
     start_task(sub, "R1-P1-T001")
 
     # 构造旧/其他 R 的 in_progress 任务（R2）
     create_task(
-        root, "其他版本任务", risk="low", delivery="frontend", acceptance=_acceptance()
+        root,
+        "其他版本任务",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
     )
     src = contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / "T002"
     dst = contract / "roadmap" / "R2" / "phases" / "P1" / "tasks" / "T002"
@@ -392,7 +402,12 @@ def test_cross_project_guard_denies_sibling(tmp_path, monkeypatch):
     workspace_add_project(root, "backend", "backend")
     install_worker(sibling, "backend", workspace_root=root)
     create_task(
-        root, "当前任务", risk="low", delivery="frontend", acceptance=_acceptance()
+        root,
+        "当前任务",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
     )
     start_task(sub, "R1-P1-T001")
 

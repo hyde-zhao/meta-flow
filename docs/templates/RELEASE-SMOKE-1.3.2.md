@@ -23,7 +23,8 @@
 | 2 | 全局模板强制刷新 | `mf bootstrap --force` | | `.bak` 备份路径；`mf doctor --global` OK |
 | 3 | 项目根 upgrade | `mf upgrade --project-dir <根> --dry-run` / 实际 | | `plan.mutations=0` |
 | 4 | contract upgrade | `mf upgrade --project-dir <contract>` | | `claude.managed_role=designer` |
-| 5 | 子项目 upgrade（逐个） | `mf upgrade --project-dir <子项目>` | | `plan.mutations=0`；agents 含 reviewer |
+| 5 | maintainer 独立安装 upgrade（存在时） | `mf upgrade --project-dir <根>/.meta-flow/maintainer` | | `claude.managed_role=maintainer`；`plan.mutations=0` |
+| 6 | 子项目 upgrade（逐个） | `mf upgrade --project-dir <子项目>` | | `plan.mutations=0`；agents 含 reviewer |
 
 ## 3. 健康检查（修复顺序 4）
 
@@ -54,6 +55,7 @@
 | 轻量 tag | `git tag v<v>` 后 preflight | deny（必须 annotated） |
 | 跳过 preflight | 未生成记录直接 `mf release check` | 非零退出（release_preflight 失败） |
 | 错误角色 | manager/worker 执行 `mf release preflight` | 非零退出并提示 `mf role --as maintainer` |
+| 失败记录恢复 | 失败记录存在时 `mf release preflight --reset --version <v> --reason "<原因>"` | 记录删除、ledger `release.preflight.reset`；manifest/tag 不变；重跑 preflight 后恢复 |
 
 ## 6. 签署
 

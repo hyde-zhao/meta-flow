@@ -1,0 +1,24 @@
+id: BUG-0001
+title: ...
+severity: major            # blocker|critical|major|minor|trivial
+status: open               # open|triaged|in_progress|fixed|verifying|closed|reopened|deferred|wontfix|rejected
+found_in:
+  phase: P4
+  task: null
+  verification: null
+delivery: ...
+related_reqs: []
+environment: ...
+steps: ...
+expected: ...
+actual: ...
+evidence: []
+triage: pending           # pending|scheduled|deferred|rejected|implementing；缺省按 status/fix_task 推导
+triage_target: null       # 目标版本/路标（fix/defer 必填）
+triage_decided_by: null
+triage_decided_at: null
+fix_task: null
+root_cause: null
+changed_files: []
+regression: []
+resolution: null

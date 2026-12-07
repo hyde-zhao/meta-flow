@@ -79,7 +79,7 @@ def _create_implement(env, *, risk="medium", review_mode="independent", title="å
         delivery="frontend",
         risk=risk,
         review_mode=review_mode,
-        allowed_paths=["src/**"],
+        allowed_paths=["src/**", "tests/**"],
         acceptance=_acceptance(),
         estimate={"vu": 2, "effort_hours": 3, "confidence": "medium"},
         verify="pytest tests/test_demo.py::test_ok",

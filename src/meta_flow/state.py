@@ -386,12 +386,15 @@ def task_summary(contract: Path) -> dict[str, Any]:
 
 
 def open_bugs(contract: Path) -> list[dict[str, Any]]:
-    items = []
-    for path in sorted((contract / "bugs").glob("BUG-*.yaml")):
+    """活动 BUG：legacy ``bugs/`` + 目标 ``roadmap/*/bugs/``（按 id 去重）。"""
+    items: dict[str, dict[str, Any]] = {}
+    paths = sorted((contract / "bugs").glob("BUG-*.yaml"))
+    paths.extend(sorted((contract / "roadmap").glob("*/bugs/BUG-*.yaml")))
+    for path in paths:
         data = _load_yaml(path)
         if str(data.get("status")) in {"open", "triaged", "in_progress", "reopened", "verifying"}:
-            items.append(data)
-    return items
+            items.setdefault(str(data.get("id") or path.stem), data)
+    return list(items.values())
 
 
 def refresh_current(contract: Path) -> dict[str, Any]:
@@ -400,6 +403,12 @@ def refresh_current(contract: Path) -> dict[str, Any]:
     bugs = open_bugs(contract)
     data.update(summary)
     data["open_bugs"] = len(bugs)
+    # MFP-0127：待排期 = external BUG 且 effective triage=pending（含 legacy 推导）。
+    # verification flow 是同子项目即时闭环，不受 triage 约束。
+    from .bug import effective_triage
+
+    pending_triage = [item for item in bugs if effective_triage(item) == "pending"]
+    data["bugs_pending_triage"] = len(pending_triage)
     phase_status = str(data.get("phase_status") or "")
     phase = str(data.get("phase") or "")
     if phase_status == "done":
@@ -495,7 +504,15 @@ def refresh_current(contract: Path) -> dict[str, Any]:
             "text": f"跟进 {summary['active_tasks'][0]}；等待 worker 提交，租约到期可回收",
         }
     elif bugs:
-        data["next_action"] = {"type": "fix_bug", "bug": bugs[0].get("id")}
+        if pending_triage:
+            # 记录态不诱导建任务；排期决策由用户/计划阶段统一做出。
+            data["next_action"] = {
+                "type": "triage_bug",
+                "bug": pending_triage[0].get("id"),
+                "text": "待排期：由用户/计划阶段决定是否修复及目标版本；不要据此创建实施任务",
+            }
+        else:
+            data["next_action"] = {"type": "fix_bug", "bug": bugs[0].get("id")}
     elif summary["ready_tasks"]:
         data["next_action"] = {"type": "execute", "task": summary["ready_tasks"][0]}
     else:

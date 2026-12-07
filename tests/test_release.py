@@ -12,9 +12,11 @@ MFP-0028：pyproject/源码常量/RELEASE-NOTES/delivery.yaml/release 清单/tag
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import subprocess
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -147,22 +149,30 @@ def _make_delivery(
     source_version: str | None = None,
     delivery_version: str | None = None,
     notes_version: str | None = None,
+    source_rel: str = "src/meta_flow/__init__.py",
+    pyproject_rel: str = "pyproject.toml",
+    version_sources: dict | None = None,
 ) -> Path:
-    """构造交付库版本元数据（模拟 meta-flow 布局）。"""
-    src = path / "src" / "meta_flow"
-    src.mkdir(parents=True, exist_ok=True)
-    (src / "__init__.py").write_text(
+    """构造交付库版本元数据（默认模拟 meta-flow 布局；可指定 production 布局）。"""
+    src = path / source_rel
+    src.parent.mkdir(parents=True, exist_ok=True)
+    src.write_text(
         f'__version__ = "{source_version or version}"\n', encoding="utf-8"
     )
-    (path / "pyproject.toml").write_text(
+    pyproject_path = path / pyproject_rel
+    pyproject_path.parent.mkdir(parents=True, exist_ok=True)
+    pyproject_path.write_text(
         f'[project]\nname = "meta-flow"\nversion = "{pyproject or version}"\n',
         encoding="utf-8",
     )
+    delivery_data: dict = {
+        "id": "meta-flow",
+        "version": delivery_version or version,
+    }
+    if version_sources is not None:
+        delivery_data["version_sources"] = version_sources
     (path / "delivery.yaml").write_text(
-        yaml.safe_dump(
-            {"id": "meta-flow", "version": delivery_version or version},
-            sort_keys=False,
-        ),
+        yaml.safe_dump(delivery_data, sort_keys=False),
         encoding="utf-8",
     )
     (path / "RELEASE-NOTES.md").write_text(
@@ -1200,4 +1210,732 @@ def test_release_check_requires_preflight_record(env, tmp_path, capsys):
     assert data["ok"] is False
     assert any("release_preflight" in error for error in data["errors"])
     assert not (root / ".meta-flow" / "release-preflight" / "1.0.1.yaml").exists()
+
+
+def _write_preflight_record(contract, root, version, **overrides):
+    record_path = root / ".meta-flow" / "release-preflight" / f"{version}.yaml"
+    record_path.parent.mkdir(parents=True, exist_ok=True)
+    data = {
+        "schema": 1,
+        "version": version,
+        "ok": True,
+        "tool_version": __version__,
+        "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+        "manifest_digest": verify._release_manifest_digest(contract, version),
+    }
+    data.update(overrides)
+    record_path.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    return record_path
+
+
+def _write_maintainer_install(root, contract, *, tool_version):
+    maintainer = root / ".meta-flow" / "maintainer"
+    (maintainer / ".meta-flow").mkdir(parents=True, exist_ok=True)
+    data = yaml.safe_load(
+        (root / ".meta-flow" / "install.yaml").read_text(encoding="utf-8")
+    )
+    data.update(
+        {
+            "role": "maintainer",
+            "install_scope": "maintainer-standalone",
+            "project_dir": str(maintainer),
+            "workspace_root": str(root),
+            "contract_dir": str(contract),
+            "agents": ["manager", "maintainer", "reviewer"],
+            "tool_version": tool_version,
+        }
+    )
+    path = maintainer / ".meta-flow" / "install.yaml"
+    path.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    return maintainer
+
+
+def test_release_preflight_detects_stale_maintainer_install(env, tmp_path):
+    """A1/R1：<root>/.meta-flow/maintainer 存在 install.yaml 时纳入检查。"""
+    root, contract, delivery = _frozen_for_preflight(env, tmp_path)
+    _authorize_release(root)
+    maintainer = _write_maintainer_install(root, contract, tool_version="0.0.0")
+
+    result = verify.release_preflight(
+        root, version="1.0.1", role="maintainer", source_dir=delivery
+    )
+    assert result["ok"] is False
+    upgrade_check = _preflight_check(result, "workspace_upgrade")
+    assert "maintainer" in upgrade_check["detail"]
+    assert "tool_version=0.0.0" in upgrade_check["detail"]
+    assert str(maintainer) in upgrade_check["fix"]
+
+
+def test_release_preflight_skips_missing_maintainer_install(env, tmp_path):
+    """A1/R1：maintainer 目录未安装（无 install.yaml）不判失败。"""
+    root, _contract, delivery = _frozen_for_preflight(env, tmp_path)
+    _authorize_release(root)
+    (root / ".meta-flow" / "maintainer").mkdir(parents=True)
+
+    result = verify.release_preflight(
+        root, version="1.0.1", role="maintainer", source_dir=delivery
+    )
+    assert result["ok"] is True, result["errors"]
+
+
+def test_release_preflight_fixes_only_failed_and_in_fixed_order(env, tmp_path):
+    """A4：只有失败项带 fix；修复顺序与 UPGRADE §6.1 一致。"""
+    root, contract, delivery = _frozen_for_preflight(env, tmp_path)
+    # 制造多个失败：全局模板漂移 + 根/contract/maintainer/子项目版本落后 +
+    # 角色不匹配 + 缺外部授权。
+    stale = tmp_path / "global" / "agents" / "worker.md"
+    stale.write_text(
+        stale.read_text(encoding="utf-8") + "\n<!-- old template -->\n",
+        encoding="utf-8",
+    )
+    workspace_add_project(root, "frontend", "frontend")
+    contract_install = contract / ".meta-flow" / "install.yaml"
+    if not contract_install.is_file():
+        contract_data = yaml.safe_load(
+            (root / ".meta-flow" / "install.yaml").read_text(encoding="utf-8")
+        )
+        contract_data.update(
+            {"project_dir": str(contract), "contract_dir": str(contract)}
+        )
+        contract_install.parent.mkdir(parents=True, exist_ok=True)
+        contract_install.write_text(
+            yaml.safe_dump(contract_data, sort_keys=False, allow_unicode=True),
+            encoding="utf-8",
+        )
+    for target in (root, contract):
+        install_path = target / ".meta-flow" / "install.yaml"
+        if not install_path.is_file():
+            continue
+        data = yaml.safe_load(install_path.read_text(encoding="utf-8"))
+        data["tool_version"] = "0.0.0"
+        install_path.write_text(
+            yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
+            encoding="utf-8",
+        )
+    maintainer = _write_maintainer_install(root, contract, tool_version="0.0.0")
+    frontend_install = root / "frontend" / ".meta-flow" / "install.yaml"
+    frontend_data = yaml.safe_load(frontend_install.read_text(encoding="utf-8"))
+    frontend_data["tool_version"] = "0.0.0"
+    frontend_install.write_text(
+        yaml.safe_dump(frontend_data, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+
+    result = verify.release_preflight(
+        root, version="1.0.1", role="manager", source_dir=delivery
+    )
+    assert result["ok"] is False
+    checks = {item["name"]: item for item in result["checks"]}
+    # 通过项不得携带 fix（CLI 不再对通过项打印修复命令）。
+    assert "fix" not in checks["skill_validate"]
+    assert "fix" not in checks["release_consistency"]
+    # 失败项 fix 非空。
+    for name in ("global_templates", "workspace_upgrade", "doctor", "role",
+                 "external_authorization"):
+        assert checks[name]["ok"] is False
+        assert checks[name]["fix"]
+
+    fixes = result["fixes"]
+    joined = "\n".join(fixes)
+    positions = [
+        joined.index("mf dev install --yes"),
+        joined.index("mf bootstrap --force"),
+        joined.index("mf upgrade --project-dir"),
+        joined.index("mf doctor"),
+        joined.index("mf role --as maintainer"),
+        joined.index("authorize-external"),
+    ]
+    assert positions == sorted(positions), fixes
+    # upgrade 目标顺序：根 → contract → maintainer → 子项目。
+    upgrade_fix = checks["workspace_upgrade"]["fix"]
+    target_positions = [
+        upgrade_fix.index(str(root)),
+        upgrade_fix.index(str(contract)),
+        upgrade_fix.index(str(maintainer)),
+        upgrade_fix.index(str(root / "frontend")),
+    ]
+    assert target_positions == sorted(target_positions), upgrade_fix
+
+
+def test_release_preflight_cli_success_prints_no_fix(env, tmp_path, monkeypatch, capsys):
+    """A4：CLI 成功不打印任何“修复/修复顺序”。"""
+    root, _contract, delivery = _frozen_for_preflight(env, tmp_path)
+    _authorize_release(root)
+    monkeypatch.setenv("MF_ROLE", "maintainer")
+    monkeypatch.chdir(root)
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "release",
+                "preflight",
+                "--project-dir",
+                str(root),
+                "--version",
+                "1.0.1",
+                "--source-dir",
+                str(delivery),
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "修复:" not in out
+    assert "修复顺序:" not in out
+
+
+def test_release_preflight_cli_failure_prints_only_failed_fixes(
+    env, tmp_path, monkeypatch, capsys
+):
+    """A4：失败时只打印失败项修复，通过项 fix 不打印。"""
+    root, _contract, delivery = _frozen_for_preflight(env, tmp_path)
+    # 角色不匹配 + 缺授权：只打印这两类失败项修复。
+    monkeypatch.setenv("MF_ROLE", "manager")
+    monkeypatch.chdir(root)
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "release",
+                "preflight",
+                "--project-dir",
+                str(root),
+                "--version",
+                "1.0.1",
+                "--source-dir",
+                str(delivery),
+            ]
+        )
+        == 1
+    )
+    out = capsys.readouterr().out
+    assert "mf role --as maintainer" in out
+    assert "authorize-external" in out
+    assert "修正 skill front matter" not in out
+
+
+def test_release_preflight_reset_failed_record(env, tmp_path):
+    """A3：--reset 只删除失败记录、写 ledger，不改变 manifest/tag。"""
+    root, contract, delivery = _frozen_for_preflight(env, tmp_path)
+    record = verify.release_preflight(
+        root, version="1.0.1", role="maintainer", source_dir=delivery
+    )
+    assert record["ok"] is False  # 缺外部授权 → 失败记录
+    record_path = root / ".meta-flow" / "release-preflight" / "1.0.1.yaml"
+    assert record_path.is_file()
+    manifest_path = contract / "release" / "RELEASE-1.0.1.yaml"
+    manifest_before = manifest_path.read_bytes()
+    tag_before = subprocess.run(
+        ["git", "-C", str(delivery), "rev-parse", "v1.0.1"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+
+    result = verify.release_preflight_reset(
+        root, version="1.0.1", reason="清除失败记录后重试", role="maintainer"
+    )
+    assert result["ok"] is True
+    assert not record_path.exists()
+    assert manifest_path.read_bytes() == manifest_before
+    tag_after = subprocess.run(
+        ["git", "-C", str(delivery), "rev-parse", "v1.0.1"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert tag_after == tag_before
+    ledger = (contract / "state" / "ledger.ndjson").read_text(encoding="utf-8")
+    assert "release.preflight.reset" in ledger
+    assert "清除失败记录后重试" in ledger
+
+    # 无失败记录时拒绝，且 reason 必填。
+    with pytest.raises(verify.VerifyError, match="没有 preflight 记录"):
+        verify.release_preflight_reset(root, version="1.0.1", reason="再次重置")
+    record_path.write_text(
+        yaml.safe_dump({"schema": 1, "version": "1.0.1", "ok": False}, sort_keys=False),
+        encoding="utf-8",
+    )
+    with pytest.raises(verify.VerifyError, match="--reason"):
+        verify.release_preflight_reset(root, version="1.0.1", reason="  ")
+
+
+def test_release_preflight_reset_rejects_passing_record(env, tmp_path):
+    """A3：通过状态的记录不允许 reset（避免误删有效门禁证据）。"""
+    root, _contract, delivery = _frozen_for_preflight(env, tmp_path)
+    _authorize_release(root)
+    result = verify.release_preflight(
+        root, version="1.0.1", role="maintainer", source_dir=delivery
+    )
+    assert result["ok"] is True, result["errors"]
+    record_path = root / ".meta-flow" / "release-preflight" / "1.0.1.yaml"
+    with pytest.raises(verify.VerifyError, match="通过状态"):
+        verify.release_preflight_reset(root, version="1.0.1", reason="不应删除")
+    assert record_path.is_file()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "needle"),
+    [
+        ({"expires_at": "2000-01-01T00:00:00+00:00"}, "过期"),
+        ({"tool_version": "0.0.0"}, "tool_version"),
+        ({"manifest_digest": "sha256:deadbeef"}, "manifest 在 preflight 之后变更"),
+    ],
+)
+def test_release_check_preflight_gate_states(env, tmp_path, overrides, needle):
+    """R5：过期/tool_version 不一致/digest 漂移均 fail-closed。"""
+    root, contract, delivery = _frozen_for_preflight(env, tmp_path)
+    _write_preflight_record(contract, root, "1.0.1", **overrides)
+    result = verify.release_check(
+        root, version="1.0.1", source_dir=delivery, require_preflight=True
+    )
+    assert result["ok"] is False
+    assert any(needle in error for error in result["errors"]), result["errors"]
+
+
+def test_release_check_tag_missing_is_skipped(env, tmp_path):
+    """R5：tag 未创建且未 --require-tag 时 SKIP，不影响版本一致性结果。"""
+    root, contract = env
+    _set_stage(contract, phase="P4")
+    delivery = _r2_delivery(tmp_path, "1.0.1")  # 不创建 tag
+    verify.release_freeze(root, version="1.0.1")
+    result = verify.release_check(root, version="1.0.1", source_dir=delivery)
+    assert result["ok"] is True, result["errors"]
+    tag_check = next(item for item in result["checks"] if item["name"] == "git_tag")
+    assert tag_check["skipped"] is True
+    assert "git_tag" in result["skipped"]
+
+    forced = verify.release_check(
+        root, version="1.0.1", source_dir=delivery, require_tag=True
+    )
+    assert forced["ok"] is False
+    assert any("git_tag" in error for error in forced["errors"])
+
+
+def test_release_api_preflight_default_boundary(env, tmp_path):
+    """A2/R2：API require_preflight 默认 False；True/False 对照与文档边界。"""
+    root, contract, delivery = _frozen_for_preflight(env, tmp_path)
+    assert (
+        inspect.signature(verify.release_check)
+        .parameters["require_preflight"]
+        .default
+        is False
+    )
+    assert (
+        inspect.signature(verify.release_freeze)
+        .parameters["require_preflight"]
+        .default
+        is False
+    )
+    assert "不是防篡改安全边界" in (verify.release_check.__doc__ or "")
+    assert "同一 OS 用户" in (verify.release_freeze.__doc__ or "")
+    assert "R4" in (verify.release_freeze.__doc__ or "")
+
+    # API 默认/显式 False：无记录可通过（内部语义，调用方负责门禁）。
+    for kwargs in ({}, {"require_preflight": False}):
+        result = verify.release_check(
+            root, version="1.0.1", source_dir=delivery, **kwargs
+        )
+        assert result["ok"] is True, result["errors"]
+        assert "release_preflight" not in {item["name"] for item in result["checks"]}
+
+    # True：无记录拒绝。
+    result = verify.release_check(
+        root, version="1.0.1", source_dir=delivery, require_preflight=True
+    )
+    assert result["ok"] is False
+    assert any("release_preflight" in error for error in result["errors"])
+
+    # freeze API 对照：失败记录在默认 False 下不阻断，True 下拒绝。
+    failed = _write_preflight_record(
+        contract, root, "1.0.2", ok=False, errors=["测试失败"]
+    )
+    assert failed.is_file()
+    assert verify.release_freeze(root, version="1.0.2")["version"] == "1.0.2"
+    _write_preflight_record(contract, root, "1.0.3", ok=False, errors=["测试失败"])
+    with pytest.raises(verify.VerifyError, match="preflight"):
+        verify.release_freeze(root, version="1.0.3", require_preflight=True)
+
+    # 文档边界与恢复步骤可回归检查。
+    repo = Path(__file__).resolve().parents[1]
+    upgrade_doc = (repo / "docs" / "UPGRADE-1.3.2.md").read_text(encoding="utf-8")
+    manual_doc = (repo / "docs" / "USER-MANUAL-1.3.2-UPDATES.md").read_text(
+        encoding="utf-8"
+    )
+    smoke_doc = (
+        repo / "docs" / "templates" / "RELEASE-SMOKE-1.3.2.md"
+    ).read_text(encoding="utf-8")
+    for doc in (upgrade_doc, manual_doc):
+        assert "不是防篡改安全边界" in doc
+        assert "同一 OS 用户" in doc
+        assert "release.preflight.reset" in doc
+        assert "R4" in doc
+    assert ".meta-flow/maintainer" in upgrade_doc
+    assert "<根>/.meta-flow/maintainer" in smoke_doc
+
+
+# --- MFP-0119：production 版本源配置与交付库目录解析 ---
+
+
+def _production_delivery(
+    tmp_path,
+    version="1.0.1",
+    *,
+    source_rel="script/ptm_team/__init__.py",
+    version_sources=None,
+):
+    """production 布局 fixture：source 在 script/ 下，delivery.yaml 显式配置。"""
+    return _make_delivery(
+        tmp_path / "ptm-team",
+        version,
+        source_rel=source_rel,
+        version_sources=version_sources
+        if version_sources is not None
+        else {"pyproject": "pyproject.toml", "source": source_rel},
+    )
+
+
+def _checks_by_name(checks):
+    return {item["name"]: item for item in checks}
+
+
+def _register_subprojects(monkeypatch, entries):
+    """模拟 workspace 注册表（workspace_add_project 要求已安装 worker）。"""
+    monkeypatch.setattr(
+        "meta_flow.workspace.registered_subprojects",
+        lambda contract: [
+            {"id": name, "path": str(path)} for name, path in entries
+        ],
+    )
+
+
+def _write_delivery_task(
+    contract,
+    *,
+    task_id="R1-P4-T900",
+    project_dir=None,
+    delivery="meta-flow",
+    release_version="1.0.1",
+):
+    roadmap_id, phase = task_id.split("-")[:2]
+    bundle = (
+        contract
+        / "roadmap"
+        / roadmap_id
+        / "phases"
+        / phase
+        / "tasks"
+        / task_id.split("-")[-1]
+    )
+    bundle.mkdir(parents=True, exist_ok=True)
+    data = {
+        "id": task_id,
+        "title": f"发布 {release_version}",
+        "kind": "document",
+        "status": "accepted",
+        "roadmap": roadmap_id,
+        "phase": phase,
+        "delivery": delivery,
+        "release_version": release_version,
+        "next_owner": "manager",
+        "acceptance": [{"id": "A1", "method": "artifact", "expect": "发布完成"}],
+    }
+    if project_dir is not None:
+        data["project_dir"] = str(project_dir)
+    (bundle / "TASK.yaml").write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    return task_id
+
+
+def test_version_sources_production_layout(tmp_path):
+    """A1/A3：production 布局（source 在 script/）按配置路径校验。"""
+    delivery = _production_delivery(tmp_path)
+    checks = _checks_by_name(
+        verify.delivery_version_checks(delivery, "1.0.1", require_tag=False)
+    )
+    assert checks["pyproject"]["ok"] is True
+    assert checks["source_version"]["ok"] is True
+    assert checks["source_version"]["path"].endswith(
+        "script/ptm_team/__init__.py"
+    )
+    assert "src/meta_flow/__init__.py" not in checks["source_version"]["path"]
+
+
+def test_version_sources_partial_config_uses_defaults(tmp_path):
+    """A1：只配置 source 时 pyproject 仍用默认路径。"""
+    delivery = _make_delivery(
+        tmp_path / "partial",
+        "1.0.1",
+        source_rel="script/pkg/__init__.py",
+        version_sources={"source": "script/pkg/__init__.py"},
+    )
+    checks = _checks_by_name(verify.delivery_version_checks(delivery, "1.0.1"))
+    assert checks["pyproject"]["path"].endswith("pyproject.toml")
+    assert checks["pyproject"]["skipped"] is False
+    assert checks["source_version"]["path"].endswith("script/pkg/__init__.py")
+    assert all(item["ok"] for item in checks.values())
+
+
+def test_version_sources_empty_mapping_uses_defaults(tmp_path):
+    """A1：空映射 = 默认路径（不是关闭）。"""
+    delivery = _make_delivery(
+        tmp_path / "defaults", "1.0.1", version_sources={}
+    )
+    checks = _checks_by_name(verify.delivery_version_checks(delivery, "1.0.1"))
+    assert checks["source_version"]["path"].endswith("src/meta_flow/__init__.py")
+    assert checks["pyproject"]["path"].endswith("pyproject.toml")
+    assert checks["source_version"]["skipped"] is False
+
+
+def test_version_sources_false_skips_checks(tmp_path):
+    """A1：显式 false 关闭检查（SKIP 不算失败）。"""
+    delivery = _make_delivery(
+        tmp_path / "off",
+        "1.0.1",
+        version_sources={"pyproject": False, "source": False},
+    )
+    (delivery / "src" / "meta_flow" / "__init__.py").unlink()
+    (delivery / "pyproject.toml").unlink()
+    checks = _checks_by_name(verify.delivery_version_checks(delivery, "1.0.1"))
+    assert checks["pyproject"]["skipped"] is True
+    assert checks["source_version"]["skipped"] is True
+    assert checks["pyproject"]["ok"] is True
+    assert checks["source_version"]["ok"] is True
+    assert "声明关闭" in checks["source_version"]["detail"]
+
+
+def test_version_sources_rejects_invalid_paths(tmp_path):
+    """A1：绝对路径、.. 越界、非字符串（除 false）按配置错误失败。"""
+    cases = [
+        ("source", str(tmp_path / "evil.py"), "绝对路径"),
+        ("source", "../evil.py", ".."),
+        ("pyproject", 123, "相对路径字符串或 false"),
+    ]
+    for index, (key, value, marker) in enumerate(cases):
+        delivery = _make_delivery(
+            tmp_path / f"invalid-{index}",
+            "1.0.1",
+            version_sources={key: value},
+        )
+        checks = _checks_by_name(verify.delivery_version_checks(delivery, "1.0.1"))
+        name = "pyproject" if key == "pyproject" else "source_version"
+        assert checks[name]["ok"] is False
+        assert checks[name]["skipped"] is False
+        assert marker in checks[name]["detail"]
+
+
+def test_version_sources_non_mapping_fails(tmp_path):
+    """A1：version_sources 必须是映射。"""
+    delivery = _make_delivery(
+        tmp_path / "non-mapping", "1.0.1", version_sources="script/x.py"
+    )
+    checks = _checks_by_name(verify.delivery_version_checks(delivery, "1.0.1"))
+    for name in ("pyproject", "source_version"):
+        assert checks[name]["ok"] is False
+        assert "必须是映射" in checks[name]["detail"]
+
+
+def test_version_sources_missing_path_is_actionable(tmp_path):
+    """A1：显式配置路径缺失时给出配置修复提示。"""
+    delivery = _make_delivery(
+        tmp_path / "missing",
+        "1.0.1",
+        version_sources={"source": "script/pkg/__init__.py"},
+    )
+    checks = _checks_by_name(verify.delivery_version_checks(delivery, "1.0.1"))
+    assert checks["source_version"]["ok"] is False
+    detail = checks["source_version"]["detail"]
+    assert "version_sources.source" in detail
+    assert "script/pkg/__init__.py" in detail
+    assert "设为 false" in detail
+
+
+def test_version_sources_tag_uses_configured_path(tmp_path):
+    """A3：tag 内读取同一配置路径。"""
+    delivery = _production_delivery(tmp_path)
+    _git_init_with_commit(delivery)
+    subprocess.run(
+        ["git", "-C", str(delivery), "tag", "v1.0.1"], check=True
+    )
+    checks = _checks_by_name(
+        verify.delivery_version_checks(delivery, "1.0.1", require_tag=True)
+    )
+    assert checks["git_tag_source_version"]["ok"] is True
+    assert checks["git_tag_pyproject"]["ok"] is True
+
+
+def test_version_sources_tag_missing_configured_path(tmp_path):
+    """A3：tag 指向的提交缺少配置路径时失败且给出路径。"""
+    delivery = _make_delivery(tmp_path / "tag-miss", "1.0.1")
+    _git_init_with_commit(delivery)
+    subprocess.run(
+        ["git", "-C", str(delivery), "tag", "v1.0.1"], check=True
+    )
+    script = delivery / "script" / "pkg" / "__init__.py"
+    script.parent.mkdir(parents=True)
+    script.write_text('__version__ = "1.0.1"\n', encoding="utf-8")
+    data = yaml.safe_load((delivery / "delivery.yaml").read_text(encoding="utf-8"))
+    data["version_sources"] = {"source": "script/pkg/__init__.py"}
+    (delivery / "delivery.yaml").write_text(
+        yaml.safe_dump(data, sort_keys=False), encoding="utf-8"
+    )
+    checks = _checks_by_name(
+        verify.delivery_version_checks(delivery, "1.0.1", require_tag=True)
+    )
+    assert checks["source_version"]["ok"] is True
+    assert checks["git_tag_source_version"]["ok"] is False
+    assert "script/pkg/__init__.py" in checks["git_tag_source_version"]["detail"]
+
+
+def test_version_sources_tag_checks_skip_when_disabled(tmp_path):
+    """A1/A3：关闭 source 时 tag 内源码检查同步 SKIP。"""
+    delivery = _make_delivery(
+        tmp_path / "tag-off",
+        "1.0.1",
+        version_sources={"pyproject": False, "source": False},
+    )
+    _git_init_with_commit(delivery)
+    subprocess.run(
+        ["git", "-C", str(delivery), "tag", "v1.0.1"], check=True
+    )
+    checks = _checks_by_name(
+        verify.delivery_version_checks(delivery, "1.0.1", require_tag=True)
+    )
+    assert checks["git_tag_pyproject"]["skipped"] is True
+    assert checks["git_tag_source_version"]["skipped"] is True
+    assert checks["git_tag"]["ok"] is True
+
+
+def test_resolve_source_dir_workspace_unique_candidate(env, tmp_path, monkeypatch):
+    """A2：未传 --source-dir 时按 workspace 注册表唯一候选解析。"""
+    _root, contract = env
+    delivery = _make_delivery(tmp_path / "delivery", "1.0.1")
+    _register_subprojects(monkeypatch, [("demo-delivery", delivery)])
+    resolved = verify._resolve_source_dir(None, contract)
+    assert resolved == delivery.resolve()
+
+
+def test_resolve_source_dir_multiple_candidates_fail_closed(env, tmp_path, monkeypatch):
+    """A2：多候选 fail-closed，列出候选并提示 --source-dir。"""
+    _root, contract = env
+    first = _make_delivery(tmp_path / "delivery-a", "1.0.1")
+    second = _make_delivery(tmp_path / "delivery-b", "1.0.1")
+    _register_subprojects(
+        monkeypatch, [("delivery-a", first), ("delivery-b", second)]
+    )
+    with pytest.raises(verify.VerifyError, match="--source-dir") as excinfo:
+        verify._resolve_source_dir(None, contract)
+    message = str(excinfo.value)
+    assert str(first.resolve()) in message
+    assert str(second.resolve()) in message
+
+
+def test_resolve_source_dir_cwd_candidate(env, tmp_path, monkeypatch):
+    """A2：cwd 在候选内时使用 cwd。"""
+    _root, contract = env
+    first = _make_delivery(tmp_path / "delivery-a", "1.0.1")
+    second = _make_delivery(tmp_path / "delivery-b", "1.0.1")
+    _register_subprojects(
+        monkeypatch, [("delivery-a", first), ("delivery-b", second)]
+    )
+    monkeypatch.chdir(second)
+    assert verify._resolve_source_dir(None, contract) == second.resolve()
+
+
+def test_resolve_source_dir_release_task_project_dir(env, tmp_path, monkeypatch):
+    """A2：release task 的 project_dir 绑定优先于注册表。"""
+    _root, contract = env
+    delivery = _make_delivery(tmp_path / "delivery", "1.0.1")
+    task_id = _write_delivery_task(contract, project_dir=delivery)
+    resolved = verify._resolve_source_dir(
+        None, contract, release_task=task_id, roadmap_id="R1"
+    )
+    assert resolved == delivery.resolve()
+
+    other = _make_delivery(tmp_path / "delivery-other", "1.0.1")
+    _register_subprojects(monkeypatch, [("delivery-other", other)])
+    resolved = verify._resolve_source_dir(
+        None, contract, release_task=task_id, roadmap_id="R1"
+    )
+    assert resolved == delivery.resolve()
+
+
+def test_resolve_source_dir_release_task_delivery_matches_registry(
+    env, tmp_path, monkeypatch
+):
+    """A2：release task 只写 delivery 时按注册表 id 匹配。"""
+    _root, contract = env
+    delivery = _make_delivery(tmp_path / "delivery", "1.0.1")
+    _register_subprojects(monkeypatch, [("demo-delivery", delivery)])
+    task_id = _write_delivery_task(
+        contract, delivery="demo-delivery", project_dir=None
+    )
+    resolved = verify._resolve_source_dir(
+        None, contract, release_task=task_id, roadmap_id="R1"
+    )
+    assert resolved == delivery.resolve()
+
+
+def test_resolve_source_dir_legacy_sibling_fallback(env, tmp_path, monkeypatch):
+    """A2：无可用注册候选时回退旧名称同级目录（老工作区兼容）。"""
+    root, contract = env
+    legacy = _make_delivery(root / "demo", "1.0.1")
+    empty = tmp_path / "empty-cwd"
+    empty.mkdir()
+    monkeypatch.chdir(empty)
+    assert verify._resolve_source_dir(None, contract) == legacy.resolve()
+
+
+def test_release_check_uses_workspace_registry_when_source_omitted(
+    env, tmp_path, monkeypatch
+):
+    """A2：release check 未传 --source-dir 时走 workspace 注册表。"""
+    root, contract = env
+    _set_stage(contract, phase="P4")
+    delivery = _make_delivery(tmp_path / "delivery", "1.0.1")
+    verify.release_freeze(root, version="1.0.1", source_dir=delivery)
+    _register_subprojects(monkeypatch, [("demo-delivery", delivery)])
+    result = verify.release_check(root, version="1.0.1")
+    assert result["ok"] is True, result["errors"]
+    assert result["source_dir"] == str(delivery.resolve())
+
+
+def test_release_check_uses_release_task_project_dir(env, tmp_path):
+    """A2：freeze/check 按清单 release_task 的 project_dir 解析（无 --source-dir）。"""
+    root, contract = env
+    _set_stage(contract, phase="P4")
+    delivery = _make_delivery(tmp_path / "delivery", "1.0.1")
+    task_id = _write_delivery_task(contract, project_dir=delivery)
+    frozen = verify.release_freeze(root, version="1.0.1", task=task_id)
+    assert frozen["version"] == "1.0.1"
+    result = verify.release_check(root, version="1.0.1")
+    assert result["ok"] is True, result["errors"]
+    assert result["source_dir"] == str(delivery.resolve())
+
+
+def test_release_docs_cover_production_version_sources():
+    """A5：README/UPGRADE/USER-MANUAL 更新覆盖配置、语义与错误示例。"""
+    repo = Path(__file__).resolve().parents[1]
+    upgrade = (repo / "docs" / "UPGRADE-1.3.2.md").read_text(encoding="utf-8")
+    manual = (repo / "docs" / "USER-MANUAL-1.3.2-UPDATES.md").read_text(
+        encoding="utf-8"
+    )
+    readme = (repo / "README.md").read_text(encoding="utf-8")
+    combined = "\n".join((upgrade, manual, readme))
+    for marker in (
+        "version_sources",
+        "pyproject",
+        "source: false",
+        "--source-dir",
+        "绝对路径",
+        "..",
+    ):
+        assert marker in combined
+    for text in (upgrade, readme):
+        assert "branch_override" not in text
 

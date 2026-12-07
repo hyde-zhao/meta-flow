@@ -17,7 +17,7 @@ budget: 按 manager 预算
 
 ## 步骤
 
-1. **PG 计划确认门**：先向用户提交计划提案（任务数、任务 ID/kind/owner/依赖/wave、人工参与点、范围/非目标、预算、allowed_paths、风险、退出条件）；用户 approve 后写计划并记录 `plan_approval`；未确认不落盘、不建 WP/任务。
+1. **PG 计划确认门**：先向用户提交计划提案（任务数、任务 ID/kind/owner/依赖/wave、人工参与点、范围/非目标、预算、allowed_paths、风险、退出条件）；用户 approve 后写计划并记录 `plan_approval`；未确认不落盘、不建 WP/任务。记录态 BUG（triage=pending/deferred/rejected）不进入实施规划；`mf task create --fixes` 前必须先 `mf bug triage`（工具 fail-closed 与技能规则一致）。
 2. P3（R 级）：按 accepted SP 派发 IT，默认 1 SP = 1 IT；任务数 = SP 数 + release 任务（+ 独立设计任务）；P2 为空则 P3 必须为空。
 3. P4/P5（单阶段形态）：WI →（设计可选）→ SP → IT；同一子项目/模块的小 WI 合并 1 SP；多子项目拆多 SP/IT；P5 只接 bug，不接新需求/MFP。
 4. `mf work create --subproject <sub> --requirement ... --spec ... --allowed-path ... --acceptance ...`；每版本只建一个 release task。
@@ -25,14 +25,29 @@ budget: 按 manager 预算
 6. 决策用 `mf work decision`（问题/影响/选项/建议/级别/owner），阻塞工作包。
 7. 默认不按任务生成 review 任务；工作包完成做子项目最终验证，再 `mf work accept`。
 8. 必要独立验证场景：安全/角色/guard/权限、跨子项目接口/E2E、用户可见/UAT、高风险不可逆、manager/designer 判定必要。
-9. 派发独立 CLI 会话时写后台派发卡（`templates/DISPATCH-CARD.md`），记录 spawn_state/fallback；`submitted` 是唯一完成信号，done/stopped 未提交 → BLOCKED/fallback；用 `mf task watch` 默认 notify-only 有界监视。
+9. 派发独立 CLI 会话时写后台派发卡（`templates/DISPATCH-CARD.md`），记录 `dispatch_mode`（background|foreground）、spawn 前后 `mf role --json` 角色锚点、spawn_state/fallback；`submitted` 是唯一完成信号，done/stopped 未提交 → BLOCKED/fallback；用 `mf task watch` 默认 notify-only 有界监视。派发失败按下方处置树执行。
+
+## 派发失败 fail-closed 处置树（MFP-0121）
+
+判定为环境/工具阻塞（worktree 隔离 guard、角色锚点不是 worker、安装/升级失败）时：
+
+1. **保留证据**：任务 bundle `evidence/dispatch-failure-<时间>.log` 记录会话 id、错误输出、`mf role --json` 结果；handoff 结论写 `BLOCKED` 并标注 `needs: bug|mfp|chg`。
+2. **归因**：区分环境/工具阻塞与任务本身缺陷；环境问题不得靠改任务状态掩盖。
+3. **修复环境**：安装/升级、worktree/共享 checkout 配置、workspace/contract/delivery 路径；修复前不重试写入。
+4. **全新 worker 会话**：`claude --bg "<prompt>" --agent worker` 或前台新会话；spawn 前后都在 cwd 执行 `mf role --json`，确认 role=worker 且 project_id/delivery 正确。
+5. **禁止**：`mf task reject` 后 `claude --resume`/`--fork-session` 续跑；manager 会话执行实现；角色锚点未确认时继续写入交付库。
+6. **误写回退**：立即停止误写会话（不提交）→ `git status --short` 记录越界文件 → 保存 patch 证据 → 仅回退本会话越界文件（不夹带他人改动）→ 重新派发全新 worker 会话。
+
+锚点不是 worker 时立即停止且不得写入；恢复会话可能继承 user-tty 的 manager 锚点（MFP-0039/MFP-0072）。
 
 ## 门禁
 
 - 工作包必须有 DP/SPEC/SP 引用、allowed_paths、预算、验收；未 accepted SP 不得派发 IT。
+- 记录态 BUG 不进入实施规划；修复任务 `--fixes` 只接受 triage ∈ {scheduled, implementing}，pending/deferred/rejected 先 triage。
 - 设计未验收/PG 未确认不得建实现工作包；空阶段不得建任务。
 - P2 冻结 SPM 后新增/变更 SP 需 CHG 重新基线。
 - 派发/监视不自动回调；停止卡死会话仅用 `mf task watch --stop-on-stuck`。
+- 任何交付写入前必须确认 `mf role --json` 为 worker 且持有有效任务租约；锚点不符立即停止且不得写入。
 
 ## 失败/升级
 
@@ -47,3 +62,4 @@ budget: 按 manager 预算
 ## 反模式
 
 - 每文件/命令一个任务包；把决策藏进实现；按任务机械开 review；未确认计划先落盘。
+- 派发失败后 `mf task reject` + `--resume`/`--fork-session` 续跑；manager/恢复会话代执行实现；锚点不是 worker 仍写入交付库。

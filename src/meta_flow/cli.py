@@ -31,6 +31,7 @@ from . import (
     widp,
     work,
 )
+from . import doctor as process_doctor
 from .global_store import (
     GlobalStoreError,
     bootstrap,
@@ -538,6 +539,11 @@ def _print_workspace_status(data: dict[str, Any]) -> None:
                 f"wave={lease.get('wave')} expires={lease.get('expires_at')}"
             )
         print(f"下一动作: {hot.get('next_action') or '-'}")
+        if hot.get("bugs_pending_triage"):
+            print(
+                f"待排期 BUG: {hot.get('bugs_pending_triage')}"
+                "（由用户/计划阶段决定；不据此创建实施任务）"
+            )
     active = data.get("active_view") or {}
     if active:
         requirements = active.get("requirements") or {}
@@ -574,6 +580,15 @@ def _print_workspace_status(data: dict[str, Any]) -> None:
         )
 
 
+def _bug_active_label(item: dict[str, Any]) -> str:
+    """活跃 BUG 标签；MFP-0127：待排期 BUG 标 ``[pending-triage]``，不诱导建任务。"""
+    triage = bug.effective_triage(item)
+    label = f"{item.get('id')}({item.get('severity')}/{item.get('status')})"
+    if triage:
+        label += "[pending-triage]" if triage == "pending" else f"[{triage}]"
+    return label
+
+
 def _active_view(contract: Path) -> dict[str, Any]:
     """活跃需求/规格/BUG/MFP 状态与证据摘要（MFP-0020 E3）；默认只看活跃。"""
     roadmap = str(state.read_current(contract).get("roadmap") or "")
@@ -600,10 +615,7 @@ def _active_view(contract: Path) -> dict[str, Any]:
             "counts": req_counts,
             "active": active_reqs[:20],
         },
-        "bugs": [
-            f"{item.get('id')}({item.get('severity')}/{item.get('status')})"
-            for item in bugs[:20]
-        ],
+        "bugs": [_bug_active_label(item) for item in bugs[:20]],
         "mfps": [
             f"{item.get('id')}({item.get('status')})" for item in mfps[:20]
         ],
@@ -1068,11 +1080,13 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     scope = getattr(args, "scope", None)
     if scope in {"docs", "process"}:
         contract = resolve_contract(Path(args.path))
-        issues = (
-            docmodel.docs_check(contract)
-            if scope == "docs"
-            else docmodel.process_check(contract)
-        )
+        if scope == "docs":
+            issues = docmodel.docs_check(contract)
+        else:
+            # MFP-0121 A4：批次/阶段交接缺「下一会话开场」或收口缺
+            # /clear/新会话提醒时由 doctor process 报出。
+            issues = docmodel.process_check(contract)
+            issues += process_doctor.handoff_boundary_issues(contract)
         if args.json:
             _print_json({"scope": scope, "ok": not issues, "issues": issues})
         elif issues:
@@ -1325,7 +1339,9 @@ def _cmd_task_create(args: argparse.Namespace) -> int:
         review_mode=args.review_mode,
         reviews=args.reviews,
         review_scope=args.review_scope or [],
-        allowed_paths=args.allowed_path or [],
+        # MFP-0123：未显式传 --allowed-path 时保持 None，让 --from 输入的
+        # allowed_paths 生效（此前恒传 [] 会静默覆盖输入 YAML）。
+        allowed_paths=args.allowed_path,
         acceptance=acceptance or None,
         wave=args.wave,
         depends_on=args.depends_on or [],
@@ -1352,6 +1368,8 @@ def _cmd_task_create(args: argparse.Namespace) -> int:
         release_version=getattr(args, "release_version", None),
     )
     print(f"任务: {result['task']} ({result['status']}, risk={result['risk']})")
+    for warning in result.get("warnings") or []:
+        print(f"warning: {warning}")
     if result.get("review_task"):
         print(f"评审任务: {result['review_task']}")
     print(f"bundle: {result['bundle']}")
@@ -2287,6 +2305,10 @@ def _cmd_bug_list(args: argparse.Namespace) -> int:
             elif include_closed and item.get("status") in bug.CLOSED_STATUSES:
                 visible.append(item)
         items = visible
+    triage_filter = getattr(args, "triage", None)
+    if triage_filter:
+        # MFP-0127：按 effective triage 过滤（含 legacy 推导，不改写文件）。
+        items = [item for item in items if bug.effective_triage(item) == triage_filter]
     if args.json:
         _print_json(items)
         return 0
@@ -2294,11 +2316,15 @@ def _cmd_bug_list(args: argparse.Namespace) -> int:
         print("没有缺陷")
         return 0
     for item in items:
+        triage = bug.effective_triage(item)
+        derived = " (derived)" if triage and not item.get("triage") else ""
+        triage_text = f" triage={triage}{derived}" if triage else ""
         print(
-            "{id} {severity} {status} {flow} {title}".format(
+            "{id} {severity} {status}{triage} {flow} {title}".format(
                 id=item.get("id"),
                 severity=item.get("severity"),
                 status=item.get("status"),
+                triage=triage_text,
                 flow=item.get("flow", "external"),
                 title=item.get("title"),
             )
@@ -2354,6 +2380,15 @@ def _cmd_bug_show(args: argparse.Namespace) -> int:
         _print_json(data)
     else:
         print(yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
+        triage = bug.effective_triage(data)
+        if triage == "pending":
+            derived = "（triage 缺失，derived: pending）" if not data.get("triage") else ""
+            print(
+                "triage: 待排期——由用户/计划阶段决定是否修复及目标版本；"
+                f"不要据此创建实施任务{derived}"
+            )
+        elif triage:
+            print(f"triage: {triage}（target={data.get('triage_target') or '-'}）")
     return 0
 
 
@@ -2369,6 +2404,26 @@ def _cmd_bug_update(args: argparse.Namespace) -> int:
         fix_owner=getattr(args, "fix_owner", None),
     )
     print(f"{data['id']} -> {data['status']} ({data['severity']})")
+    return 0
+
+
+def _cmd_bug_triage(args: argparse.Namespace) -> int:
+    """记录/排期/实施分诊（MFP-0127）；验证 flow 不受约束。"""
+    data = bug.triage_bug(
+        args.project_dir,
+        args.bug_id,
+        decision=args.decision,
+        target=getattr(args, "target", None),
+        reason=args.reason,
+        by=getattr(args, "by", None),
+    )
+    if args.json:
+        _print_json(data)
+    else:
+        print(
+            f"{data['id']} triage -> {data.get('triage')} "
+            f"(status={data.get('status')}, target={data.get('triage_target') or '-'})"
+        )
     return 0
 
 
@@ -2394,6 +2449,8 @@ def _cmd_bug_fix(args: argparse.Namespace) -> int:
         fix_owner=str(fix_owner) if fix_owner else None,
         fix_session=session if role == "worker" else None,
     )
+    if data.get("triage_warning"):
+        print(f"warning: {data['triage_warning']}")
     print(f"{data['id']} -> {data['status']} (fix_owner={data.get('fix_owner') or '-'})")
     return 0
 
@@ -2691,6 +2748,22 @@ def _cmd_release_check(args: argparse.Namespace) -> int:
 
 def _cmd_release_preflight(args: argparse.Namespace) -> int:
     role, _ = _effective_role(args)
+    if getattr(args, "reset", False):
+        result = verify.release_preflight_reset(
+            args.project_dir,
+            version=args.version,
+            reason=args.reason,
+            role=role,
+        )
+        if args.json:
+            _print_json(result)
+        else:
+            print(f"已重置 preflight 记录: {result['version']}")
+            print(f"记录: {result['record']}")
+            print(f"原因: {result['reason']}")
+            print("说明: 仅删除本地失败记录；release 清单与 tag 未改变，"
+                  "修复后重新运行 mf release preflight")
+        return 0
     result = verify.release_preflight(
         args.project_dir,
         version=args.version,
@@ -2708,7 +2781,8 @@ def _cmd_release_preflight(args: argparse.Namespace) -> int:
         else:
             mark = "OK" if item["ok"] else "FAIL"
         print(f"  {mark} {item['name']}: {item['detail']}")
-        if item.get("fix"):
+        # R4：只对失败项打印 fix；通过项/SKIP 不打印修复命令。
+        if not item["ok"] and not item.get("skipped") and item.get("fix"):
             print(f"       修复: {item['fix']}")
     if result.get("fixes"):
         print("修复顺序:")
@@ -4112,6 +4186,9 @@ def build_parser() -> argparse.ArgumentParser:
     bug_list.add_argument("--severity")
     bug_list.add_argument("--roadmap")
     bug_list.add_argument("--flow", choices=list(bug.FLOWS))
+    bug_list.add_argument(
+        "--triage", choices=list(bug.TRIAGE_STATES), help="按记录/排期/实施态过滤（含 legacy 推导）"
+    )
     bug_list.add_argument("--subproject")
     bug_list.add_argument("--all", action="store_true", help="不按当前路标过滤")
     bug_list.add_argument(
@@ -4132,6 +4209,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--packet", action="store_true", help="最小修复上下文包（复现/期望/关联/范围/回归）"
     )
     bug_show.set_defaults(func=_cmd_bug_show)
+    bug_triage = bug_sub.add_parser(
+        "triage", help="记录/排期/实施分诊：fix|defer|reject（MFP-0127）"
+    )
+    bug_triage.add_argument("bug_id")
+    bug_triage.add_argument("--project-dir", default=".")
+    bug_triage.add_argument(
+        "--decision", choices=list(bug.TRIAGE_DECISIONS), required=True
+    )
+    bug_triage.add_argument("--target", help="目标版本/路标（fix/defer 必填）")
+    bug_triage.add_argument("--reason", required=True)
+    bug_triage.add_argument("--by", help="决策人（默认 manager）")
+    bug_triage.add_argument("--json", action="store_true")
+    bug_triage.set_defaults(func=_cmd_bug_triage)
     bug_update = bug_sub.add_parser("update")
     bug_update.add_argument("bug_id")
     bug_update.add_argument("--project-dir", default=".")
@@ -4263,7 +4353,10 @@ def build_parser() -> argparse.ArgumentParser:
     release_freeze.add_argument("--note")
     release_freeze.add_argument(
         "--source-dir",
-        help="交付源码目录（版本一致性校验；默认探测当前目录与契约同级交付库）",
+        help=(
+            "交付源码目录（版本一致性校验；默认按 release task 绑定/"
+            "workspace 注册表解析，多候选时需显式指定）"
+        ),
     )
     release_freeze.add_argument("--force", action="store_true")
     release_freeze.add_argument("--reason", help="--force 的可审计原因")
@@ -4283,8 +4376,20 @@ def build_parser() -> argparse.ArgumentParser:
     release_preflight_p.add_argument("--project-dir", default=".")
     release_preflight_p.add_argument("--version", required=True)
     release_preflight_p.add_argument(
+        "--reset",
+        action="store_true",
+        help="删除本地失败 preflight 记录并写 release.preflight.reset ledger"
+        "（不改变 manifest/tag；需 --reason）",
+    )
+    release_preflight_p.add_argument(
+        "--reason", help="重置原因（--reset 必填；写入 ledger）"
+    )
+    release_preflight_p.add_argument(
         "--source-dir",
-        help="交付源码目录（默认探测当前目录与契约同级交付库）",
+        help=(
+            "交付源码目录（默认按 release task 绑定/workspace 注册表解析，"
+            "多候选时需显式指定）"
+        ),
     )
     release_preflight_p.add_argument("--json", action="store_true")
     release_preflight_p.set_defaults(func=_cmd_release_preflight)
@@ -4295,7 +4400,10 @@ def build_parser() -> argparse.ArgumentParser:
     release_check_p.add_argument("--version")
     release_check_p.add_argument(
         "--source-dir",
-        help="交付源码目录（默认探测当前目录与契约同级交付库）",
+        help=(
+            "交付源码目录（默认按 release task 绑定/workspace 注册表解析，"
+            "多候选时需显式指定）"
+        ),
     )
     release_check_p.add_argument(
         "--require-tag", action="store_true", help="要求 git tag v<version> 存在"
@@ -4791,7 +4899,10 @@ def build_parser() -> argparse.ArgumentParser:
         "scope",
         nargs="?",
         choices=["docs", "process"],
-        help="docs: 双标准/front matter/入口行数；process: handoff/review rounds/篇幅",
+        help=(
+            "docs: 双标准/front matter/入口行数；"
+            "process: handoff/review rounds/篇幅/批次收口（下一会话开场、/clear 提醒）"
+        ),
     )
     doctor_p.add_argument("--json", action="store_true")
     doctor_p.set_defaults(func=_cmd_doctor)

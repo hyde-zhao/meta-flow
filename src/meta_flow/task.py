@@ -647,6 +647,7 @@ def _task_data(
     next_owner: str,
     owner_role: str | None = None,
     executor_role: str | None = None,
+    deliverables: list[Any] | None = None,
 ) -> dict[str, Any]:
     return {
         "id": task_id,
@@ -709,7 +710,7 @@ def _task_data(
         "process_paths": ["handoff.md", "dev-record.md", "evidence/"],
         # 只约束交付工作区路径；contract bundle 流程文件由 process_paths 白名单授权
         "forbidden": ["contracts/**", "deliveries/**"],
-        "deliverables": [],
+        "deliverables": list(deliverables or []),
         "acceptance": acceptance,
         "handoff": "required",
         "dev_record": "required" if kind != "review" else "optional",
@@ -720,6 +721,158 @@ def _task_data(
         "accepted_at": None,
         "rejection_reason": None,
     }
+
+
+_READINESS_GATED_KINDS = ("implement", "fix")
+_INPUT_PATH_SKIP_PREFIXES = ("http://", "https://")
+_REQUIRED_FILE_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
+
+
+def _looks_like_input_path(value: Any) -> bool:
+    """inputs 值是否像文件路径（ID/短名如 REQ-0001 不检查）。"""
+    text = str(value).strip()
+    if not text or len(text) > 512:
+        return False
+    if text.startswith(_INPUT_PATH_SKIP_PREFIXES):
+        return False
+    if any(char.isspace() for char in text):
+        return False
+    if "/" in text or "\\" in text:
+        return True
+    return bool(_REQUIRED_FILE_EXT_RE.search(text))
+
+
+def _path_tokens(text: str) -> list[str]:
+    """从 verify/acceptance.command 中提取相对文件路径 token。"""
+    tokens: list[str] = []
+    for raw in re.split(r"[\s;|&()]+", str(text or "")):
+        token = raw.strip("\"'`,:=")
+        if not token or token.startswith(("-", "$", "~", "!")):
+            continue
+        if "=" in token or token.startswith(_INPUT_PATH_SKIP_PREFIXES):
+            continue
+        token = token.split("::", 1)[0]
+        normalized = token.replace("\\", "/")
+        # 系统可执行/绝对路径不算任务卡必须覆盖的交付文件
+        if normalized.startswith("/") or re.match(r"^[A-Za-z]:/", normalized):
+            continue
+        if "/" in normalized or _REQUIRED_FILE_EXT_RE.search(normalized):
+            tokens.append(normalized)
+    return tokens
+
+
+def _task_required_paths(data: dict[str, Any]) -> list[str]:
+    """verify/acceptance/deliverables 要求 allowed_paths 覆盖的文件。"""
+    required: list[str] = []
+    for item in data.get("deliverables") or []:
+        raw = item.get("path") if isinstance(item, dict) else item
+        text = str(raw or "").strip()
+        if text:
+            required.append(text)
+    required.extend(_path_tokens(str(data.get("verify") or "")))
+    for item in data.get("acceptance") or []:
+        if not isinstance(item, dict):
+            continue
+        target = str(item.get("target") or "").strip()
+        # 只把路径型 target 视为必需文件；人工说明文本（如“通过”）不参与覆盖校验
+        if target and _looks_like_input_path(target):
+            required.append(target)
+        required.extend(_path_tokens(str(item.get("command") or "")))
+    return list(dict.fromkeys(required))
+
+
+def task_readiness_errors(contract: str | Path, data: dict[str, Any]) -> list[str]:
+    """MFP-0123：fix/implement 任务 allowed_paths 非空且覆盖必需文件。
+
+    返回人读 error 列表；空列表表示就绪。create（--from）/validate/start 共用，
+    避免静默生成必然 BLOCKED 的任务卡。
+    """
+    kind = str(data.get("kind") or "")
+    if kind not in _READINESS_GATED_KINDS:
+        return []
+    allowed = [
+        str(item).strip()
+        for item in data.get("allowed_paths") or []
+        if str(item).strip()
+    ]
+    if not allowed:
+        return [
+            f"{kind} 任务必须提供非空 allowed_paths（--from 输入需保留 allowed_paths；"
+            "手工卡请补全可写路径），否则 worker 无法实施"
+        ]
+    process_paths = [str(item) for item in data.get("process_paths") or []]
+    base_raw = data.get("allowed_paths_base") or data.get("project_dir")
+    base = Path(str(base_raw)).expanduser() if base_raw else None
+    missing: list[str] = []
+    for required in _task_required_paths(data):
+        normalized = required.replace("\\", "/")
+        if _matches(normalized, allowed, base=base):
+            continue
+        if _matches(normalized, process_paths):
+            continue
+        missing.append(required)
+    if missing:
+        return [
+            "allowed_paths 未覆盖 verify/acceptance 所需文件: "
+            + ", ".join(missing)
+            + "；请补充 allowed_paths（或修正 acceptance/verify 中的文件引用）"
+        ]
+    return []
+
+
+def task_inputs_warnings(contract: str | Path, data: dict[str, Any]) -> list[str]:
+    """MFP-0123 A3：inputs 声明但文件不可读时给出可修复的 warning。"""
+    contract_path = Path(contract).expanduser()
+    base_raw = data.get("allowed_paths_base") or data.get("project_dir")
+    project_base = Path(str(base_raw)).expanduser() if base_raw else None
+    refs: list[str] = []
+
+    def collect(value: Any) -> None:
+        if isinstance(value, dict):
+            for nested in value.values():
+                collect(nested)
+        elif isinstance(value, (list, tuple)):
+            for nested in value:
+                collect(nested)
+        elif isinstance(value, str) and _looks_like_input_path(value):
+            refs.append(value.strip())
+
+    collect(data.get("inputs") or {})
+    warnings: list[str] = []
+    seen: set[str] = set()
+    for ref in refs:
+        if ref in seen:
+            continue
+        seen.add(ref)
+        candidate = Path(ref).expanduser()
+        resolved: Path | None = None
+        if candidate.is_absolute():
+            if candidate.exists() and os.access(candidate, os.R_OK):
+                resolved = candidate
+        else:
+            for base in (contract_path, project_base):
+                if base is None:
+                    continue
+                item = Path(base) / candidate
+                if item.exists() and os.access(item, os.R_OK):
+                    resolved = item
+                    break
+        if resolved is not None:
+            continue
+        tried = (
+            str(candidate)
+            if candidate.is_absolute()
+            else " 或 ".join(
+                str(Path(base) / candidate)
+                for base in (contract_path, project_base)
+                if base is not None
+            )
+        )
+        warnings.append(
+            f"inputs 声明但不可读: {ref}（期望路径: {tried}）；"
+            "请创建该文件或修正 inputs 路径"
+        )
+    return warnings
 
 
 def create_task(
@@ -734,6 +887,7 @@ def create_task(
     reviews: str | None = None,
     review_scope: list[str] | None = None,
     allowed_paths: list[str] | None = None,
+    deliverables: list[Any] | None = None,
     acceptance: list[Any] | None = None,
     inputs: dict[str, Any] | None = None,
     wave: str = "W1",
@@ -810,6 +964,11 @@ def create_task(
     acceptance = acceptance if acceptance is not None else data.get("acceptance") or []
     inputs = inputs if inputs is not None else data.get("inputs") or {}
     allowed = allowed_paths if allowed_paths is not None else data.get("allowed_paths") or []
+    deliverables_value = (
+        deliverables if deliverables is not None else data.get("deliverables") or []
+    )
+    if not isinstance(deliverables_value, list):
+        raise TaskError("deliverables 必须是列表（path/note 或字符串）")
     effort = str(data.get("effort") or effort)
     wave = str(data.get("wave") or wave or "W1")
     depends_on = [str(item) for item in (data.get("depends_on") or depends_on or [])]
@@ -974,6 +1133,10 @@ def create_task(
                 "设计文档/规格评审=manager，实现/verify 评审=未参与实现的独立 worker"
             )
 
+    # MFP-0127 §3.3C：--fixes 记录态门禁（pending/deferred/rejected fail-closed）；
+    # 旧 BUG 补写 derived 并返回 warning；普通任务（无 --fixes）不受影响。
+    fix_warnings = bug.check_fixes_gate(contract, fixes)
+
     tasks_dir = contract / "roadmap" / roadmap / "phases" / phase / "tasks"
     tasks_dir.mkdir(parents=True, exist_ok=True)
     num = _next_num(tasks_dir)
@@ -996,6 +1159,7 @@ def create_task(
         reviews=reviews,
         review_scope=scope,
         allowed_paths=allowed,
+        deliverables=deliverables_value,
         acceptance=acceptance,
         inputs=inputs,
         status=status,
@@ -1057,6 +1221,20 @@ def create_task(
     if not task.get("packet_budget"):
         # 按 effort 档位分配；显式 packet_budget 优先（MFP-0007 A4）
         task["packet_budget"] = _packet_budget(contract, effort)
+
+    # MFP-0123：fix/implement 任务卡就绪校验。
+    # --from 是批量建卡入口，缺 allowed_paths/inputs 直接拒绝（不静默 ready）；
+    # 直接 API/CLI 建卡保留兼容，warning 交给 validate/start 兜底拒绝。
+    readiness_errors = task_readiness_errors(contract, task)
+    inputs_warnings = task_inputs_warnings(contract, task)
+    if from_data is not None and readiness_errors:
+        raise TaskError(
+            "任务卡就绪校验失败（--from）: " + "；".join(readiness_errors)
+        )
+    if from_data is not None and inputs_warnings:
+        raise TaskError(
+            "inputs 声明但不可读（--from）: " + "；".join(inputs_warnings)
+        )
 
     review_id = None
     if kind != "review" and with_review and mode in {"independent", "user"}:
@@ -1149,6 +1327,7 @@ def create_task(
         "status": status,
         "risk": risk,
         "review_mode": mode,
+        "warnings": readiness_errors + inputs_warnings + fix_warnings,
     }
 
 
@@ -1170,6 +1349,9 @@ def validate_task(project: str | Path, task_id: str) -> dict[str, Any]:
     security_warnings = (
         task_security_warnings(data) if data.get("kind") != "review" else []
     )
+    # MFP-0123：fix/implement 任务就绪门禁（draft 草稿只警告，不阻断）。
+    readiness_messages = task_readiness_errors(contract, data)
+    inputs_warnings = task_inputs_warnings(contract, data)
     owner = data.get("owner_role")
     executor = data.get("executor_role")
     mapping: list[str] = []
@@ -1207,6 +1389,12 @@ def validate_task(project: str | Path, task_id: str) -> dict[str, Any]:
                 )
     for message in scope_messages + security_messages + mapping:
         (errors if active else warnings).append(message)
+    if readiness_messages:
+        if active and data.get("status") != "draft":
+            errors.extend(readiness_messages)
+        else:
+            warnings.extend(readiness_messages)
+    warnings.extend(inputs_warnings)
     if active and data.get("release_version"):
         errors.extend(release_task_errors(data))
     warnings.extend(security_warnings)
@@ -1516,6 +1704,21 @@ def start_task(
     path, data = load_task(project, task_id)
     _ensure_task_actor(task_id, data)
     _task_project_identity_guard(project, resolve_contract(project), action="start")
+    # MFP-0123：fix/implement 任务卡就绪门禁；不静默 start 必然 BLOCKED 的卡。
+    readiness_errors = task_readiness_errors(resolve_contract(project), data)
+    if readiness_errors:
+        raise TaskError(
+            "任务卡未就绪，拒绝 start: "
+            + "；".join(readiness_errors)
+            + "；先 mf task validate 并补全（MFP-0123）"
+        )
+    inputs_warnings = task_inputs_warnings(resolve_contract(project), data)
+    if inputs_warnings:
+        raise TaskError(
+            "inputs 声明但不可读，拒绝 start: "
+            + "；".join(inputs_warnings)
+            + "；先修正 inputs 或创建文件（MFP-0123）"
+        )
     spec_start_warnings: list[str] = []
     if data.get("kind") != "review":
         # T033 A3：安全类任务缺威胁模型/负向矩阵不得进入实施。

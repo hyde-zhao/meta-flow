@@ -209,6 +209,7 @@ def test_bug_lifecycle(project_env):
     with pytest.raises(bug.BugError):
         bug.close_bug(root, "BUG-0001", verification="未修复")
 
+    bug.triage_bug(root, "BUG-0001", decision="fix", target="R1", reason="测试排期")
     bug.update_bug(root, "BUG-0001", status="fixed", fix_task="R1-P1-T001")
     # R1：新 schema external BUG 不能从 fixed 直关，必须 verified → pending_user_close → 用户确认
     with pytest.raises(bug.BugError):

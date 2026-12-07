@@ -96,7 +96,9 @@ def _write_review_files(
 
 def test_create_low_task(task_env):
     root = task_env["root"]
-    result = create_task(root, "文档修正", risk="low", acceptance=_acceptance())
+    result = create_task(
+        root, "文档修正", risk="low", allowed_paths=["src/**"], acceptance=_acceptance()
+    )
     assert result["task"] == "R1-P1-T001"
     assert result["review_task"] is None
     _, task = load_task(root, "R1-P1-T001")
@@ -108,7 +110,9 @@ def test_create_low_task(task_env):
 
 def test_create_high_task_auto_review(task_env):
     root = task_env["root"]
-    result = create_task(root, "安装器改动", risk="high", acceptance=_acceptance())
+    result = create_task(
+        root, "安装器改动", risk="high", allowed_paths=["src/**"], acceptance=_acceptance()
+    )
     assert result["task"] == "R1-P1-T001"
     assert result["review_task"] == "R1-P1-T002"
     _, task = load_task(root, "R1-P1-T001")
@@ -122,7 +126,9 @@ def test_create_high_task_auto_review(task_env):
 def test_low_risk_flow(task_env):
     root = task_env["root"]
     contract = task_env["contract"]
-    create_task(root, "文档修正", risk="low", acceptance=_acceptance())
+    create_task(
+        root, "文档修正", risk="low", allowed_paths=["src/**"], acceptance=_acceptance()
+    )
     start_task(root, "R1-P1-T001")
     _write_worker_files(contract, "R1-P1-T001")
     data = submit_task(root, "R1-P1-T001")
@@ -136,7 +142,9 @@ def test_low_risk_flow(task_env):
 def test_high_risk_review_flow(task_env):
     root = task_env["root"]
     contract = task_env["contract"]
-    result = create_task(root, "安装器改动", risk="high", acceptance=_acceptance())
+    result = create_task(
+        root, "安装器改动", risk="high", allowed_paths=["src/**"], acceptance=_acceptance()
+    )
     task_id = result["task"]
     review_id = result["review_task"]
 
@@ -170,7 +178,9 @@ def test_high_risk_review_flow(task_env):
 def test_reject_resets_review(task_env):
     root = task_env["root"]
     contract = task_env["contract"]
-    result = create_task(root, "安装器改动", risk="high", acceptance=_acceptance())
+    result = create_task(
+        root, "安装器改动", risk="high", allowed_paths=["src/**"], acceptance=_acceptance()
+    )
     task_id = result["task"]
     review_id = result["review_task"]
     start_task(root, task_id)
@@ -580,7 +590,9 @@ def test_needs_rework_negative_verdicts_do_not_reopen(task_env, verdict):
 def test_rework_command_requires_needs_rework_verdict(task_env):
     root = task_env["root"]
     contract = task_env["contract"]
-    create_task(root, "普通返工", risk="low", acceptance=_acceptance())
+    create_task(
+        root, "普通返工", risk="low", allowed_paths=["src/**"], acceptance=_acceptance()
+    )
     start_task(root, "R1-P1-T001")
     _write_worker_files(contract, "R1-P1-T001")
     submit_task(root, "R1-P1-T001")
@@ -592,7 +604,14 @@ def test_rework_command_requires_needs_rework_verdict(task_env):
     started = start_task(root, "R1-P1-T001")
     assert started["status"] == "in_progress"
 
-    create_task(root, "提交中任务", risk="low", acceptance=_acceptance())
+    create_task(
+        root,
+        "提交中任务",
+        risk="low",
+        wave="W2",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
     start_task(root, "R1-P1-T002")
     _write_worker_files(contract, "R1-P1-T002")
     submit_task(root, "R1-P1-T002")
@@ -883,7 +902,9 @@ def test_legacy_rejected_stale_verdict_recovers_with_start(task_env):
 
 def test_packet_and_list(task_env):
     root = task_env["root"]
-    create_task(root, "文档修正", risk="low", acceptance=_acceptance())
+    create_task(
+        root, "文档修正", risk="low", allowed_paths=["src/**"], acceptance=_acceptance()
+    )
     text = packet_text(root, "R1-P1-T001")
     assert "TASK PACKET R1-P1-T001" in text
     items = list_tasks(root)
@@ -897,7 +918,9 @@ def test_submit_ignores_tool_caches_and_local_mfp(task_env):
     cache.mkdir(parents=True)
     (cache / "nodeids").write_text("[]", encoding="utf-8")
 
-    create_task(root, "文档修正", risk="low", acceptance=_acceptance())
+    create_task(
+        root, "文档修正", risk="low", allowed_paths=["src/**"], acceptance=_acceptance()
+    )
     start_task(root, "R1-P1-T001")
 
     (cache / "nodeids").write_text('["changed"]', encoding="utf-8")
@@ -917,7 +940,9 @@ def test_submit_ignores_tool_caches_and_local_mfp(task_env):
 def test_submit_ignores_legacy_snapshot_cache_entries(task_env):
     root = task_env["root"]
     contract = task_env["contract"]
-    create_task(root, "文档修正", risk="low", acceptance=_acceptance())
+    create_task(
+        root, "文档修正", risk="low", allowed_paths=["src/**"], acceptance=_acceptance()
+    )
     start_task(root, "R1-P1-T001")
 
     bundle = contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / "T001"
@@ -1050,7 +1075,9 @@ def test_packet_knowledge_does_not_match_foreign_same_name_task(task_env):
 
 def test_submit_reads_local_dev_record_and_handoff_fallback(task_env):
     root = task_env["root"]
-    create_task(root, "本地记录", risk="low", acceptance=_acceptance())
+    create_task(
+        root, "本地记录", risk="low", allowed_paths=["src/**"], acceptance=_acceptance()
+    )
     start_task(root, "R1-P1-T001")
     (root / ".meta-flow" / "dev-records").mkdir(parents=True)
     (root / ".meta-flow" / "handoffs").mkdir(parents=True)
@@ -1069,7 +1096,9 @@ def test_next_action_prioritizes_inflight_and_review_gate(task_env):
 
     root = task_env["root"]
     contract = task_env["contract"]
-    result = create_task(root, "安装器改动", risk="high", acceptance=_acceptance())
+    result = create_task(
+        root, "安装器改动", risk="high", allowed_paths=["src/**"], acceptance=_acceptance()
+    )
     task_id, review_id = result["task"], result["review_task"]
 
     start_task(root, task_id)
@@ -1188,7 +1217,9 @@ def test_inactive_task_changes_rejected(task_env):
 def test_review_submit_requires_only_review_files(task_env):
     root = task_env["root"]
     contract = task_env["contract"]
-    result = create_task(root, "安装器改动", risk="high", acceptance=_acceptance())
+    result = create_task(
+        root, "安装器改动", risk="high", allowed_paths=["src/**"], acceptance=_acceptance()
+    )
     task_id, review_id = result["task"], result["review_task"]
     start_task(root, task_id)
     _write_worker_files(contract, task_id)
@@ -1210,7 +1241,9 @@ def test_review_submit_requires_only_review_files(task_env):
 def test_implement_submit_still_requires_handoff(task_env):
     root = task_env["root"]
     contract = task_env["contract"]
-    create_task(root, "文档任务", risk="low", acceptance=_acceptance())
+    create_task(
+        root, "文档任务", risk="low", allowed_paths=["src/**"], acceptance=_acceptance()
+    )
     start_task(root, "R1-P1-T001")
     bundle = contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / "T001"
     (bundle / "dev-record.md").write_text("# dev\n完成\n", encoding="utf-8")

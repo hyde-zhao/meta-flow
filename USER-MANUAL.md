@@ -1,6 +1,6 @@
 # Meta Flow 用户手册
 
-> 适用版本：meta-flow **1.3.1**（V1/R3 1.3.x）。R2 1.2.x、R1 1.1.x 与 R0 1.0.x 为历史版本，仅作迁移参考。
+> 适用版本：meta-flow **1.3.2**（V1/R3 1.3.x）。R2 1.2.x、R1 1.1.x 与 R0 1.0.x 为历史版本，仅作迁移参考。
 > 本手册描述 R3 的 P1–P6 发布列车、角色职责/流程可用性治理与信息流/任务流程；具体参数以 `mf <命令> --help` 为准。
 
 ## 目录
@@ -17,7 +17,7 @@
 
 ### 0.1 版本规则
 
-- 版本公式：`x.y.z = V.R.patch`。当前 **V1/R3 = 1.3.x（工具版本 1.3.1）**；
+- 版本公式：`x.y.z = V.R.patch`。当前 **V1/R3 = 1.3.x（工具版本 1.3.2）**；
   V1/R2 = 1.2.x（已发布，历史）；V1/R1 = 1.1.x（已关闭，历史）；V1/R0 = 1.0.x（已关闭，历史）。
 - 版本单一来源：`pyproject.toml`、源码 `__version__`、`delivery.yaml`、
   `RELEASE-NOTES.md` 与发布清单 `release/RELEASE-<version>.yaml` 必须一致；
@@ -27,7 +27,40 @@
 - 每个 R 的生命周期固定为 P1–P6；P3 首发 `x.y.0`，P4/P5 维护 `x.y.z`，
   P6 关闭。R2+ 不再使用 `flow_profile`。
 
-### 0.2 1.3.1 变化摘要
+### 0.2 1.3.2 变化摘要
+
+1.3.2（V1/R3 P4）是发布/升级链、派发批次与记录模式治理的补丁发布
+（REQ-0031，方案 M）：
+
+- **发布/升级链**：`mf release preflight` 固定清单（角色/外部授权/模板/版本/
+  doctor/push guard 探针，fail-closed，24h 记录）；`--reset` 审计化清除失败
+  记录；production 交付库 `delivery.yaml.version_sources` 版本源与源码目录解析；
+  授权 annotated `v<version>` tag push 与 push 管道/重定向解析（MFP-0118/0113/
+  0114/0119/0126）。
+- **安装/升级**：`mf dev install`/`mf upgrade`/`mf bootstrap` 刷新全局
+  agents/CLAUDE 模板（旧受管模板写 `.bak`、自定义写 `.new`）；迁移历史
+  `templates/agents/*.md`；upgrade 升级 install.yaml 声明的全部 agents（含
+  reviewer）、回填 workspace `project_kind`、maintainer 目录使用
+  `MAINTAINER_CLAUDE`；doctor 报告全局模板漂移（MFP-0111/0115、BUG-0045、
+  MFP-0125）。
+- **后台派发**：worker 项目级 `worktree.bgIsolation=none`（共享 checkout，
+  已有值不覆盖，非法配置 fail-closed）；并行任务写域必须不重叠；派发失败
+  fail-closed 处置树与角色锚点校验；批次收口 `/clear` 与「下一会话开场」门禁
+  （MFP-0121/0122）。
+- **记录模式**：BUG `triage` 记录/排期/实施三态；`mf bug triage`；
+  `--fixes` 建卡前必须排期（fail-closed）；`next_action` 为“待排期”不诱导建
+  任务；manager `bug-intake` 技能（MFP-0127）。
+- **任务创建**：`mf task create --from` 完整保留 allowed_paths/deliverables/
+  inputs，空路径/不可读 inputs 在 create/validate/start 拒绝或警告（MFP-0123）。
+- **残余风险**（发布门确认）：preflight 记录非防篡改（签名/密钥锚留 R4；
+  manager 接受）；MFP-0011 并行快照互污染仍按 P5（1.3.2 以写域不重叠缓解）；
+  宿主 `worktree.bgIsolation` 语义需升级复核；1.3.0/1.3.1 已接受风险
+  （BUG-0026/0019/0020 等）不变。
+- **专题文档**：`docs/UPGRADE-1.3.2.md`、`docs/USER-MANUAL-1.3.2-UPDATES.md`、
+  `docs/BACKGROUND-WORKER-1.3.2.md`、`docs/RECORD-MODE-1.3.2.md`、
+  `docs/DISPATCH-FAILURE-1.3.2.md`。
+
+### 0.3 1.3.1 变化摘要
 
 1.3.1（V1/R3 P4）主题是**上下文与文档冗余治理**（REQ-0030；SP-06 W1–W3）：
 
@@ -44,7 +77,7 @@
 - **残余风险**（发布门确认）：W4 独立验证 PASS_WITH_RISK，F1/F2 由发布门确认；
   1.3.0 已接受风险（BUG-0026/0019/0020 等）不变。
 
-### 0.3 1.3.0 变化摘要
+### 0.4 1.3.0 变化摘要
 
 1.3.0（V1/R3）是 R3 首发，主题是**角色职责与流程可用性治理**：
 
@@ -63,7 +96,7 @@
 - **残余风险**（发布门确认）：BUG-0026（R4）、BUG-0019/0020（R4）、F5/F7/F9、
   T014 R1–R4；REQ-0014/0022 保留长远目标。
 
-### 0.4 1.2.0 变化摘要
+### 0.5 1.2.0 变化摘要
 
 1.2.0（V1/R2）是 R2 首发，主题是**R 版本发布列车 P1–P6 + 工作项交付管线（WIDP）**：
 
@@ -75,7 +108,7 @@
 - WIDP：WI→RP→DTP→DP/SPM→SP→IT；DP/TASK 模板新增 `spec_packages`/
   `spec_package`/`spec_acceptance` 字段。
 
-### 0.5 1.1.0 变化摘要（历史）
+### 0.6 1.1.0 变化摘要（历史）
 
 1.1.0 不是 1.0.x 的补丁，而是 R1 流程与工具的整体换代：
 
@@ -93,7 +126,7 @@
   submit→inbox→import 有负例回归。
 - **范围调整**：DSH/试点验证移出 R1，不随 1.1.0 交付。
 
-### 0.6 阅读路径
+### 0.7 阅读路径
 
 | 角色 | 建议顺序 |
 |---|---|
@@ -367,6 +400,15 @@ mf workspace sync --check
   `mf doctor`/`mf upgrade --dry-run` 对 install 与全局 manifest 版本不一致给出
   warning/非零判定（如 “project install 1.2.2 vs global 1.3.0 — run mf upgrade”）。
   `mf dev install` 同版本源码迭代强制真实生效并自检（MFP-0029）。
+- 1.3.2：`mf dev install`/`mf upgrade`/`mf bootstrap` 刷新全局
+  `agents/*.md` 与 `templates/CLAUDE.*.md`（未定制旧版覆盖前写 `.bak`，自定义
+  写 `.new` 并报告）；一次性迁移检测依据 `template-state.yaml` 缺失状态树，
+  不只看 manifest 版本；历史 `templates/agents/*.md` 备份 `.bak` 后清理；
+  `mf upgrade` 升级 install.yaml 声明的全部 agents（含 reviewer）并回填
+  workspace `project_kind`；maintainer 独立目录使用 `MAINTAINER_CLAUDE`。
+  升级步骤与失败处理见 [docs/UPGRADE-1.3.2.md](docs/UPGRADE-1.3.2.md)；
+  发布/升级前用 `mf release preflight --version <v>` 做固定清单检查
+  （maintainer 角色 + 外部授权；失败记录用 `--reset` 审计化清除）。
 - `--force` 只覆盖安装镜像（`.claude/agents`、`CLAUDE.md` 受管块、
   `.claude/settings.json` hook），旧文件保留 `.bak`；contract 的 standards/templates/
   skills/policies/improvements README 与 phase plans 只补缺失文件，**不覆盖项目自定义

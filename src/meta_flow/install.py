@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -17,6 +19,9 @@ from .guard import HOOK_COMMAND, HOOK_MATCHER
 INSTALL_SCHEMA = 1
 INSTALL_REL = Path(".meta-flow/install.yaml")
 SETTINGS_REL = Path(".claude/settings.json")
+WORKTREE_KEY = "worktree"
+BG_ISOLATION_KEY = "bgIsolation"
+BG_ISOLATION_SHARED = "none"
 CLAUDE_REL = Path("CLAUDE.md")
 README_REL = Path("README.md")
 GITIGNORE_REL = Path(".gitignore")
@@ -114,8 +119,16 @@ def _global_template(
     """
     if dry_run and plan is not None and _planned_template_change(name, plan):
         return fallback
-    # 先查 templates/<name>（历史覆盖位置），再查全局 agents/ 等实际位置。
-    for relative in (f"templates/{name}", name):
+    # MFP-0125：agents 模板以全局 agents/<name>.md（当前受管位置）优先；
+    # 历史覆盖位置 templates/agents/<name>.md 仅作兜底，bootstrap/upgrade 会
+    # 备份并清理该历史文件，避免升级后安装镜像仍渲染旧内容。其他资产
+    # （CLAUDE.*、workspace/CLAUDE.md、README.project.md）的当前受管位置仍在
+    # templates/ 下，保持原有顺序。
+    if name.startswith("agents/"):
+        candidates = (name, f"templates/{name}")
+    else:
+        candidates = (f"templates/{name}", name)
+    for relative in candidates:
         try:
             return global_store.copy_global_asset(relative)
         except global_store.GlobalStoreError:
@@ -246,6 +259,53 @@ def _remove_hook(data: dict[str, Any]) -> None:
         data.pop("hooks", None)
 
 
+def _write_settings(path: Path, data: dict[str, Any]) -> None:
+    """原子写入 settings：先写同目录临时文件再替换，失败不截断原文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _merge_worktree_bg_isolation(
+    data: dict[str, Any], agent: str
+) -> dict[str, Any] | None:
+    """为 worker 合并 ``worktree.bgIsolation=none``（MFP-0122）。
+
+    - 仅 worker 角色写入；manager/designer/maintainer 不碰该项目级键。
+    - 已有 ``bgIsolation``（任意值，含 null）不覆盖，返回 ``action: kept``。
+    - ``worktree`` 存在但不是对象时 fail-closed，交由调用方抛 ``InstallError``。
+    """
+    if agent != "worker":
+        return None
+    if WORKTREE_KEY not in data:
+        data[WORKTREE_KEY] = {BG_ISOLATION_KEY: BG_ISOLATION_SHARED}
+        return {"value": BG_ISOLATION_SHARED, "before": None, "action": "written"}
+    worktree = data[WORKTREE_KEY]
+    if not isinstance(worktree, dict):
+        raise InstallError(
+            f"{SETTINGS_REL} 的 {WORKTREE_KEY} 不是 JSON 对象；请手工修正后再安装"
+        )
+    if BG_ISOLATION_KEY in worktree:
+        current = worktree.get(BG_ISOLATION_KEY)
+        return {"value": current, "before": current, "action": "kept"}
+    worktree[BG_ISOLATION_KEY] = BG_ISOLATION_SHARED
+    return {"value": BG_ISOLATION_SHARED, "before": None, "action": "written"}
+
+
 def _merge_settings(
     project: Path,
     agent: str,
@@ -253,23 +313,33 @@ def _merge_settings(
     *,
     dry_run: bool = False,
 ) -> tuple[dict[str, Any], str | None, bool]:
+    """合并项目级 settings：agent、mf hooks 与 worker 共享 checkout 配置（MFP-0122）。"""
     path = project / SETTINGS_REL
     if not path.is_file():
         data = {"agent": agent}
         _ensure_hook(data)
+        worktree_info = _merge_worktree_bg_isolation(data, agent)
         if not dry_run:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-        return (
-            {"path": str(SETTINGS_REL), "agent": agent, "agent_before": None, "created": True},
-            None,
-            True,
-        )
+            try:
+                _write_settings(path, data)
+            except OSError as exc:
+                raise InstallError(f"{path} 写入失败: {exc}") from exc
+        info: dict[str, Any] = {
+            "path": str(SETTINGS_REL),
+            "agent": agent,
+            "agent_before": None,
+            "created": True,
+        }
+        if worktree_info is not None:
+            info["worktree_bg_isolation"] = worktree_info
+        return info, None, True
 
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise InstallError(f"{path} 不是合法 JSON: {exc}") from exc
+    except OSError as exc:
+        raise InstallError(f"{path} 读取失败: {exc}") from exc
     if not isinstance(data, dict):
         raise InstallError(f"{path} 顶层必须是 JSON 对象")
 
@@ -292,32 +362,107 @@ def _merge_settings(
         )
     data["agent"] = agent
     _ensure_hook(data)
+    worktree_info = _merge_worktree_bg_isolation(data, agent)
     if not dry_run:
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-    return (
-        {"path": str(SETTINGS_REL), "agent": agent, "agent_before": before, "created": False},
-        before,
-        False,
-    )
+        try:
+            _write_settings(path, data)
+        except OSError as exc:
+            raise InstallError(f"{path} 写入失败: {exc}") from exc
+    info = {
+        "path": str(SETTINGS_REL),
+        "agent": agent,
+        "agent_before": before,
+        "created": False,
+    }
+    if worktree_info is not None:
+        info["worktree_bg_isolation"] = worktree_info
+    return info, before, False
 
 
-def _restore_settings(project: Path, info: dict[str, Any]) -> None:
+def _restore_settings(project: Path, info: dict[str, Any]) -> dict[str, Any]:
+    """卸载时恢复 settings，并条件移除 mf 写入的 worktree.bgIsolation。
+
+    仅当安装记录表明该键由 mf 写入（``action: written``）、当前值仍为
+    ``none`` 且 ``worktree`` 无其他子键时移除；其余情况跳过并报告，不猜测恢复。
+    """
+    result: dict[str, Any] = {
+        "path": str(SETTINGS_REL),
+        "worktree_bg_isolation": None,
+    }
+    if not isinstance(info, dict):
+        info = {}
     path = project / SETTINGS_REL
     if not path.is_file():
-        return
+        return result
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
-        return
+        result["worktree_bg_isolation"] = {
+            "action": "skipped",
+            "reason": "invalid-json",
+        }
+        return result
+    except OSError:
+        result["worktree_bg_isolation"] = {
+            "action": "skipped",
+            "reason": "read-error",
+        }
+        return result
     if not isinstance(data, dict):
-        return
+        result["worktree_bg_isolation"] = {
+            "action": "skipped",
+            "reason": "not-object",
+        }
+        return result
+
+    worktree_info = info.get("worktree_bg_isolation") if isinstance(info, dict) else None
+    if isinstance(worktree_info, dict):
+        worktree = data.get(WORKTREE_KEY)
+        if worktree_info.get("action") != "written":
+            result["worktree_bg_isolation"] = {
+                "action": "skipped",
+                "reason": "not-written-by-mf",
+            }
+        elif not isinstance(worktree, dict):
+            result["worktree_bg_isolation"] = {
+                "action": "skipped",
+                "reason": "worktree-not-object",
+            }
+        elif worktree.get(BG_ISOLATION_KEY) != BG_ISOLATION_SHARED:
+            result["worktree_bg_isolation"] = {
+                "action": "skipped",
+                "reason": "value-changed",
+            }
+        else:
+            others = [key for key in worktree if key != BG_ISOLATION_KEY]
+            if others:
+                result["worktree_bg_isolation"] = {
+                    "action": "skipped",
+                    "reason": "other-worktree-keys",
+                }
+            else:
+                worktree.pop(BG_ISOLATION_KEY, None)
+                if not worktree:
+                    data.pop(WORKTREE_KEY, None)
+                result["worktree_bg_isolation"] = {"action": "removed"}
+
     _remove_hook(data)
     if data.get("agent") != info.get("agent"):
         if data:
-            path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            try:
+                _write_settings(path, data)
+            except OSError as exc:
+                raise InstallError(f"{path} 解除安装失败: {exc}") from exc
         elif info.get("created"):
             path.unlink()
-        return
+        else:
+            # 预存在 settings（created=False）：即使移除后结果为空也必须落盘，
+            # 否则 mf 写入的 bgIsolation/hook 会残留在文件中而返回值假报 removed。
+            try:
+                _write_settings(path, {})
+            except OSError as exc:
+                raise InstallError(f"{path} 解除安装失败: {exc}") from exc
+        return result
     before = info.get("agent_before")
     if before is None:
         data.pop("agent", None)
@@ -325,8 +470,12 @@ def _restore_settings(project: Path, info: dict[str, Any]) -> None:
         data["agent"] = before
     if info.get("created") and not data:
         path.unlink()
-        return
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        return result
+    try:
+        _write_settings(path, data)
+    except OSError as exc:
+        raise InstallError(f"{path} 解除安装失败: {exc}") from exc
+    return result
 
 
 def _write_manifest(project: Path, data: dict[str, Any]) -> Path:
@@ -837,6 +986,7 @@ def install_worker(
         "delivery": delivery,
         "install_manifest": str(project / INSTALL_REL),
         "gitignore": manifest["gitignore"],
+        "settings": settings_info,
     }
 
 
@@ -956,7 +1106,7 @@ def uninstall_claude(
             claude_path.unlink()
             removed.append(str(CLAUDE_REL))
 
-    _restore_settings(project, manifest.get("settings", {}))
+    settings_result = _restore_settings(project, manifest.get("settings", {}))
 
     readme = manifest.get("readme", {})
     if readme.get("created"):
@@ -987,6 +1137,7 @@ def uninstall_claude(
         "removed": removed,
         "skipped": skipped,
         "gitignore": gitignore,
+        "settings": settings_result,
     }
 
 
@@ -1271,6 +1422,11 @@ def upgrade_project(
         plan["settings"].get("created")
         or plan["settings"].get("agent_before") not in (None, role)
     ):
+        mutations += 1
+    settings_worktree = (plan["settings"] or {}).get("worktree_bg_isolation") or {}
+    if settings_worktree.get("action") == "written" and not (
+        plan["settings"] or {}
+    ).get("created"):
         mutations += 1
     if (plan.get("claude") or {}).get("action") in {"create", "update"}:
         mutations += 1

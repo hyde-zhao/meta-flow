@@ -39,7 +39,12 @@ def _write_handoff(contract, task_id, text):
 def test_blocked_submit_routes_to_manager_and_keeps_review_draft(tmp_path, monkeypatch):
     root, contract, _sub = _env(tmp_path, monkeypatch)
     result = create_task(
-        root, "高风险改动", risk="high", delivery="frontend", acceptance=_acceptance()
+        root,
+        "高风险改动",
+        risk="high",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
     )
     task_id, review_id = result["task"], result["review_task"]
     start_task(root, task_id)
@@ -80,7 +85,12 @@ def test_blocked_submit_routes_to_manager_and_keeps_review_draft(tmp_path, monke
 def test_submit_blocked_flag_and_normal_submit(tmp_path, monkeypatch):
     root, contract, _sub = _env(tmp_path, monkeypatch)
     create_task(
-        root, "普通任务", risk="low", delivery="frontend", acceptance=_acceptance()
+        root,
+        "普通任务",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
     )
     start_task(root, "R1-P1-T001")
     _write_handoff(contract, "R1-P1-T001", "# handoff\n完成\n")
@@ -89,7 +99,13 @@ def test_submit_blocked_flag_and_normal_submit(tmp_path, monkeypatch):
     assert data["next_owner"] == "manager"
 
     create_task(
-        root, "正常任务", risk="low", delivery="frontend", acceptance=_acceptance()
+        root,
+        "正常任务",
+        risk="low",
+        delivery="frontend",
+        wave="W2",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
     )
     start_task(root, "R1-P1-T002")
     _write_handoff(contract, "R1-P1-T002", "# handoff\n完成\n")
@@ -101,7 +117,12 @@ def test_submit_blocked_flag_and_normal_submit(tmp_path, monkeypatch):
 def test_cli_submit_blocked(tmp_path, monkeypatch, capsys):
     root, contract, sub = _env(tmp_path, monkeypatch)
     create_task(
-        root, "任务", risk="low", delivery="frontend", acceptance=_acceptance()
+        root,
+        "任务",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
     )
     start_task(sub, "R1-P1-T001")
     _write_handoff(contract, "R1-P1-T001", "# handoff\n结论: BLOCKED\n")

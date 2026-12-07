@@ -179,6 +179,7 @@ def test_next_owner_maintainer_supported(env, monkeypatch, capsys):
         root,
         "维护任务",
         risk="low",
+        allowed_paths=["src/**"],
         acceptance=[{"id": "A1", "method": "artifact", "expect": "完成"}],
     )
     path, data = load_task(root, result["task"])

@@ -428,6 +428,11 @@ SOURCE_VERSION_REL = Path("src/meta_flow/__init__.py")
 DELIVERY_YAML_REL = Path("delivery.yaml")
 RELEASE_NOTES_REL = Path("RELEASE-NOTES.md")
 VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?")
+# MFP-0119：delivery.yaml.version_sources 的默认版本源（缺失 key = 默认路径）。
+DEFAULT_VERSION_SOURCES: dict[str, Path] = {
+    "pyproject": PYPROJECT_REL,
+    "source": SOURCE_VERSION_REL,
+}
 
 
 def _parse_source_version(text: str) -> str | None:
@@ -447,6 +452,59 @@ def _parse_pyproject_version(text: str) -> str | None:
         return None
     version = project.get("version")
     return str(version) if version is not None else None
+
+
+def _version_source_config(
+    source: Path,
+) -> tuple[dict[str, Path | None], dict[str, str]]:
+    """解析 delivery.yaml 的可选 ``version_sources``（MFP-0119 §3.1A）。
+
+    返回 ``(entries, errors)``：
+    - ``entries[key]`` 为相对交付库根目录的路径；``None`` 表示显式关闭
+      （``version_sources.<key>: false``）；
+    - ``errors[key]`` 非空表示该 key 配置非法（对应检查失败）。
+
+    key 缺失、``version_sources`` 缺失或为空映射都使用默认路径；关闭必须显式
+    ``false``。只接受相对路径：绝对路径、``..`` 越界、非字符串（除 false）
+    都按配置错误处理，由调用方生成可解释的失败项。
+    """
+    data = _load_yaml(source / DELIVERY_YAML_REL)
+    raw = data.get("version_sources")
+    entries: dict[str, Path | None] = dict(DEFAULT_VERSION_SOURCES)
+    errors: dict[str, str] = {}
+    if raw is None:
+        return entries, errors
+    if not isinstance(raw, dict):
+        message = (
+            "delivery.yaml version_sources 必须是映射"
+            "（pyproject/source: 相对路径或 false）"
+        )
+        return entries, {"pyproject": message, "source": message}
+    for key in DEFAULT_VERSION_SOURCES:
+        if key not in raw:
+            continue
+        value = raw[key]
+        if value is False:
+            entries[key] = None
+            continue
+        if not isinstance(value, str) or not value.strip():
+            errors[key] = (
+                f"version_sources.{key} 必须是相对路径字符串或 false"
+                f"（当前 {value!r}）"
+            )
+            continue
+        relative = Path(value)
+        if relative.is_absolute():
+            errors[key] = (
+                f"version_sources.{key} 不允许绝对路径: {value}"
+                "（基准为交付库根目录）"
+            )
+            continue
+        if ".." in relative.parts:
+            errors[key] = f"version_sources.{key} 不允许 .. 越界: {value}"
+            continue
+        entries[key] = relative
+    return entries, errors
 
 
 def _read_text(path: Path) -> str | None:
@@ -508,11 +566,18 @@ def _is_git_repo(source: Path) -> bool:
     return result is not None and result.returncode == 0 and result.stdout.strip() == "true"
 
 
-def _tag_checks(source: Path, version: str, *, require_tag: bool) -> list[dict[str, Any]]:
+def _tag_checks(
+    source: Path,
+    version: str,
+    *,
+    require_tag: bool,
+    version_sources: dict[str, Path | None] | None = None,
+) -> list[dict[str, Any]]:
     """校验 git tag v<version>：存在性（require_tag 时强制）与 tag 内容版本。
 
     tag 存在但指向的 pyproject/源码常量版本与 version 不一致时失败
-    （MFP-0028：v1.0.1 曾指向 0.1.1 的提交）。
+    （MFP-0028：v1.0.1 曾指向 0.1.1 的提交）。MFP-0119：tag 内读取与
+    ``delivery.yaml.version_sources`` 相同的配置路径；关闭项 SKIP。
     """
     tag = f"v{version}"
     if not _is_git_repo(source):
@@ -530,13 +595,32 @@ def _tag_checks(source: Path, version: str, *, require_tag: bool) -> list[dict[s
             )
         ]
     checks = [_version_check("git_tag", source, tag, tag)]
-    for name, relative, parser in (
-        ("git_tag_pyproject", PYPROJECT_REL, _parse_pyproject_version),
-        ("git_tag_source_version", SOURCE_VERSION_REL, _parse_source_version),
+    entries = dict(DEFAULT_VERSION_SOURCES)
+    if version_sources:
+        entries.update(version_sources)
+    for name, key, parser in (
+        ("git_tag_pyproject", "pyproject", _parse_pyproject_version),
+        ("git_tag_source_version", "source", _parse_source_version),
     ):
+        relative = entries.get(key) or DEFAULT_VERSION_SOURCES[key]
+        if version_sources is not None and version_sources.get(key, False) is None:
+            checks.append(
+                _skipped_check(
+                    name,
+                    version,
+                    f"delivery.yaml 声明关闭（version_sources.{key}: false），"
+                    f"跳过 git tag {tag} 内校验",
+                )
+            )
+            continue
         shown = _git(source, "show", f"{tag}:{relative.as_posix()}")
         actual = parser(shown.stdout) if shown is not None and shown.returncode == 0 else None
-        detail = "" if actual is not None else f"git tag {tag} 中缺少 {relative.as_posix()}"
+        detail = (
+            ""
+            if actual is not None
+            else f"git tag {tag} 中缺少 {relative.as_posix()}"
+            "（version_sources 配置路径）"
+        )
         checks.append(_version_check(name, source, version, actual, detail=detail))
     return checks
 
@@ -547,16 +631,59 @@ def delivery_version_checks(
     *,
     require_tag: bool = False,
 ) -> list[dict[str, Any]]:
-    """校验交付库版本单源：pyproject/源码常量/delivery.yaml/RELEASE-NOTES/tag。"""
+    """校验交付库版本单源：pyproject/源码常量/delivery.yaml/RELEASE-NOTES/tag。
+
+    MFP-0119：``delivery.yaml.version_sources`` 可覆盖 ``pyproject``/``source``
+    路径（相对交付库根目录）；key 缺失=默认路径、显式 ``false``=关闭（SKIP）。
+    绝对路径、``..`` 越界、非字符串（除 false）按配置错误失败。tag 内读取
+    同一配置路径，关闭项同步 SKIP。
+    """
+    entries, config_errors = _version_source_config(source)
     checks: list[dict[str, Any]] = []
-    for name, relative, parser in (
-        ("pyproject", PYPROJECT_REL, _parse_pyproject_version),
-        ("source_version", SOURCE_VERSION_REL, _parse_source_version),
+    for key, parser in (
+        ("pyproject", _parse_pyproject_version),
+        ("source", _parse_source_version),
     ):
+        name = "pyproject" if key == "pyproject" else "source_version"
+        if key in config_errors:
+            message = config_errors[key]
+            checks.append(
+                {
+                    "name": name,
+                    "path": str(source / DELIVERY_YAML_REL),
+                    "expected": version,
+                    "actual": message,
+                    "ok": False,
+                    "skipped": False,
+                    "detail": (
+                        f"{message}；修正 delivery.yaml version_sources 路径"
+                        "或设为 false（关闭须在发布说明记录理由）"
+                    ),
+                }
+            )
+            continue
+        relative = entries[key]
+        if relative is None:
+            checks.append(
+                _skipped_check(
+                    name,
+                    version,
+                    f"delivery.yaml 声明关闭（version_sources.{key}: false）",
+                )
+            )
+            continue
         path = source / relative
         text = _read_text(path)
         actual = parser(text) if text is not None else None
-        detail = "" if text is not None else f"{relative.as_posix()} 不存在"
+        if text is None:
+            detail = (
+                f"version_sources.{key} 指向 {relative.as_posix()} 不存在；"
+                "修正 delivery.yaml 路径或设为 false（并在发布说明记录理由）"
+            )
+        elif actual is None:
+            detail = f"version_sources.{key} 指向 {relative.as_posix()} 无法解析版本"
+        else:
+            detail = ""
         checks.append(_version_check(name, path, version, actual, detail=detail))
     manifest_path = source / DELIVERY_YAML_REL
     data = _load_yaml(manifest_path)
@@ -583,7 +710,14 @@ def delivery_version_checks(
                 detail="" if found else f"RELEASE-NOTES.md 缺少 ## {version} 小节",
             )
         )
-    checks.extend(_tag_checks(source, version, require_tag=require_tag))
+    checks.extend(
+        _tag_checks(
+            source,
+            version,
+            require_tag=require_tag,
+            version_sources=entries,
+        )
+    )
     return checks
 
 
@@ -708,20 +842,120 @@ def release_list(project: str | Path, *, roadmap: str | None = None, all_roadmap
     }
 
 
-def _resolve_source_dir(source_dir: str | Path | None, contract: Path) -> Path | None:
-    """定位交付源码目录：显式参数 > 当前目录 > 契约同级交付库。"""
+def _delivery_candidate(path: Path) -> Path | None:
+    """交付库候选：目录存在且含 pyproject.toml + delivery.yaml 时返回。"""
+    try:
+        resolved = path.expanduser().resolve()
+    except OSError:
+        return None
+    if not resolved.is_dir():
+        return None
+    if (resolved / PYPROJECT_REL).is_file() and (resolved / DELIVERY_YAML_REL).is_file():
+        return resolved
+    return None
+
+
+def _registered_source_entries(contract: Path) -> list[tuple[str, Path]]:
+    """workspace 注册表中可用交付库候选（含 pyproject.toml + delivery.yaml）。"""
+    try:
+        from .workspace import registered_subprojects
+
+        items = registered_subprojects(contract)
+    except Exception:  # noqa: BLE001 - 无 workspace 注册时回退旧名称约定
+        return []
+    entries: list[tuple[str, Path]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw = item.get("path")
+        if not raw:
+            continue
+        candidate = _delivery_candidate(Path(str(raw)))
+        if candidate is None:
+            continue
+        entry_id = str(item.get("id") or item.get("delivery") or "")
+        entries.append((entry_id, candidate))
+    return entries
+
+
+def _source_from_release_task(
+    contract: Path, roadmap_id: str | None, release_task: str
+) -> Path | None:
+    """release task 绑定：TASK.yaml 的 project_dir 优先，其次 delivery 注册表匹配。"""
+    if not roadmap_id:
+        return None
+    task_data = next(
+        (
+            item
+            for item in _tasks(contract, roadmap_id)
+            if str(item.get("id")) == release_task
+        ),
+        None,
+    )
+    if task_data is None:
+        return None
+    project_dir = str(task_data.get("project_dir") or "").strip()
+    if project_dir:
+        path = Path(project_dir).expanduser()
+        if path.is_dir():
+            return path.resolve()
+        raise VerifyError(
+            f"release task {release_task} 的 project_dir 不存在: {path}；"
+            "修正 TASK.yaml 或使用 --source-dir 指定交付库目录"
+        )
+    delivery = str(task_data.get("delivery") or "").strip()
+    if delivery:
+        for entry_id, candidate in _registered_source_entries(contract):
+            if entry_id and entry_id == delivery:
+                return candidate
+    return None
+
+
+def _resolve_source_dir(
+    source_dir: str | Path | None,
+    contract: Path,
+    *,
+    release_task: str | None = None,
+    roadmap_id: str | None = None,
+) -> Path | None:
+    """定位交付源码目录（MFP-0119 §3.1B）。
+
+    顺序：显式 ``--source-dir`` > release task 绑定（project_dir/delivery）>
+    workspace 注册表（唯一候选或 cwd 命中；多个候选 fail-closed 并提示
+    ``--source-dir``）> 旧名称同级目录回退（无可用注册候选时兼容老工作区）。
+    """
     if source_dir is not None:
         path = Path(source_dir).expanduser().resolve()
         if not path.is_dir():
             raise VerifyError(f"交付源码目录不存在: {path}")
         return path
+    if release_task:
+        bound = _source_from_release_task(contract, roadmap_id, str(release_task))
+        if bound is not None:
+            return bound
+    candidates: list[Path] = []
+    for _entry_id, candidate in _registered_source_entries(contract):
+        if candidate not in candidates:
+            candidates.append(candidate)
+    if candidates:
+        if len(candidates) == 1:
+            return candidates[0]
+        try:
+            cwd = Path.cwd().resolve()
+        except OSError:
+            cwd = None
+        if cwd is not None and cwd in candidates:
+            return cwd
+        listing = "\n".join(f"  - {item}" for item in candidates)
+        raise VerifyError(
+            "workspace 注册了多个可用交付库，无法唯一确定源码目录：\n"
+            f"{listing}\n用 --source-dir 指定交付库目录后重试"
+        )
+    # 兼容：无可用 workspace 注册候选时沿用当前目录/旧名称同级目录约定。
     sibling = contract.parent / contract.name.removesuffix("-contract")
     for candidate in (Path.cwd(), sibling):
-        try:
-            resolved = candidate.resolve()
-        except OSError:
-            continue
-        if (resolved / PYPROJECT_REL).is_file() and (resolved / DELIVERY_YAML_REL).is_file():
+        resolved = _delivery_candidate(candidate)
+        if resolved is not None:
             return resolved
     return None
 
@@ -783,6 +1017,29 @@ def _manifest_meta_checks(
 
 PREFLIGHT_SCHEMA = 1
 PREFLIGHT_TTL = timedelta(hours=24)
+# DP-R3-P4-1.3.2 §3.4 R4：CLI“修复顺序”固定，并与
+# docs/UPGRADE-1.3.2.md §6.1 和发布 smoke 模板保持一致。
+PREFLIGHT_FIX_ORDER = {
+    "global_templates": 10,  # mf dev install --yes → mf bootstrap --force
+    "workspace_upgrade": 20,  # 根 → contract → maintainer → 子项目
+    "doctor": 30,
+    "skill_validate": 31,
+    "role": 40,
+    "external_authorization": 41,
+    "release_consistency": 50,  # preflight 内容
+    "push_guard": 51,
+}
+
+
+def _ordered_preflight_fixes(checks: list[dict[str, Any]]) -> list[str]:
+    """按固定修复顺序返回失败项 fix（去重，跳过通过/SKIP 项）。"""
+    failed = [
+        item
+        for item in checks
+        if not item.get("ok") and not item.get("skipped") and item.get("fix")
+    ]
+    failed.sort(key=lambda item: PREFLIGHT_FIX_ORDER.get(item["name"], 99))
+    return list(dict.fromkeys(str(item["fix"]) for item in failed))
 
 
 def _workspace_root_for_preflight(contract: Path) -> Path | None:
@@ -814,7 +1071,13 @@ def _release_manifest_digest(contract: Path, version: str) -> str | None:
 
 
 def _preflight_gate_error(contract: Path, version: str) -> str | None:
-    """发布前 preflight 门禁（MFP-0118 INV-4/N7）：缺失/失败/过期/漂移均拒绝。"""
+    """发布前 preflight 门禁（MFP-0118 INV-4/N7）：缺失/失败/过期/漂移均拒绝。
+
+    边界（MFP-0126 R2）：记录是“发布状态新鲜度/防误操作门”，不是防篡改
+    安全边界；信任边界=同一 OS 用户。记录完整性只靠固定路径、
+    ``manifest_digest``、``tool_version`` 与 24h 过期，用于防旧记录复用，
+    不防同用户伪造。签名/密钥锚评估留 R4。
+    """
     from . import __version__
 
     path = preflight_record_path(contract, version)
@@ -867,6 +1130,11 @@ def release_preflight(
     版本与 upgrade dry-run、doctor、skill validate、发布版本单源与 push
     guard；任一失败记录 ok=False，CLI 非零退出并给出可执行修复命令。
     ``require_preflight`` 的 freeze/check 门禁读取本记录。
+
+    记录边界（MFP-0126 R2）：本记录是发布状态新鲜度门，不是防篡改安全
+    边界；信任边界=同一 OS 用户，不承诺防同用户伪造。CLI 默认
+    ``require_preflight=True``；API 默认 False 属内部语义（preflight
+    内部调用避免循环），调用方负责门禁。签名/密钥锚留 R4。
     """
     from . import __version__, global_store
     from . import guard as guard_mod
@@ -885,7 +1153,6 @@ def release_preflight(
         raise VerifyError(f"版本必须形如 x.y.z[-pre]: {version}")
     checks: list[dict[str, Any]] = []
     errors: list[str] = []
-    fixes: list[str] = []
 
     def add(
         name: str,
@@ -902,15 +1169,14 @@ def release_preflight(
             "detail": detail,
             "skipped": skipped,
         }
-        if fix:
+        # R4：只有失败项才带 fix，CLI 据此只打印失败项修复命令。
+        if fix and not ok and not skipped:
             item["fix"] = fix
         if extra:
             item["extra"] = extra
         checks.append(item)
         if not ok and not skipped:
             errors.append(f"{name}: {detail}" if detail else name)
-            if fix:
-                fixes.append(fix)
 
     workspace_root = _workspace_root_for_preflight(contract)
     add(
@@ -977,6 +1243,11 @@ def release_preflight(
         contract_install = contract / ".meta-flow" / "install.yaml"
         if contract_install.is_file():
             targets.append(("contract 安装", contract))
+        # R1（MFP-0126）：maintainer 独立安装目录也要纳入检查；只在存在
+        # install.yaml 时检查，避免把未安装 maintainer 的 workspace 判失败。
+        maintainer_dir = workspace_root / ".meta-flow" / "maintainer"
+        if (maintainer_dir / ".meta-flow" / "install.yaml").is_file():
+            targets.append(("maintainer 安装", maintainer_dir))
         try:
             subprojects = registered_subprojects(contract)
         except Exception:  # noqa: BLE001
@@ -1155,7 +1426,7 @@ def release_preflight(
         "manifest_digest": _release_manifest_digest(contract, version),
         "checks": checks,
         "errors": errors,
-        "fixes": list(dict.fromkeys(fixes)),
+        "fixes": _ordered_preflight_fixes(checks),
     }
     record_path = preflight_record_path(contract, version)
     if record_path is not None:
@@ -1167,6 +1438,68 @@ def release_preflight(
     return {
         **record,
         "record": str(record_path) if record_path is not None else None,
+    }
+
+
+def release_preflight_reset(
+    project: str | Path,
+    *,
+    version: str,
+    reason: str,
+    role: str | None = None,
+) -> dict[str, Any]:
+    """删除本地失败的 preflight 记录并写 ``release.preflight.reset`` ledger。
+
+    仅用于失败记录恢复（MFP-0126 R3）：失败记录会阻止 release freeze/check，
+    修复后重新运行 preflight 会覆盖记录；本命令为“先清除失败状态再重跑”
+    提供可审计入口。只删除 workspace 本地记录，不改变 release manifest 或
+    tag，也不放宽其他门禁。失败/无法解析记录可重置；通过记录拒绝删除。
+
+    边界（MFP-0126 R2）：记录不是防篡改安全边界，信任边界=同一 OS 用户；
+    签名/密钥锚留 R4。
+    """
+    contract = resolve_contract(project)
+    version = str(version or "")
+    if VERSION_RE.fullmatch(version) is None:
+        raise VerifyError(f"版本必须形如 x.y.z[-pre]: {version}")
+    reason = str(reason or "").strip()
+    if not reason:
+        raise VerifyError(
+            "--reset 必须提供 --reason（原因写入 release.preflight.reset ledger）"
+        )
+    path = preflight_record_path(contract, version)
+    if path is None:
+        raise VerifyError("未找到 workspace 根，无法重置 preflight 记录")
+    if not path.is_file():
+        raise VerifyError(f"版本 {version} 没有 preflight 记录可重置: {path}")
+    try:
+        data = _load_yaml(path)
+    except VerifyError:
+        data = {}
+    if data and data.get("ok"):
+        raise VerifyError(
+            f"版本 {version} 的 preflight 记录为通过状态，无需重置；"
+            "如需重新检查请直接重新运行 mf release preflight"
+        )
+    path.unlink()
+    ledger_append(
+        contract,
+        {
+            "event": "release.preflight.reset",
+            "version": version,
+            "record": str(path),
+            "reason": reason,
+            "role": role,
+            "previous_ok": bool(data.get("ok")),
+            "previous_errors": list(data.get("errors") or []),
+        },
+    )
+    return {
+        "ok": True,
+        "version": version,
+        "record": str(path),
+        "reason": reason,
+        "ledger_event": "release.preflight.reset",
     }
 
 
@@ -1183,6 +1516,11 @@ def release_check(
     任一处不一致时 ok=False，调用方必须非零退出；不得静默沿用旧版本号。
     ``require_preflight=True``（CLI 默认）时还要求该版本存在未过期、未失败且
     与当前 manifest/tool 版本匹配的 preflight 记录（MFP-0118 INV-4）。
+
+    边界（MFP-0126 R2）：preflight 记录是本地状态，不是防篡改安全边界；
+    信任边界=同一 OS 用户。CLI 默认 ``require_preflight=True``；本 API 默认
+    ``False`` 属内部语义（preflight 内部调用避免循环），调用方负责门禁，
+    不承诺“API 默认安全”。签名/密钥锚留 R4。
     """
     contract = resolve_contract(project)
     state = read_current(contract)
@@ -1192,7 +1530,15 @@ def release_check(
         raise VerifyError("没有可校验的发布版本；用 --version 指定，或先 mf release freeze")
     if VERSION_RE.fullmatch(version) is None:
         raise VerifyError(f"版本必须形如 x.y.z[-pre]: {version}")
-    source = _resolve_source_dir(source_dir, contract)
+    # MFP-0119 §3.1B：清单 release_task 的任务卡可绑定交付库目录。
+    manifest_data = _load_yaml(contract / "release" / f"RELEASE-{version}.yaml")
+    release_task = str(manifest_data.get("release_task") or "") or None
+    source = _resolve_source_dir(
+        source_dir,
+        contract,
+        release_task=release_task,
+        roadmap_id=str(state.get("roadmap") or "R1"),
+    )
     if source is None:
         raise VerifyError(
             "找不到交付源码目录：用 --source-dir 指定"
@@ -1327,6 +1673,15 @@ def release_freeze(
     task: str | None = None,
     require_preflight: bool = False,
 ) -> dict[str, Any]:
+    """冻结发布版本并写 release 清单（MFP-0028/0118）。
+
+    ``require_preflight=True`` 时，已存在的失败 preflight 记录会阻止冻结
+    （MFP-0118 N7）；无记录时允许（正常顺序 freeze → preflight → 发布）。
+
+    边界（MFP-0126 R2）：preflight 记录是本地状态，不是防篡改安全边界；
+    信任边界=同一 OS 用户。CLI 默认 ``require_preflight=True``；本 API 默认
+    ``False`` 属内部语义，调用方负责门禁。签名/密钥锚留 R4。
+    """
     contract = resolve_contract(project)
     state = read_current(contract)
     roadmap_id = str(state.get("roadmap") or "R1")
@@ -1453,7 +1808,13 @@ def release_freeze(
 
     # MFP-0028：冻结前校验交付库版本单源；不一致时失败，不得静默沿用旧版本号。
     # 版本一致性属技术校验，--force 不可绕过。
-    source = _resolve_source_dir(source_dir, contract)
+    # MFP-0119：--task 的任务卡 project_dir/delivery 可绑定交付库（低于 --source-dir）。
+    source = _resolve_source_dir(
+        source_dir,
+        contract,
+        release_task=str(task) if task is not None else None,
+        roadmap_id=roadmap_id,
+    )
     if source is not None:
         failures = [item for item in delivery_version_checks(source, version) if not item["ok"]]
         if failures:

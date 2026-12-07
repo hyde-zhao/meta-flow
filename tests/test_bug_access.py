@@ -32,12 +32,14 @@ def _env(tmp_path, monkeypatch):
 def test_packet_embeds_linked_bug_summary(tmp_path, monkeypatch):
     root, _contract, _sub = _env(tmp_path, monkeypatch)
     linked = bug.add_bug(root, "启动崩溃", severity="major", expected="正常启动", actual="崩溃")
+    bug.triage_bug(root, linked["id"], decision="fix", target="R1", reason="测试排期")
     create_task(
         root,
         "修复启动崩溃",
         kind="fix",
         risk="low",
         delivery="frontend",
+        allowed_paths=["src/**"],
         fixes=[linked["id"]],
         acceptance=_acceptance(),
     )
@@ -51,12 +53,14 @@ def test_worker_bug_show_only_task_linked_and_audited(tmp_path, monkeypatch, cap
     root, contract, sub = _env(tmp_path, monkeypatch)
     linked = bug.add_bug(root, "关联缺陷", severity="major")
     other = bug.add_bug(root, "无关缺陷", severity="minor")
+    bug.triage_bug(root, linked["id"], decision="fix", target="R1", reason="测试排期")
     create_task(
         root,
         "修复关联缺陷",
         kind="fix",
         risk="low",
         delivery="frontend",
+        allowed_paths=["src/**"],
         fixes=[linked["id"]],
         acceptance=_acceptance(),
     )

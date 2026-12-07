@@ -304,8 +304,8 @@ def test_upgrade_force_preserves_contract_and_refreshes_mirror(mf_env):
     upgrade_project(project)
     _git_commit_all(contract)
 
-    # 模拟全局模板更新（bootstrap --force 的等价效果）
-    global_agent = home / "templates" / "agents" / "manager.md"
+    # 模拟全局模板更新（bootstrap --force 的等价效果）；当前受管位置是 agents/
+    global_agent = home / "agents" / "manager.md"
     global_agent.parent.mkdir(parents=True, exist_ok=True)
     global_agent.write_text("# 全局 agent 模板更新\n", encoding="utf-8")
     mirror = project / ".claude" / "agents" / "manager.md"
@@ -328,6 +328,65 @@ def test_upgrade_force_preserves_contract_and_refreshes_mirror(mf_env):
     # 升级结果显式声明 contract 同步未使用 force
     assert result["contract"] is not None
     assert result["contract"]["force"] is False
+
+
+def test_install_uses_current_agent_template_over_legacy_location(mf_env):
+    """MFP-0125 A1：历史 templates/agents 与 agents 冲突时安装镜像取 agents/。"""
+    from meta_flow import templates
+
+    home = mf_env["home"]
+    project = mf_env["project"]
+    legacy = home / "templates" / "agents" / "manager.md"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_text("旧版历史 manager\n", encoding="utf-8")
+    current = "# 当前 agents manager\n"
+    (home / "agents" / "manager.md").write_text(current, encoding="utf-8")
+
+    install_root(project)
+
+    assert (
+        project / ".claude" / "agents" / "manager.md"
+    ).read_text(encoding="utf-8") == current
+    # 历史位置被迁移：旧内容保留在 .bak，原文件清理，不再遮蔽当前模板
+    assert not legacy.exists()
+    assert (
+        home / "templates" / "agents" / "manager.md.bak"
+    ).read_text(encoding="utf-8") == "旧版历史 manager\n"
+    # 未定制的其他 agent 仍按当前受管模板安装
+    assert (
+        project / ".claude" / "agents" / "reviewer.md"
+    ).read_text(encoding="utf-8") == templates.AGENT_REVIEWER
+
+
+def test_upgrade_prefers_current_agent_template_over_legacy_location(mf_env):
+    """MFP-0125 A2：旧库同时有历史与新 agents 文件时，升级渲染取新内容。"""
+    home = mf_env["home"]
+    project = mf_env["project"]
+    install_root(project)
+
+    legacy = home / "templates" / "agents" / "manager.md"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_text("旧版历史 manager\n", encoding="utf-8")
+    current = "# 当前 agents manager\n"
+    (home / "agents" / "manager.md").write_text(current, encoding="utf-8")
+
+    result = upgrade_project(project, force=True)
+
+    mirror = project / ".claude" / "agents" / "manager.md"
+    assert mirror.read_text(encoding="utf-8") == current
+    backup = home / "templates" / "agents" / "manager.md.bak"
+    assert not legacy.exists()
+    assert backup.read_text(encoding="utf-8") == "旧版历史 manager\n"
+    migrations = result["plan"]["global"]["legacy_agent_templates"]
+    assert migrations == [
+        {
+            "agent": "manager",
+            "path": str(legacy),
+            "backup": str(backup),
+            "action": "migrated",
+        }
+    ]
+    assert str(backup) in result["plan"]["managed_templates"]["agents"]["backups"]
 
 
 def test_upgrade_backfills_missing_contract_files_without_overwrite(mf_env):
@@ -428,4 +487,301 @@ def test_upgrade_cli_reports_global_template_backups(mf_env, monkeypatch, capsys
     assert (
         home / "agents" / "manager.md.bak"
     ).read_text(encoding="utf-8") == "旧版 manager agent\n"
+
+
+# --- MFP-0122：worker 共享 checkout（worktree.bgIsolation=none） ---------------
+
+
+def _settings_path(project):
+    return project / ".claude" / "settings.json"
+
+
+def _read_settings(project):
+    return json.loads(_settings_path(project).read_text(encoding="utf-8"))
+
+
+def test_install_worker_writes_shared_checkout_bg_isolation(mf_env):
+    project = mf_env["project"]
+    sub = project / "frontend"
+
+    result = install_worker(sub, "frontend", workspace_root=project)
+
+    settings = _read_settings(sub)
+    assert settings["agent"] == "worker"
+    assert settings["worktree"] == {"bgIsolation": "none"}
+    assert "PreToolUse" in settings["hooks"]
+    manifest = yaml.safe_load(
+        (sub / ".meta-flow" / "install.yaml").read_text(encoding="utf-8")
+    )
+    assert manifest["settings"]["worktree_bg_isolation"] == {
+        "value": "none",
+        "before": None,
+        "action": "written",
+    }
+    assert result["settings"]["worktree_bg_isolation"]["action"] == "written"
+
+
+def test_install_worker_preserves_other_worktree_subkeys(mf_env):
+    project = mf_env["project"]
+    sub = project / "frontend"
+    path = _settings_path(sub)
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps(
+            {"agent": "worker", "worktree": {"disabled": True, "note": "keep"}}
+        ),
+        encoding="utf-8",
+    )
+
+    install_worker(sub, "frontend", workspace_root=project)
+
+    settings = _read_settings(sub)
+    assert settings["worktree"] == {
+        "disabled": True,
+        "note": "keep",
+        "bgIsolation": "none",
+    }
+
+
+def test_install_worker_keeps_existing_bg_isolation(mf_env):
+    project = mf_env["project"]
+    sub = project / "frontend"
+    path = _settings_path(sub)
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps(
+            {"agent": "worker", "worktree": {"bgIsolation": "host-default", "x": 1}}
+        ),
+        encoding="utf-8",
+    )
+
+    result = install_worker(sub, "frontend", workspace_root=project)
+
+    settings = _read_settings(sub)
+    assert settings["worktree"] == {"bgIsolation": "host-default", "x": 1}
+    assert result["settings"]["worktree_bg_isolation"] == {
+        "value": "host-default",
+        "before": "host-default",
+        "action": "kept",
+    }
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{not valid json",
+        "[]",
+        '{"agent": "worker", "worktree": "none"}',
+        '{"agent": "worker", "worktree": ["bgIsolation"]}',
+        '{"agent": "worker", "worktree": null}',
+    ],
+)
+def test_install_worker_fail_closed_on_invalid_settings(mf_env, content):
+    project = mf_env["project"]
+    sub = project / "frontend"
+    path = _settings_path(sub)
+    path.parent.mkdir(parents=True)
+    path.write_text(content, encoding="utf-8")
+
+    with pytest.raises(InstallError):
+        install_worker(sub, "frontend", workspace_root=project)
+
+    assert path.read_text(encoding="utf-8") == content
+
+
+def test_workspace_add_project_writes_bg_isolation(mf_env):
+    from meta_flow.workspace import workspace_add_project, workspace_init
+
+    project = mf_env["project"]
+    install_root(project)
+    workspace_init(project, "Demo")
+
+    workspace_add_project(project, "frontend", "frontend")
+
+    assert _read_settings(project / "frontend")["worktree"] == {
+        "bgIsolation": "none"
+    }
+
+
+def test_upgrade_dry_run_does_not_write_bg_isolation(mf_env):
+    project = mf_env["project"]
+    sub = project / "frontend"
+    install_worker(sub, "frontend", workspace_root=project)
+    path = _settings_path(sub)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.pop("worktree")
+    path.write_text(json.dumps(data), encoding="utf-8")
+    before = path.read_text(encoding="utf-8")
+
+    plan = upgrade_project(sub, dry_run=True)
+
+    assert path.read_text(encoding="utf-8") == before
+    assert plan["plan"]["settings"]["worktree_bg_isolation"]["action"] == "written"
+    assert plan["plan"]["mutations"] >= 1
+
+    upgrade_project(sub)
+    assert _read_settings(sub)["worktree"] == {"bgIsolation": "none"}
+    manifest = yaml.safe_load(
+        (sub / ".meta-flow" / "install.yaml").read_text(encoding="utf-8")
+    )
+    assert manifest["settings"]["worktree_bg_isolation"]["action"] == "written"
+    assert upgrade_project(sub, dry_run=True)["plan"]["mutations"] == 0
+
+
+def test_uninstall_removes_bg_isolation_when_only_key(mf_env):
+    project = mf_env["project"]
+    sub = project / "frontend"
+    install_worker(sub, "frontend", workspace_root=project)
+
+    result = uninstall_claude(sub)
+
+    assert result["settings"]["worktree_bg_isolation"] == {"action": "removed"}
+    assert not _settings_path(sub).exists()
+
+
+def test_uninstall_keeps_extended_worktree_and_reports(mf_env):
+    project = mf_env["project"]
+    sub = project / "frontend"
+    install_worker(sub, "frontend", workspace_root=project)
+    path = _settings_path(sub)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["worktree"]["theme"] = "dark"
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    result = uninstall_claude(sub)
+
+    assert result["settings"]["worktree_bg_isolation"] == {
+        "action": "skipped",
+        "reason": "other-worktree-keys",
+    }
+    assert _read_settings(sub)["worktree"] == {
+        "bgIsolation": "none",
+        "theme": "dark",
+    }
+
+
+def test_uninstall_keeps_changed_bg_isolation_and_reports(mf_env):
+    project = mf_env["project"]
+    sub = project / "frontend"
+    install_worker(sub, "frontend", workspace_root=project)
+    path = _settings_path(sub)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["worktree"]["bgIsolation"] = "worktree"
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    result = uninstall_claude(sub)
+
+    assert result["settings"]["worktree_bg_isolation"] == {
+        "action": "skipped",
+        "reason": "value-changed",
+    }
+    assert _read_settings(sub)["worktree"]["bgIsolation"] == "worktree"
+
+
+def test_uninstall_skips_invalid_settings_and_reports(mf_env):
+    project = mf_env["project"]
+    sub = project / "frontend"
+    install_worker(sub, "frontend", workspace_root=project)
+    path = _settings_path(sub)
+    path.write_text("{broken", encoding="utf-8")
+
+    result = uninstall_claude(sub)
+
+    assert result["settings"]["worktree_bg_isolation"] == {
+        "action": "skipped",
+        "reason": "invalid-json",
+    }
+    assert path.read_text(encoding="utf-8") == "{broken"
+
+
+def test_uninstall_removes_bg_isolation_when_preexisting_settings_emptied(mf_env):
+    """预存在 settings（created=False）时，卸载结果也必须落盘（M1 回归）。
+
+    场景：settings 安装前已存在（内容 `{}`），安装后用户删除 agent 键；
+    uninstall 移除 worktree 子键与 mf hook 后 data 为空，必须把 `{}` 写回，
+    使返回的 removed 与文件实际一致，不得残留 bgIsolation 或 mf hook。
+    """
+    project = mf_env["project"]
+    sub = project / "frontend"
+    path = _settings_path(sub)
+    path.parent.mkdir(parents=True)
+    path.write_text("{}\n", encoding="utf-8")
+
+    install_worker(sub, "frontend", workspace_root=project)
+    manifest = yaml.safe_load(
+        (sub / ".meta-flow" / "install.yaml").read_text(encoding="utf-8")
+    )
+    assert manifest["settings"]["created"] is False
+    assert _read_settings(sub)["worktree"] == {"bgIsolation": "none"}
+
+    # 模拟用户在安装后手工移除 agent 键
+    data = _read_settings(sub)
+    data.pop("agent")
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    result = uninstall_claude(sub)
+
+    assert result["settings"]["worktree_bg_isolation"] == {"action": "removed"}
+    assert path.is_file()
+    persisted = _read_settings(sub)
+    assert persisted == {}
+    assert "hooks" not in persisted
+    assert "worktree" not in persisted
+
+
+def test_install_worker_io_failure_preserves_settings(mf_env, monkeypatch):
+    from meta_flow import install as install_module
+
+    project = mf_env["project"]
+    sub = project / "frontend"
+    path = _settings_path(sub)
+    path.parent.mkdir(parents=True)
+    original = '{\n  "agent": "worker",\n  "theme": "dark"\n}\n'
+    path.write_text(original, encoding="utf-8")
+
+    def _boom(src, dst):
+        raise OSError("disk full")
+
+    # 隔离全局模板同步，仅让 settings 原子替换失败
+    monkeypatch.setattr(install_module.global_store, "bootstrap", lambda *a, **k: None)
+    monkeypatch.setattr(install_module.os, "replace", _boom)
+
+    with pytest.raises(InstallError):
+        install_worker(sub, "frontend", workspace_root=project)
+
+    assert path.read_text(encoding="utf-8") == original
+    assert not list(path.parent.glob(".settings.json.*.tmp"))
+
+
+def test_upgrade_doc_documents_legacy_agent_template_priority_and_migration():
+    """MFP-0125 A3：升级文档说明历史位置优先级/迁移处置与报告字段。"""
+    from pathlib import Path
+
+    doc = (
+        Path(__file__).resolve().parents[1] / "docs" / "UPGRADE-1.3.2.md"
+    ).read_text(encoding="utf-8")
+    assert "MFP-0125" in doc
+    assert "agents/*.md" in doc and "templates/agents/*.md" in doc
+    assert "优先" in doc
+    assert "legacy_agent_templates" in doc and ".bak" in doc
+    # 1.3.2 模板刷新语义（template-state 迁移检测）不得被本变更回退
+    assert "template-state.yaml" in doc and "幂等" in doc
+
+
+def test_dispatch_card_and_docs_cover_shared_checkout_constraints():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    card = (root / "templates" / "DISPATCH-CARD.md").read_text(encoding="utf-8")
+    doc = (root / "docs" / "BACKGROUND-WORKER-1.3.2.md").read_text(
+        encoding="utf-8"
+    )
+    assert "worktree_isolation: none" in card
+    for text in (card, doc):
+        assert "bgIsolation" in text
+        assert "--resume" in text
+        assert "--fork-session" in text
+        assert "MFP-0011" in text
+        assert "allowed_paths" in text
+        assert "submitted" in text
 

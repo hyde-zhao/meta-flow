@@ -1,0 +1,122 @@
+schema: 2
+version: 1.3.2
+roadmap: R3
+kind: maintenance
+release_task: R3-P4-T045
+date: 2026-12-07
+status: candidate
+published: false
+title: 1.3.2 发布/升级链、派发批次与记录模式治理
+requirement: requirements/REQ-0031.md
+delivery:
+  id: meta-flow
+  repo: git@github.com:hyde-zhao/meta-flow.git
+  branch: main
+scope:
+  mfps:
+    - MFP-0111
+    - MFP-0113
+    - MFP-0114
+    - MFP-0115
+    - MFP-0118
+    - MFP-0119
+    - MFP-0121
+    - MFP-0122
+    - MFP-0123
+    - MFP-0125
+    - MFP-0126
+    - MFP-0127
+  bugs:
+    - BUG-0045
+  non_goals:
+    - R4 安全硬化（MFP-0046/0052/0053/0124、MFP-0126 R2 签名/密钥锚、BUG-0026/0019/0020）
+    - 成本治理（MFP-0116/0117/0120）
+    - REQ-0014/0022（DSH Web/非 CLI 确认渠道）
+    - MFP-0119 清单审批/例外字段消费（独立项）
+artifacts:
+  release_notes: RELEASE-NOTES.md
+  user_manual: USER-MANUAL.md
+  upgrade_guide: docs/UPGRADE-1.3.2.md
+  upgrade_guide_release: release/UPGRADE-1.3.2.md
+  user_manual_updates: docs/USER-MANUAL-1.3.2-UPDATES.md
+  background_worker: docs/BACKGROUND-WORKER-1.3.2.md
+  record_mode: docs/RECORD-MODE-1.3.2.md
+  dispatch_failure: docs/DISPATCH-FAILURE-1.3.2.md
+version_sources:
+  pyproject: pyproject.toml
+  source: src/meta_flow/__init__.py
+  delivery_yaml: delivery.yaml
+  release_notes: RELEASE-NOTES.md
+release_steps:
+  - step: 版本与发布说明
+    executor: worker
+    next_owner: manager
+    evidence: pyproject.toml/src/meta_flow/__init__.py/delivery.yaml/RELEASE-NOTES.md/USER-MANUAL.md/README.md/docs/UPGRADE-1.3.2.md
+    gate: 版本一致 1.3.2；发布说明覆盖全部 MFP；不虚假声明
+  - step: manager 评审与用户发布门
+    executor: manager
+    next_owner: maintainer
+    evidence: 独立评审记录；用户授权（install/upgrade/tag/push）
+    gate: 评审 PASS/PASS_WITH_RISK；用户显式授权
+  - step: freeze、安装升级 smoke 与 preflight
+    executor: maintainer
+    next_owner: manager
+    evidence: 契约库 release/RELEASE-1.3.2.yaml；smoke log；mf doctor；preflight 记录
+    gate: 先 mf release freeze 生成 manifest → mf release preflight；真实 1.3.1→1.3.2 升级 smoke；顺序不得颠倒
+  - step: annotated tag、release check 与 push
+    executor: maintainer
+    next_owner: manager
+    evidence: annotated tag v1.3.2 / commit sha / mf release check --require-tag / 用户授权记录
+    gate: preflight 通过后创建 annotated tag v1.3.2 → mf release check --require-tag；不 force push；tag 与 manifest 匹配
+  - step: 发布证据与终审
+    executor: manager
+    next_owner: manager
+    evidence: 发布任务 evidence/release-1.3.2.md；ROADMAP latest_release
+    gate: 发布记录完整；P4 保持 active
+preflight:
+  command: mf release preflight --version 1.3.2 --source-dir <交付库>
+  record: <workspace>/.meta-flow/release-preflight/1.3.2.yaml
+  ttl_hours: 24
+  boundary: 记录为发布状态新鲜度/防误操作门，非防篡改安全边界；签名/密钥锚留 R4（MFP-0126 R2，manager 接受）
+residual_risks:
+  - id: R1
+    mfp: MFP-0126 R2
+    risk: preflight 记录可被同 OS 用户篡改，不是防篡改安全边界；API require_preflight 默认 False 属内部语义
+    acceptor: manager
+    handling: 文档化边界 + API 对照测试；签名/密钥锚、记录纳入发布清单附件留 R4 保留/补齐
+  - id: R2
+    mfp: MFP-0122
+    risk: 项目级 worktree.bgIsolation=none 关闭宿主后台会话 worktree 隔离要求；共享 checkout 下并行任务快照互污染（MFP-0011）
+    acceptor: manager
+    handling: 不放宽任务租约/allowed_paths/外部动作 guard；写域不重叠 + mf task graph 冲突检查；MFP-0011 按 P5
+  - id: R3
+    mfp: MFP-0127 A5
+    risk: LLM 自由文本歧义判断不在自动化范围，仅靠会话验收证据补足
+    acceptor: manager
+    handling: 固定 CLI 场景由 tests/test_record_mode.py 与证据场景脚本覆盖；1.3.2 不声称自动化覆盖该行为
+  - id: R4
+    risk: 宿主 Claude Code worktree.bgIsolation 键名/语义随宿主升级漂移
+    acceptor: manager
+    handling: 文档标注 2.1.335 基线；宿主升级后复核；EnterWorktree 留 1.3.3+
+  - id: R5
+    risk: 1.3.1 及更早全局模板一次性迁移无法区分未定制旧版与手工修改
+    acceptor: manager
+    handling: 覆盖前写 .bak；文档给出恢复步骤
+evidence:
+  - tests/test_release.py
+  - tests/test_guard.py
+  - tests/test_install.py
+  - tests/test_templates_governance.py
+  - tests/test_record_mode.py
+  - tests/test_dispatch_failure_flow.py
+  - tests/test_task_from.py
+  - docs/UPGRADE-1.3.2.md
+  - docs/templates/RELEASE-SMOKE-1.3.2.md
+smoke:
+  template: docs/templates/RELEASE-SMOKE-1.3.2.md
+  required:
+    - 真实 workspace 1.3.1→1.3.2 升级（非 /tmp fixture）
+    - mf upgrade --dry-run 幂等 mutations=0
+    - mf doctor / mf skill validate
+    - mf release preflight 通过记录路径与 digest
+    - annotated tag 与 release manifest 一致

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 import yaml
@@ -10,6 +11,8 @@ import yaml
 from meta_flow import template_sync, templates
 from meta_flow.cli import main
 from meta_flow.global_store import bootstrap, template_drift_warnings
+
+REPO = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture()
@@ -81,6 +84,102 @@ def test_legacy_version_upgrade_refreshes_templates_with_backup(mf_env):
         home / "templates" / "CLAUDE.worker.md.bak"
     ).read_text(encoding="utf-8") == "1.2.3 worker claude\n"
     assert "worker.md" in plan["managed_templates"]["agents"]["updated"]
+
+
+def test_bootstrap_migrates_legacy_templates_agents_with_backup(mf_env):
+    """MFP-0125 A1：历史 templates/agents 备份后清理，不再遮蔽当前 agents。"""
+    home = mf_env["home"]
+    legacy = home / "templates" / "agents" / "worker.md"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_text("旧版历史 worker\n", encoding="utf-8")
+    (home / "agents" / "worker.md").write_text(templates.AGENT_WORKER, encoding="utf-8")
+
+    plan: dict = {}
+    bootstrap(plan_out=plan)
+
+    assert (home / "agents" / "worker.md").read_text(
+        encoding="utf-8"
+    ) == templates.AGENT_WORKER
+    assert not legacy.exists()
+    backup = home / "templates" / "agents" / "worker.md.bak"
+    assert backup.read_text(encoding="utf-8") == "旧版历史 worker\n"
+    assert plan["templates"]["legacy_agent_templates"] == [
+        {
+            "agent": "worker",
+            "path": str(legacy),
+            "backup": str(backup),
+            "action": "migrated",
+        }
+    ]
+    assert str(backup) in plan["managed_templates"]["agents"]["backups"]
+    assert plan["templates"]["mutations"] >= 1
+
+
+def test_bootstrap_dry_run_reports_legacy_migration_without_writing(mf_env):
+    """MFP-0125：dry-run 只报告历史模板迁移，实际执行才备份/清理。"""
+    home = mf_env["home"]
+    legacy = home / "templates" / "agents" / "designer.md"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_text("旧版历史 designer\n", encoding="utf-8")
+
+    plan: dict = {}
+    bootstrap(dry_run=True, plan_out=plan)
+
+    assert legacy.exists()
+    assert not (home / "templates" / "agents" / "designer.md.bak").exists()
+    assert plan["templates"]["legacy_agent_templates"] == [
+        {
+            "agent": "designer",
+            "path": str(legacy),
+            "backup": str(home / "templates" / "agents" / "designer.md.bak"),
+            "action": "migrate",
+        }
+    ]
+    assert plan["templates"]["mutations"] >= 1
+
+    bootstrap()
+
+    assert not legacy.exists()
+    assert (
+        home / "templates" / "agents" / "designer.md.bak"
+    ).read_text(encoding="utf-8") == "旧版历史 designer\n"
+
+    # 迁移完成后再次 dry-run 幂等，不重复报告迁移
+    third: dict = {}
+    bootstrap(dry_run=True, plan_out=third)
+    assert "legacy_agent_templates" not in third["templates"]
+    assert third["templates"]["mutations"] == 0
+
+
+def test_bootstrap_without_legacy_agent_templates_unchanged(mf_env):
+    """MFP-0125 A2 负向：无历史文件时行为不变（无迁移、无额外 mutation）。"""
+    home = mf_env["home"]
+    plan: dict = {}
+    bootstrap(dry_run=True, plan_out=plan)
+
+    assert "legacy_agent_templates" not in plan["templates"]
+    assert plan["templates"]["mutations"] == 0
+    assert (home / "agents" / "worker.md").read_text(
+        encoding="utf-8"
+    ) == templates.AGENT_WORKER
+
+
+def test_bootstrap_legacy_migration_keeps_existing_backup(mf_env):
+    """MFP-0125：既有 .bak 内容不同时使用递增备份名，不覆盖旧备份。"""
+    home = mf_env["home"]
+    legacy = home / "templates" / "agents" / "reviewer.md"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_text("旧版历史 reviewer\n", encoding="utf-8")
+    existing = home / "templates" / "agents" / "reviewer.md.bak"
+    existing.write_text("更早的备份\n", encoding="utf-8")
+
+    bootstrap()
+
+    assert not legacy.exists()
+    assert existing.read_text(encoding="utf-8") == "更早的备份\n"
+    assert (
+        home / "templates" / "agents" / "reviewer.md.bak.1"
+    ).read_text(encoding="utf-8") == "旧版历史 reviewer\n"
 
 
 def test_custom_global_template_not_overwritten_writes_sidecar(mf_env):
@@ -411,3 +510,43 @@ def test_agent_manager_contains_mfp_granularity_rules():
     assert "角色差异" in manager and "不构成拆分理由" in manager
     # context.affected 覆盖多角色/多文件
     assert "context.affected" in manager
+
+
+def test_record_mode_manager_prompt_and_skills_define_three_states():
+    """R3-P4-T039 A1：manager 提示词/技能含记录/排期/实施三态与回退路径。"""
+    manager = (REPO / "agents" / "manager.md").read_text(encoding="utf-8")
+    assert "记录/排期/实施三态" in manager
+    assert "记录 ≠ 排期 ≠ 实施" in manager
+    assert "仅记录" in manager and "不创建 implement/review 任务" in manager
+    assert "mf bug triage" in manager and "triage_bug" in manager
+    assert "mf task withdraw" in manager and "mf task release --force" in manager
+    assert manager == templates.AGENT_MANAGER
+
+    intake = (REPO / "templates" / "skills" / "bug-intake.md").read_text(
+        encoding="utf-8"
+    )
+    assert "记录 ≠ 排期 ≠ 实施" in intake
+    assert "仅记录不建任务" in intake
+    assert templates.SKILL_TEMPLATES["bug-intake.md"] == intake
+
+    plan = (REPO / "templates" / "skills" / "work-package-plan.md").read_text(
+        encoding="utf-8"
+    )
+    assert "记录态 BUG 不进入实施规划" in plan
+    assert "mf bug triage" in plan
+
+
+def test_record_mode_index_bug_intake_and_worker_fix_skills():
+    """R3-P4-T039 A2：INDEX manager BUG 入口 bug-intake；fix/verification 仍 worker。"""
+    index = (REPO / "templates" / "skills" / "INDEX.md").read_text(encoding="utf-8")
+    assert "| bug-intake | manager |" in index
+    assert "| bug-fix | worker |" in index
+    assert "| verification-bug | worker |" in index
+    assert templates.SKILL_TEMPLATES["INDEX.md"] == index
+
+    intake = (REPO / "templates" / "skills" / "bug-intake.md").read_text(
+        encoding="utf-8"
+    )
+    front = intake.split("---\n", 2)[1]
+    assert "roles: [manager]" in front
+    assert "仅记录不建任务" in intake

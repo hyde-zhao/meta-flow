@@ -15,10 +15,11 @@
 | spec-authoring | designer | 编写 SPEC 并拆规格包（SP） | SPEC、SPM、SP |
 | spec-package-authoring | designer | DP/SPEC 就绪后拆 SP | spec_packages、SP 状态、验收请求 |
 | spec-mapping | designer | DP/SPM 创建/变更/评审 | 映射表、SPEC-MODULE-MATRIX、孤儿报告 |
-| work-package-plan | manager | 设计验收/PG 计划确认后规划 | SP→IT、工作包/决策/验证、后台派发卡 |
+| work-package-plan | manager | 设计验收/PG 计划确认后规划 | SP→IT、工作包/决策/验证、后台派发卡、派发失败处置树 |
 | work-package-execution | worker | 执行 IT（P3/P4/P5） | 实现/证据/交接 |
 | self-verification | worker/designer | 提交前自验 L1 | L1 证据 |
 | verification | worker/designer | 独立验证 | 验证结论 |
+| bug-intake | manager | 记录 BUG/MFP、用户要求仅记录/待排期（MFP-0127） | 记录态结论、triage 下一步、回退路径 |
 | verification-bug | worker | 同子项目验证缺陷 | BUG 记录/viewer 关闭 |
 | bug-fix | worker | external BUG 修复（P5 仅 bug） | 修复/证据 |
 | cross-project-verification | designer | 跨项目接口/E2E | 验证记录 |
@@ -38,9 +39,11 @@
 
 ## 会话边界与后台派发（1.3.1）
 
-- 阶段点/批次结束先写交接（含未决/决策与 next_owner），随后 `/clear` 或开新会话；新会话开场先 `mf role --json`、读交接并 `mf task prompt <id>`。
+- 阶段点/批次结束先写交接（含未决/决策与 next_owner），随后 `/clear` 或开新会话；新会话开场先 `mf role --json`、读交接并 `mf task prompt <id>`。批次/阶段交接必须含「下一会话开场」小节与 `/clear`/新会话收口提醒；`mf doctor process` 检查当前路标 `HANDOFF-*.md` 缺项。
+- 派发失败按 fail-closed 处置树（`work-package-plan` 技能）：环境/工具阻塞保留 blocked 证据，修复后用全新 worker 会话；spawn 前后 `mf role --json`，锚点不是 worker 立即停止且不得写入。
+- 禁止 `mf task reject` + `--resume`/`--fork-session` 续跑或 manager 会话代执行实现；误写按“停止→取证→仅回退越界→重新派发”处理。
 - 一个会话只处理一个任务；提交/阻塞后结束会话；`/clear` 不构成独立评审会话。
-- 后台派发卡字段（task/role/cwd/agent/owner/session_id/spawn_state/log/next_owner/fallback/check_command/heartbeat/watch）见 manager 提示词、`templates/DISPATCH-CARD.md` 与 `docs/HEARTBEAT-WATCH-1.3.1.md`。
+- 后台派发卡字段（task/role/cwd/agent/owner/session_id/worktree_isolation/spawn_state/log/next_owner/fallback/check_command/heartbeat/watch）见 manager 提示词、`templates/DISPATCH-CARD.md` 与 `docs/HEARTBEAT-WATCH-1.3.1.md`；共享 checkout 约束见 `docs/BACKGROUND-WORKER-1.3.2.md`。
 - `submitted` 是唯一完成信号；done/stopped 未提交 → BLOCKED/fallback；`mf task watch` 默认 notify-only，`--stop-on-stuck` 可选。
 
 ## 工具输出压缩（1.3.1，PROC-R09/A8）

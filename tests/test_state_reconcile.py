@@ -45,7 +45,9 @@ def _accept_low_task(root, contract, task_id):
 
 def test_reconcile_detects_stale_ready_and_rebuild_is_idempotent(tmp_path, monkeypatch):
     root, contract = _env(tmp_path, monkeypatch)
-    create_task(root, "低风险任务", risk="low", acceptance=_acceptance())
+    create_task(
+        root, "低风险任务", risk="low", allowed_paths=["src/**"], acceptance=_acceptance()
+    )
     _accept_low_task(root, contract, "R1-P1-T001")
 
     current = state.read_current(contract)
@@ -73,8 +75,17 @@ def test_reconcile_detects_stale_ready_and_rebuild_is_idempotent(tmp_path, monke
 
 def test_rebuild_keeps_active_task_and_lease(tmp_path, monkeypatch):
     root, contract = _env(tmp_path, monkeypatch)
-    create_task(root, "任务 A", risk="low", acceptance=_acceptance())
-    create_task(root, "任务 B", risk="low", acceptance=_acceptance())
+    create_task(
+        root, "任务 A", risk="low", allowed_paths=["src/**"], acceptance=_acceptance()
+    )
+    create_task(
+        root,
+        "任务 B",
+        risk="low",
+        wave="W2",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
     start_task(root, "R1-P1-T001")
     start_task(root, "R1-P1-T002")
 
@@ -91,7 +102,9 @@ def test_rebuild_keeps_active_task_and_lease(tmp_path, monkeypatch):
 
 def test_submitted_task_awaiting_review_is_consistent(tmp_path, monkeypatch):
     root, contract = _env(tmp_path, monkeypatch)
-    result = create_task(root, "高风险任务", risk="high", acceptance=_acceptance())
+    result = create_task(
+        root, "高风险任务", risk="high", allowed_paths=["src/**"], acceptance=_acceptance()
+    )
     task_id = result["task"]
     start_task(root, task_id)
     bundle = _task_path(contract, task_id).parent
@@ -103,7 +116,9 @@ def test_submitted_task_awaiting_review_is_consistent(tmp_path, monkeypatch):
 
 def test_reconcile_detects_manual_task_card_edit(tmp_path, monkeypatch):
     root, contract = _env(tmp_path, monkeypatch)
-    create_task(root, "任务", risk="low", acceptance=_acceptance())
+    create_task(
+        root, "任务", risk="low", allowed_paths=["src/**"], acceptance=_acceptance()
+    )
     path = _task_path(contract, "R1-P1-T001")
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     data["status"] = "accepted"
@@ -122,7 +137,9 @@ def test_reconcile_detects_manual_task_card_edit(tmp_path, monkeypatch):
 
 def test_state_cli_show_and_rebuild(tmp_path, monkeypatch, capsys):
     root, contract = _env(tmp_path, monkeypatch)
-    create_task(root, "任务", risk="low", acceptance=_acceptance())
+    create_task(
+        root, "任务", risk="low", allowed_paths=["src/**"], acceptance=_acceptance()
+    )
     current = state.read_current(contract)
     current["ready_tasks"] = ["R1-P1-T999"]
     state.write_current(contract, current)

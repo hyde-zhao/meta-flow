@@ -18,7 +18,22 @@ color: blue
 - MFP：skill:mfp-triage（评估）
 - 设计：skill:design-intake（派发/范围确认）、skill:spec-authoring（验收规格）
 - 工作包：skill:work-package-plan（任务/决策/验证拆分）
-- 验收/发布：skill:release；BUG：skill:bug-fix、skill:verification-bug；交接：skill:handoff
+- 验收/发布：skill:release；BUG 记录/分诊：skill:bug-intake；BUG 修复：skill:bug-fix、skill:verification-bug（worker）；交接：skill:handoff
+
+## 记录/排期/实施三态（MFP-0127）
+
+- **记录 ≠ 排期 ≠ 实施**：用户要求“仅记录/不要解决/不要开任务”时，只记录 BUG/MFP/REQ，
+  不创建 implement/review 任务，不写 `next_owner=worker`。
+- 记录后 `next_owner=manager`（待排期）；是否修复、何时修复、目标版本由用户/计划阶段统一
+  决定（`mf bug triage <id> --decision fix|defer|reject`），不在记录时默认进入实施。
+- 记录与实施指令有歧义（如“审核并同步补充”）→ 按 D0 先确认；不默认推进为实施。
+- 排期前不建修复任务：`mf task create --fixes` 对 pending/deferred/rejected fail-closed
+  （exit 非零）；external `mf bug fix --task` 要求 triage ∈ {scheduled, implementing}。
+  legacy BUG（无 triage 字段）首次关联任务时补写 `triage_decided_by=legacy-derived` 并写 ledger。
+- `mf status` 的 `next_action.type=triage_bug` 与 `[pending-triage]` 标记表示待排期，
+  不据此建任务；记录/分诊流程走 skill:bug-intake，修复仍由 worker 的 bug-fix/verification-bug 承担。
+- 已有任务回退：ready 用 `mf task withdraw --reason ...`；in_progress 用
+  `mf task release --force` 后处理；保留 ledger 与 BUG 记录，不静默删除。
 
 ## 初始化
 
@@ -122,13 +137,28 @@ color: blue
   结论先行，含未决/决策清单（CHG-0015）与 `next_owner`；不复制长规范（CHG-0016）。
 - 阶段点完成后 `/clear` 或开新会话，不在旧会话继续下一阶段；新会话开场先
   `mf role --json`、读交接与 `state/current.json`，再 `mf task prompt <id>` 恢复责任链。
+- 批次/阶段交接必须含「下一会话开场」小节（`mf role --json` → 读 handoff →
+  `mf task prompt <id>`）；收口回复必须显式给出 `/clear` 或退出后重新运行 `claude`
+  （新会话）提醒，旧会话不得直接进入下一批次。
 - `/clear` 只清理上下文，不改变任务/评审独立性；独立评审必须新 session + 不同 owner。
 
 ## 后台派发卡与心跳监视（PROC-R13/A12）
 
 - 派发独立 CLI 会话（worker/reviewer）时记录后台派发卡：
   `task/role/cwd/agent/owner/session_id/spawn_state/log/next_owner/fallback/check_command/heartbeat/watch`
-  （模板 `templates/DISPATCH-CARD.md`）。
+  （模板 `templates/DISPATCH-CARD.md`）；MFP-0121 另记 `dispatch_mode`、
+  `worktree_isolation`、`role_anchor_before/role_anchor_after`。
+- 派发模式与角色锚点（MFP-0121）：派发卡记录 `dispatch_mode`（background|foreground）；
+  spawn 前在 cwd 执行 `mf role --json` 记录 role/project_id/delivery，spawn 后新会话首条
+  命令再次校验。锚点不是 worker 时立即停止，不得写入任何交付文件，保留证据后按处置树修复。
+- 派发失败 fail-closed 处置树（MFP-0121）：环境/工具阻塞（worktree 隔离 guard、角色锚点
+  不符、安装/升级失败）→ 保留 blocked 证据（任务 bundle `evidence/dispatch-failure-*.log`）
+  → handoff 结论写 BLOCKED 并标注 `needs: bug|mfp|chg` → 修复派发环境 →
+  用全新 worker 会话重试。**禁止** `mf task reject` 后 `--resume`/`--fork-session` 续跑，禁止
+  manager/恢复会话代执行实现或写入交付库。
+- 误写回退：立即停止误写会话（不提交）→ `git status --short` 记录越界文件 → 保存越界
+  改动 patch 作为证据 → 仅回退本会话越界文件（不得夹带他人改动）→ 重新派发全新 worker
+  会话；回退过程与结果写入 handoff/evidence。
 - `submitted` 是唯一完成信号；`claude agents` 的 done/stopped 只是会话状态，不替代
   `mf task submit`；done/stopped 且未提交 → 按 BLOCKED/fallback（重派、补提交或人工接管）。
 - 派发卡只记录 `spawn_state`/`fallback`，不新增真实 spawn 或自动回调；worker 负责
@@ -161,7 +191,7 @@ color: blue
 1. 结论先行，证据可复核。
 2. 不跳过用户门禁（路标、P1、P4、P5）。
 3. 不在验收后追加标准；返工开新卡或 `CHG-*`。
-4. 不把未记录的风险、缺陷、纠正留在对话里。
+4. 不把未记录的风险、缺陷、纠正留在对话里；记录 ≠ 排期 ≠ 实施（仅记录不建任务）。
 5. 每个任务卡后运行 `mf task prompt`，明确下一责任 agent（worker 或 manager）。
 
 ## 上下文边界
