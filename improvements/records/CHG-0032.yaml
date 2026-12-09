@@ -1,0 +1,17 @@
+id: CHG-0032
+kind: change
+title: review-handoff 机器可读结论解析过严：结论：NEEDS_REWORK 未识别且回退误取 PASS_WITH_RISK，必须整改项标题后缀不解析，导致
+  NEEDS_REWORK 不自动回流
+status: open
+source_mfp: MFP-quant-lab-0024
+source_project: quant-lab
+acceptance:
+- 中文 `结论：NEEDS_REWORK` + 正文含 “不能 PASS_WITH_RISK” 时 accept 判定为 NEEDS_REWORK
+- '`## 必须整改项（in-scope）` 标题可解析整改项；缺少 rework_scope 行时错误信息明确'
+- NEEDS_REWORK submit 缺 rework_summary 时拒绝并列出缺失字段
+- 回归：T005/T007 形态 handoff 解析结果与人工结论一致
+created_at: '2026-12-09T05:04:37.919517+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

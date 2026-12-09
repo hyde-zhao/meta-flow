@@ -1,0 +1,79 @@
+id: MFP-quant-lab-0030
+title: mf improve new 在生产项目错误分配 MFP-0001 到 contract/improvements，且 validate/submit
+  不识别全局 drafts
+status: accepted
+priority: must
+category: cli
+classification: bug
+source:
+  project: quant-lab
+  role: manager
+  created_by: manager
+  created_at: '2026-12-09T02:05:00.000000+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: manager
+problem: '生产项目 manager 执行 `mf improve new --title ...` 时，工具在 `quant-contract/improvements/`
+  生成 `MFP-0001.yaml`，`id: MFP-0001`、`source.project: quant-lab`； 这违反 `improvements/IMPROVEMENTS-MAPPING.md`
+  的命名规则：生产项目 MFP 必须使用 `MFP-quant-lab-<seq>`（四位十进制、项目全局递增），`MFP-<seq>` 仅用于 meta-flow
+  自身内部 MFP； 且 ROLE-R20 规定生产项目 MFP 正文不得写入生产 contract，应写 `~/.meta-flow/improvements/drafts/<project_id>/`
+  或 `inbox/<project_id>/`。 工具产物既错编号又错位置，随后 ROLE-R20 hook 又阻止 manager 删除/改名该文件； `mf
+  improve validate/submit` 只查 `contract/improvements/` 与 `contract/.meta-flow/improvements/`，
+  找不到正确写在全局 drafts 的 `MFP-quant-lab-0029`。结果是生产项目无法用 CLI 完成 MFP 的创建→校验→提交→清理闭环。'
+context:
+  scenario: 2026-12-09 quant-lab（production，contract_dir=quant-contract）manager 需要记录
+    state next_action 残留与 MFP 命名问题。执行 `mf improve new` 后得到 `quant-contract/improvements/MFP-0001.yaml`；按规范在
+    `~/.meta-flow/improvements/drafts/quant-lab/MFP-quant-lab-0029.yaml` 写正确草稿后， `mf
+    improve validate/submit MFP-quant-lab-0029` 均报“找不到改进包”，且不能删除 工具生成的 `MFP-0001.yaml`。
+  reproduction:
+  - cd /home/hyde/workspace/quant-lab-r2/quant-contract
+  - mf improve new --title "task.reject 后 state.next_action/rework_tasks 残留已拒绝任务"
+  - '输出：改进包: .../quant-contract/improvements/MFP-0001.yaml；文件内 id: MFP-0001、source.project:
+    quant-lab'
+  - 按 ROLE-R20 写正确草稿：~/.meta-flow/improvements/drafts/quant-lab/MFP-quant-lab-0029.yaml
+  - 'mf improve validate MFP-quant-lab-0029 → 错误: 找不到改进包: .../quant-contract/improvements/MFP-quant-lab-0029.yaml'
+  - 'mf improve submit MFP-quant-lab-0029 → 错误: 找不到改进包: .../quant-contract/.meta-flow/improvements/MFP-quant-lab-0029.yaml'
+  - rm quant-contract/improvements/MFP-0001.yaml → PreToolUse hook 拒绝：生产项目 MFP 正文不得写生产
+    contract（ROLE-R20）；请写 ~/.meta-flow/improvements/inbox|drafts/<project_id>/
+  expected: A. `mf improve new` 在生产项目自动分配 `MFP-quant-lab-<next>` 并写入 `~/.meta-flow/improvements/drafts/<project_id>/`（或
+    inbox），绝不生成 `MFP-<seq>` 到生产 contract。 B. `mf improve validate/submit` 能解析生产项目全局
+    drafts/inbox；或 `mf improve new` 输出明确的下一步命令并在 validate/submit 提供 `--drafts/--inbox`。
+    C. ROLE-R20 对误创建文件提供原生清理/改名路径（或允许创建者删除自己的 draft）， 不能只报错而留下不可清理的残留。 D. 生产项目 contract
+    中出现的 `MFP-<seq>` 在创建阶段即被拒绝并提示正确 ID。
+  actual: 工具生成 `contract/improvements/MFP-0001.yaml`（错 namespace、错位置）； 正确命名草稿无法被 validate/submit
+    找到；误创建文件被 ROLE-R20 锁定无法清理； contract/inbox 序列号可能被错误骨架占用，需人工/维护者介入。
+  evidence:
+  - 'quant-contract/improvements/MFP-0001.yaml（工具生成；id: MFP-0001；source.project: quant-lab）'
+  - ~/.meta-flow/improvements/drafts/quant-lab/MFP-quant-lab-0029.yaml（按规范手写）
+  - improvements/IMPROVEMENTS-MAPPING.md §1：生产项目一律 MFP-quant-lab-<seq>；MFP-<seq> 仅
+    meta-flow 内部
+  - mf improve validate/submit 的“找不到改进包”输出（2026-12-09）
+  - ROLE-R20 PreToolUse hook 拒绝 rm/改写的输出（2026-12-09）
+  affected:
+  - 生产项目 MFP 创建/校验/提交/清理全流程
+  - MFP 编号规范与 contract/global inbox/source 三层 ID 一致性
+  - ROLE-R20 与 mf improve CLI 的行为一致性
+  - 所有 production 项目 manager 的 MFP 工作流
+acceptance:
+- 'A1: mf improve new 在生产项目分配 MFP-quant-lab-<next>，写入全局 drafts/inbox，不写生产 contract。'
+- 'A2: mf improve validate/submit 能解析生产项目全局 drafts/inbox（或提供显式 flag），路径与 new 输出一致。'
+- 'A3: 生产 contract 中创建 MFP-<seq> 被拒绝并提示 MFP-quant-lab 规则；误创建文件可由创建者清理或由原生命令迁移。'
+- 'A4: 单测覆盖 production vs meta-flow 项目、drafts/inbox/contract 三种路径、序列号分配与冲突。'
+testing_plan: 在 production 测试项目执行 mf improve new：断言 ID=MFP-quant-lab-<next>、路径在 全局
+  drafts；对同一草稿运行 validate/submit 成功；在 contract 手工放置 MFP-0001 断言被拒绝；模拟 ROLE-R20 下清理误创建文件；回归
+  meta-flow 自身 MFP-<seq> 仍可用。
+rollback: 回退 new/validate/submit 的路径解析与 ID 分配即可；已生成的错误文件由维护者 迁移/删除，不改写已提交 MFP 内容。
+privacy:
+  sanitized: true
+  removed: []
+source_record: BUG-0047
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-12-09T02:50:07.966840+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-lab/MFP-quant-lab-0030.yaml
+digest: sha256:d88f9ce277028775667f61eb44714147032a6590b20af3abc414d6f00f36ac05

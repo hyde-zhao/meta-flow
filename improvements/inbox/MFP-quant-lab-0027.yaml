@@ -1,0 +1,79 @@
+id: MFP-quant-lab-0027
+title: cross_subproject 任务 packet must_read 超 budget 硬失败（16>10）
+status: submitted
+priority: should
+category: feature
+classification: undecided
+source:
+  project: quant-lab
+  role: worker
+  created_by: manager（导入自 quant-runtime 本地 MFP-quant-lab-0002）
+  created_at: '2026-12-08T13:30:00+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: worker
+problem: 'R3-P3-T029（cross_subproject read）的 `inputs.must_read` 16 个文件超过
+
+  `packet_budget.files=10`，`mf task show R3-P3-T029 --packet` 直接报错
+
+  “任务包输入文件数 16 超过预算 10”，worker 无法通过 packet 读取 T004/T010/T012/T014/
+
+  T016/T025/T026/T027 handoff 等 must_read 正文；`mf context expand` 又只允许当前任务
+
+  bundle 内路径，must_read 全部不可达。结果 T029 只能 best-effort 导出 0 个真实
+
+  producer artifact（25 not_found/9 shape_mismatch/1 N/A）。
+
+  '
+context:
+  scenario: R3-P3-T029 EP-10-M-PREP 真实 producer bundle 导出（scope.mode=cross_subproject，operations=[read]）。
+  reproduction:
+  - cd /home/hyde/workspace/quant-lab-r2/quant-runtime && mf task start R3-P3-T029
+    --owner worker
+  - mf task show R3-P3-T029 --packet
+  - mf context expand /home/hyde/workspace/quant-lab-r2/quant-contract/roadmap/R3/phases/P3/tasks/T025/handoff.md
+    --reason packet_missing
+  expected: "- must_read 超出 packet_budget 时 packet 可分段/按索引展开，不硬失败；或 packet_budget\n\
+    \  由 manager 按任务设置（本卡 inputs=16、budget=10）。\n- cross_subproject read 任务对声明子项目\
+    \ evidence 的只读 Bash（ls/find/stat/sha256sum/\n  grep）应被允许；写入拒绝。跨项目 read hook 的同类问题见\
+    \ MFP-0002。\n"
+  actual: '- `mf task show --packet` 报“任务包输入文件数 16 超过预算 10”。
+
+    - `mf context expand` 对 task dir 外的 must_read 路径被拒（target 在 contract）。
+
+    - worker 无 Glob/Grep 工具，跨项目只读命令被 hook 判“写拒绝”，无法列举目录。
+
+    '
+  evidence:
+  - quant-runtime/evidence/R3/EP-10-M/bundle/MISSING.json（25 not_found/9 shape_mismatch/1
+    N/A）
+  - quant-contract/roadmap/R3/phases/P3/tasks/T029/evidence/SMOKE-EMPTY-BUNDLE.json
+  - hook 错误样例：target=/home/hyde/workspace/quant-lab-r2/quant-resource/evidence/R3/EP-02
+  affected:
+  - R3-P3-T029 真实 producer artifact 发现与导出
+  - EP-10-M（T027）真实 producer bundle 验证
+  - 所有 cross_subproject read worker 任务
+acceptance:
+- must_read 超 budget 时 packet 提供索引/分段展开，不硬失败；或 packet_budget 由 manager 按任务设置。
+- 新增回归：16 文件 must_read 的 cross_subproject read 任务可读取正文/index。
+- 跨项目只读 Bash 与写拒绝的区分见 MFP-0002 扩展。
+testing_plan: '在 quant-lab 复现 T029：start → packet（16 must_read）→ 断言 packet 不硬失败/可索引展开；
+
+  读取 must_read 正文或索引；对声明子项目 evidence 执行只读 ls/find/sha256sum。
+
+  '
+rollback: 无生产影响；仅恢复 packet budget/索引行为。
+privacy:
+  sanitized: true
+  removed: []
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+imported_from: /tmp/MFP-quant-lab-0016.yaml
+submitted_at: '2026-12-08T14:13:43.331310+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-lab/MFP-quant-lab-0027.yaml
+digest: sha256:b8093bf64cabaedaa3f85757cd9eed7b6a887bd97d74f2d45f070a206689e254

@@ -1,0 +1,19 @@
+id: CHG-0031
+kind: change
+title: 生产项目 maintainer 缺少推送本项目 MFP 到 meta-flow 远端仓库的受控权限/通道
+status: open
+source_mfp: MFP-quant-lab-0023
+source_project: quant-lab
+acceptance:
+- 生产项目 maintainer 可在用户显式授权下推送本项目 MFP 分片到 meta-flow 远端；路径与内容严格限定本项目，不能修改 meta-flow
+  源码、模板、agents 或其他项目 MFP。
+- 提供可审计的受控入口（命令/流程），包含分片校验、去重/消费标记、外部动作授权校验与 ledger 记录；无授权 fail-closed，不自动 push。
+- 角色切换（mf role --as maintainer）不得被误用为跨项目写权限；guard 继续保护 meta-flow 源码与全局文件（ROLE-R05
+  不回归）。
+- 在 quant-lab 验证：maintainer 推送本项目 0015-0022 MFP 分片成功；越界路径、其他项目 MFP、未授权 push 均被拒绝；meta-flow
+  maintainer 原流程不回归。
+created_at: '2026-12-09T05:04:37.779052+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

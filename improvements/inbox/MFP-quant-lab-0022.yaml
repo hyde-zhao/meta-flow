@@ -1,0 +1,75 @@
+id: MFP-quant-lab-0022
+title: meta-flow 流程设计/评审/开发应能遵守项目级规范
+status: submitted
+priority: should
+category: feature
+classification: change
+source:
+  project: quant-lab
+  role: manager
+  created_by: manager
+  created_at: '2026-12-06T14:06:22.688251+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: manager
+problem: 'meta-flow 的通用流程（DTP/任务卡/packet/prompt/设计评审/执行）没有显式机制让 manager、designer、worker
+  在流程设计、评审、开发中读取并遵守**项目级规范**。 项目级规范（如 quant-lab 的契约唯一性、依赖方向、artifact producer/consumer
+  owner、路径/安全/验收约束）目前只能靠 CLAUDE.md、skills 与人工记忆传递，导致 任务包/评审模板可能漏掉项目特有约束，manager 需手工发现并补矩阵。meta-flow
+  不应为每个项目内置规范，但应提供“发现/加载/引用/校验项目级规范”的通用能力。
+
+  '
+context:
+  scenario: 'quant-lab R3 P2 设计阶段：项目级规范要求 5+3+1 全链路接口与 artifact 的 producer/consumer/owner
+    映射、contract 唯一性、依赖方向、runtime/presentation 边界。meta-flow 的 DTP/任务卡/评审只引用通用 skills，未自动携带项目级规范；
+    生产态四个 producer owner 的设计分配靠 manager 人工分析，T001 首轮评审也需 手工发现 6 项跨文档一致性/归属问题。
+
+    '
+  reproduction:
+  - 在 quant-lab contract 运行 `mf task show R3-P2-T003 --packet` 或 `mf task prompt R3-P2-T003`
+  - 检查 packet/prompt 是否列出项目级规范来源（`workspace/CLAUDE.md`、`standards/`、`architecture/`
+    的 owner/接口约束）
+  - 检查 review/design 模板是否有“项目级规范符合性”检查项
+  - 观察：需 manager 手工在对话/P2 PLAN 中补充；无机器可查的“已遵守”证据
+  expected: 'meta-flow 提供通用机制：项目声明 norm sources（文件/目录/ID）；任务创建/packet/prompt 自动携带
+    must_read/摘要/引用；design/review/verify 模板含“项目级规范符合性”检查项； 评审/验收可记录规范引用与证据；不硬编码任何单项目规则。
+
+    '
+  actual: '当前只有通用 skills/CLAUDE.md 导入；task packet 显示 must_read/process paths， 但不保证项目级规范被发现/引用；review
+    checklist 通用；manager 需人工补。
+
+    '
+  evidence:
+  - roadmap/R3/phases/P2/tasks/T001/evidence/manager-review.md
+  - roadmap/R3/phases/P2/tasks/T001/evidence/manager-review-final.md
+  - roadmap/R3/phases/P2/design/DTP-R3-P2-01.md §6.4/§6.7
+  - workspace/CLAUDE.md、contract/CLAUDE.md（项目级规范来源）
+  affected:
+  - meta-flow task packet/prompt
+  - design/review/verify templates 与 skills
+  - install/bootstrap/upgrade 的 norm source 配置
+  - quant-lab manager/designer/worker/reviewer
+  - 其他 production 项目复用
+acceptance:
+- 项目可声明 norm sources（文件/目录/ID），meta-flow 读取并在任务包/prompt 中列出 must_read + 摘要/引用
+- design/review/verify 模板含“项目级规范符合性”检查项；评审可记录引用/证据
+- 任务包/评审/验收可查询“规范引用/符合性”状态；缺失时可配置 warning/BLOCKED
+- 不硬编码任何单项目规范；通用机制 + 项目配置
+- 在 quant-lab R3 P2 的 T002/T003/T004 任务包上验证：packet 自动包含 workspace/CLAUDE.md/standards
+  相关引用，review 模板含检查项
+testing_plan: '在 quant-lab contract 用 `mf task show R3-P2-T003 --packet` 检查 norm sources/refs；
+  在评审任务上检查 checklist；回归现有 packet/prompt 不破坏；安装/升级 smoke。
+
+  '
+rollback: 配置开关；未声明 norm sources 时保持现有行为不变。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-12-06T14:10:00+00:00'

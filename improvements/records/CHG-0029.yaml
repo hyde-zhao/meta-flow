@@ -1,0 +1,20 @@
+id: CHG-0029
+kind: change
+title: manager 后台派发缺少终态监视契约：watch 非终态退出被误当完成
+status: open
+source_mfp: MFP-quant-lab-0016
+source_project: quant-lab
+acceptance:
+- 'A1: manager Skill 与 DISPATCH-CARD 增加 terminal_states/watch_until/watch_incomplete_action；明确“不得以短时
+  working 结束回合”。'
+- 'A2: mf task watch 输出明确 classification（terminal/timeout/status_changed/stuck）；非终态退出语义与终态可区分；提供或文档化
+  --until-terminal 等价能力。'
+- 'A3: 派发后报告/交接前必须检查终态（mf task list/show）；done/stopped 未 submitted 按 BLOCKED/fallback
+  处理。'
+- 'A4: 回归用例覆盖“60s 后 blocked”“watch 非终态退出”“后台 watcher 到 submitted”；不新增自动 spawn/回调。'
+- 'A5: 旧 watch 用法兼容；模板/CLI 变更可回滚；不改变 submitted 唯一完成信号。'
+created_at: '2026-12-09T05:04:36.764339+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

@@ -1,0 +1,63 @@
+id: MFP-quant-lab-0026
+title: worker 无法 expand/读取任务包 must_read 契约基线（hook 拒绝 contract 路径）
+status: accepted
+priority: should
+category: feature
+classification: undecided
+source:
+  project: quant-lab
+  role: worker
+  created_by: worker
+  created_at: '2026-12-08T02:29:22.881779+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: worker
+problem: worker 会话无法读取任务包 must_read 列出的 contract 基线文档。相对路径 `mf context expand specs/SPEC-R3-RUNTIME-001-runtime-root-and-access.md
+  --reason packet_missing` 在 delivery cwd 下被 mf 拒绝（错误：worker 只能展开自己的任务 bundle……不能直接
+  expand 契约基线）；改用绝对 contract 路径或 `../quant-contract/...` 时 PreToolUse Bash hook 以“worker
+  Bash 只能访问任务包/ 自己的 bundle……”拒绝。Read 工具读取同一路径同样被 hook 拒绝。结果是 worker 只能看到 packet 索引，无法按
+  must_read 读取正文。
+context:
+  scenario: implement 任务 R3-P3-T006（delivery=quant-runtime）按 packet must_read 读取 specs/SPEC-R3-RUNTIME-001/003、RUNTIME-STRUCTURE、ACCESS-MATRIX、
+    EXCHANGE、RUNTIME-MIGRATION、R3-RUNTIME-ARTIFACT-CONTRACT、 R3-ARTIFACT-OWNERSHIP、EP-07-M-DECISION。
+  reproduction:
+  - cd /home/hyde/workspace/quant-lab-r2/quant-runtime && mf task start R3-P3-T006
+  - mf context expand specs/SPEC-R3-RUNTIME-001-runtime-root-and-access.md --reason
+    packet_missing
+  - mf context expand /home/hyde/workspace/quant-lab-r2/quant-contract/specs/SPEC-R3-RUNTIME-001-runtime-root-and-access.md
+    --reason packet_missing
+  - Read 工具读取 /home/hyde/workspace/quant-lab-r2/quant-contract/specs/SPEC-R3-RUNTIME-001-runtime-root-and-access.md
+  expected: must_read 中的 contract 文档可通过 mf context expand 受控读取并写 READ-LOG； 或 packet
+    直接内联正文（总大小 169KB < packet budget 512KB）。
+  actual: expand 相对路径被 mf 拒绝；绝对路径与 Read 被 PreToolUse hook 拒绝 （target=.../quant-contract/specs/...）；packet
+    仅输出文档索引。
+  evidence:
+  - 'mf: 错误: worker 只能展开自己的任务 bundle、评审任务的目标 bundle……不能直接 expand 契约基线'
+  - 'hook: worker Bash 只能访问任务包/自己的 bundle……target=.../quant-contract/specs/SPEC-R3-RUNTIME-001-runtime-root-and-access.md'
+  - 'Read hook: target=specs/SPEC-R3-RUNTIME-001-runtime-root-and-access.md'
+  affected:
+  - worker 实现/评审任务读取 must_read（当前 R3-P3-T006 只能依赖既有代码注释与 delivery 文档）
+  - 高风险卡的安全/设计对齐证明
+acceptance:
+- worker 对 packet must_read 条目执行 mf context expand 成功并产生 READ-LOG，路径解析相对 contract_dir
+  而非 delivery cwd。
+- PreToolUse hook 对 mf context expand <must_read 路径> 放行；对非 must_read 的 contract 路径仍拒绝。
+- 新增回归：以 delivery cwd 运行与以 contract cwd 运行结果一致，且越权 must_read 外路径仍拒绝。
+testing_plan: 在 delivery 子目录以相对 must_read 路径 expand，断言 exit 0、输出正文与 READ-LOG 记录；绝对
+  contract 路径 expand 断言 exit 0；非 must_read 的 contract 文件断言 拒绝；Read 工具对 must_read 路径放行。
+rollback: 仅调整 expand 允许集合与 hook 白名单；未命中 must_read 时保持现有拒绝逻辑， 不影响既有安全边界。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+imported_from: /home/hyde/workspace/quant-lab-r2/quant-runtime/.meta-flow/improvements/MFP-quant-lab-0001.yaml
+submitted_at: '2026-12-08T02:40:47.438809+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-lab/MFP-quant-lab-0026.yaml
+digest: sha256:36112305f8e9efe66fb009eabfa29a18755a3504c327e134ef5512abeadf6717

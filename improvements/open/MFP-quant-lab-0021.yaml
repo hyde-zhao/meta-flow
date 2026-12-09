@@ -1,0 +1,81 @@
+id: MFP-quant-lab-0021
+title: R2 关闭后 doctor 误报（phase=P6）且 mf verify record 复用已归档 VR ID
+status: accepted
+priority: should
+category: bug
+classification: undecided
+source:
+  project: quant-lab
+  role: manager
+  created_by: manager
+  created_at: '2026-12-05T14:10:00+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: manager
+problem: "`mf roadmap close R2 --approved-by hyde` 成功后：\n1) `mf doctor` 报 `current.json\
+  \ phase 非法: P6`。但 `state.py` 的 VALID_PHASES 含 P6，\n   `mf phase show`/`mf status`\
+  \ 正常显示 R2/P6(closed)；doctor 的合法集合仍是\n   {P1..P5,done}，与 close 写入的 phase=P6/phase_status=closed\
+  \ 不一致。\n2) R2 关闭把 VR-0005/VR-0006 移入 archive/R2/verification 后，`mf verify record`\n\
+  \   的 `_next_vr` 只扫描活动 `verification/`，于是新记录再次分配 VR-0005，与归档\n   VR-0005 撞号；本次已手工把新记录改名为\
+  \ VR-0007。\n3) doctor 会校验 `archive/*/verification/VR-*.yaml` 的 layer 枚举；归档 VR-0006\n\
+  \   的 `layer: integration`（不在 implementation/design/requirement 内）使关闭后\n   doctor\
+  \ 持续 FAIL，且没有归档数据迁移/豁免入口。\n"
+context:
+  scenario: 'quant-lab R2 于 2026-12-05 关闭并归档 archive/R2；关闭后补登 REQ-0066 验证记录
+
+    触发上述问题，doctor 仍有两项 FAIL（P6、归档 VR-0006 layer）。
+
+    '
+  reproduction:
+  - mf roadmap close R2 --approved-by hyde
+  - 'mf doctor  # 报 current.json phase 非法: P6'
+  - 'mf verify record --layer requirement ...  # 分配 VR-0005，但 archive/R2 已有 VR-0005'
+  - 'mf doctor  # 报 验证记录 VR-0006 layer 非法: integration（归档内历史记录）'
+  expected: '- roadmap close 后的 state 与 doctor 使用同一 phase/phase_status 枚举（P6/closed
+    合法）。
+
+    - VR ID 分配扫描活动 + 归档（或基于单调 ledger/sequence），关闭后不复用已归档 ID。
+
+    - 归档内历史 VR 的 schema 演进有迁移/豁免机制；doctor 不因已归档历史数据永久 FAIL。
+
+    '
+  actual: '- doctor 拒绝 P6；state/phase 视图与 doctor 矛盾。
+
+    - verify record 复用归档 VR-0005；需人工改名修正。
+
+    - 归档 VR-0006 的非法 layer 无修复/迁移路径，doctor 持续 FAIL。
+
+    '
+  evidence:
+  - quant-contract state/current.json：roadmap=R2, phase=P6, phase_status=closed
+  - 'mf doctor 输出：current.json phase 非法: P6；验证记录 VR-0006 layer 非法: integration'
+  - meta_flow/workspace.py _doctor_planning_data 合法 phase 集合 {P1..P5,done}
+  - meta_flow/state.py VALID_PHASES=(P1..P6)
+  - meta_flow/verify.py _next_vr 只扫描活动 verification/
+  - 本次修正：verification/VR-0005.yaml -> VR-0007.yaml（REQ-0066 验证记录）
+  affected:
+  - 'tool: mf roadmap close / mf doctor / mf verify record'
+  - 'agent: manager'
+acceptance:
+- 关闭 R2+ 路标后 mf doctor 不再报 phase 非法；phase show 仍显示 P6/closed。
+- 关闭后 mf verify record 分配的 VR ID 不与 archive/*/verification 存量冲突；有回归用例。
+- 提供归档 VR schema 迁移/豁免（或 doctor --allow-archived-legacy），使历史非法 layer 不永久阻塞 doctor。
+testing_plan: '构造一个 R2+ 路标完成 P6 关闭（含一个归档 VR）后运行 doctor 与 verify record：
+
+  断言 doctor 0 错误、新 VR ID 单调且不与归档冲突；用 layer=integration 的历史 VR
+
+  验证迁移/豁免路径。
+
+  '
+rollback: 仅影响 doctor/verify/close 的一致性检查与 ID 分配；失败可回退代码，不改用户数据。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null

@@ -1,0 +1,17 @@
+id: BUG-0046
+kind: bug
+title: SessionStart 角色锚点仅按 cwd 判定并覆盖 user-tty manager 锚点，导致 manager 会话被锁为 designer
+status: open
+source_mfp: MFP-quant-lab-0015
+source_project: quant-lab
+acceptance:
+- 'A1: SessionStart 优先消费宿主显式 agent 角色；manager agent 在 contract cwd 启动仍写 manager 锚点。'
+- 'A2: 同一 workspace 已存在 user-tty 锚点时，session-start 覆盖前必须比较来源并在 ledger 记录 role.anchor.mismatch（from/to/cwd/session_id）；不得静默覆盖。'
+- 'A3: guard/doctor 在 agent/detected/锚点不一致时输出明确告警与用户终端修复命令；不得让 AI 自升级。'
+- 'A4: 非 TTY AI 自升级仍 fail-closed；新增回归测试覆盖 manager-in-contract、user-tty 优先、designer
+  显式会话、/clear 续接会话。'
+created_at: '2026-12-09T05:04:36.608827+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null

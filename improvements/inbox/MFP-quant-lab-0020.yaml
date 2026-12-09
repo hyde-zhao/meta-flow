@@ -1,0 +1,69 @@
+id: MFP-quant-lab-0020
+title: release freeze/check 硬编码 src/meta_flow 源码版本路径且强制 RELEASE-NOTES
+status: submitted
+priority: must
+category: bug
+classification: undecided
+source:
+  project: quant-lab
+  role: manager
+  created_by: manager
+  created_at: '2026-12-05T12:55:00+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: manager
+problem: '`mf release check/freeze` 的版本一致性校验把源码版本文件硬编码为
+
+  `src/meta_flow/__init__.py`（verify.py `SOURCE_VERSION_REL`），生产项目
+
+  quant-agent 的包是 `src/qmt_agent`，因此即使 pyproject/delivery.yaml/RELEASE-NOTES
+
+  均为 0.2.1，freeze/check 仍报 `source_version: src/meta_flow/__init__.py 不存在`，
+
+  且代码声明“版本一致性 --force 不可绕过”，阻塞 0.2.1 冻结。
+
+  同时 release_notes 校验强制 `## <version>` 标题（如 `## 0.2.1`），而项目既有
+
+  RELEASE-NOTES 采用 `## 版本` + 版本条目的格式，导致校验失败。
+
+  '
+context:
+  scenario: R2 P4 0.2.1 发布：quant-agent（production 子项目）使用 mf release check/freeze。
+  reproduction:
+  - quant-agent pyproject version=0.2.1，delivery.yaml version=0.2.1，RELEASE-NOTES
+    版本 0.2.1。
+  - 运行 `mf release check --version 0.2.1 --source-dir quant-agent`。
+  - '输出 source_version: src/meta_flow/__init__.py 不存在；release_notes: 缺少 ## 0.2.1 小节。'
+  - '`mf release freeze` 同样被版本一致性校验拒绝（--force 不可绕过）。'
+  expected: "1) 源码版本路径可配置（如 delivery.yaml `source_version_path`）或从 pyproject 包名自动探测\n\
+    \   （qmt-agent → src/qmt_agent/__init__.py）；缺失时给出可操作配置说明，而非硬编码 meta_flow。\n2)\
+    \ release notes 版本小节支持项目既有格式（`## 版本` + 版本条目）或文档说明统一格式。\n3) 回归测试覆盖 production 包名与自定义路径；错误信息指向实际配置项。\n"
+  actual: '硬编码 src/meta_flow/__init__.py + 强制 ## x.y.z 标题；production 项目被误判 FAIL。'
+  evidence:
+  - mf release check --version 0.2.1 --source-dir quant-agent 输出（source_version/release_notes
+    FAIL）
+  - quant-agent/pyproject.toml version=0.2.1；delivery.yaml version=0.2.1
+  - verify.py SOURCE_VERSION_REL = Path("src/meta_flow/__init__.py")、release_notes
+    正则
+  affected:
+  - 'tool: mf release check / mf release freeze / delivery_version_checks'
+  - 生产项目（非 meta-flow 包名）的发布流程
+  - release notes 模板/校验
+acceptance:
+- 源码版本路径可配置或自动探测；production 项目 vX.Y.Z 版本一致性校验通过。
+- release notes 校验兼容项目既有版本小节格式或在模板/文档中统一。
+- 回归：非 meta_flow 包名 + 自定义 source_version_path；错误信息可操作；--force 语义明确。
+testing_plan: 构造 production 测试库（pyproject name 非 meta-flow），分别用默认探测与 delivery.yaml
+  自定义路径运行 release check；断言通过；再构造 RELEASE-NOTES 两种格式验证。
+rollback: 仅影响发布校验；异常时回退到显式 --source-dir 手动核验并记录。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null

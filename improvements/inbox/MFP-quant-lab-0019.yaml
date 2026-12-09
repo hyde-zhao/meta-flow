@@ -1,0 +1,84 @@
+id: MFP-quant-lab-0019
+title: 后台派发 worker 缺少 EnterWorktree 且 Edit/Write 被 bgIsolation 阻断（单文件 allowed_paths
+  任务无法写）
+status: submitted
+priority: should
+category: bug
+classification: undecided
+source:
+  project: quant-lab
+  role: manager
+  created_by: manager
+  created_at: '2026-12-05T07:19:30+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: manager
+problem: '`claude --bg` 派发的 worker 会话（Claude Code 2.1.337）默认启用后台编辑隔离：
+
+  Edit/Write 被拒绝并提示先 `EnterWorktree` 或设置 `"worktree": {"bgIsolation": "none"}`。
+
+  worker 工具集中没有 EnterWorktree，`.claude/settings.json` 又不在任务 allowed_paths，
+
+  导致允许路径内的单文件修改（如 `.gitignore`）也无法执行；Bash 重定向写入被 meta-flow
+
+  PreToolUse hook 误判为越界路径而拒绝，任务只能提交 BLOCKED。T006/T009 曾以
+
+  “写任务 bundle 暂存再 cp”绕过，但单文件小任务不总能这样处理，且属未文档化的 workaround。
+
+  '
+context:
+  scenario: 'R2 P4：T029 要在 quant-agent 根 `.gitignore` 增加 var/ 忽略（allowed_paths 仅 `.gitignore`）。
+
+    manager 用 `claude --bg --agent worker` 派发；worker 的 Edit/Write 全部被 bgIsolation
+    拒绝，
+
+    无 EnterWorktree 工具，Bash 重定向被 hook 拒绝，提交 BLOCKED。
+
+    '
+  reproduction:
+  - 在交付库派发 `claude --bg --agent worker`，提示 worker 修改 allowed_paths 单文件。
+  - worker Edit/Write：报 “This background session hasn't isolated its changes yet.
+    Call EnterWorktree ... or set worktree.bgIsolation=none”。
+  - worker 无 EnterWorktree 工具；.claude/settings.json 不在 allowed_paths。
+  - Bash `printf >> .gitignore`：meta-flow hook 将 printf 载荷误判为越界写路径并拒绝。
+  - 任务只能 BLOCKED；manager 需以 `--settings {"worktree":{"bgIsolation":"none"}}` 重派。
+  expected: "1) manager dispatch 规范与 DISPATCH-CARD 模板在后台派发时显式二选一：创建 worktree 会话\n\
+    \   （`claude --bg --worktree`）或为交付库设置 `worktree.bgIsolation=none`（含安全影响说明）。\n\
+    2) worker 侧有受支持的写入通道（EnterWorktree 或等价工具/设置），不依赖 Bash cp 绕过。\n3) `mf task show\
+    \ --packet` 暴露该环境要求；allowed_paths 内的单文件修改无需绕过。\n4) 不改变 spawn/回调边界，不要求放宽安全 guard。\n"
+  actual: worker 无 EnterWorktree、settings 不可写、Bash 写入被 hook 误判；任务 BLOCKED，需 manager
+    手工重派。
+  evidence:
+  - quant-contract/roadmap/R2/phases/P4/tasks/T029/handoff.md（阻塞原因与命令）
+  - quant-contract/roadmap/R2/phases/P4/tasks/T029/dev-record.md（3 次尝试记录）
+  - quant-contract/roadmap/R2/phases/P4/tasks/T029/evidence/T029-blocked.txt
+  - T029 重跑采用 `claude --bg --settings {"worktree":{"bgIsolation":"none"}}`
+  affected:
+  - manager 派发规范/Skill 与 DISPATCH-CARD 模板
+  - worker 会话工具集/设置（EnterWorktree 或 bgIsolation 配置）
+  - meta-flow hook 对 Bash 写入载荷的路径解析（printf 误判）
+  - 所有后台派发 worker 的写任务，尤其单文件 allowed_paths 小任务
+acceptance:
+- dispatch 模板/Skill 明确后台会话 worktree 与 bgIsolation 的处理与安全影响；给出推荐默认。
+- worker 在 allowed_paths 内可稳定写入，不依赖未文档化的 cp 绕过；Bash 载荷误判有回归用例。
+- '`mf task show --packet` 或派发提示包含该环境要求；T029 类单文件任务不再 BLOCKED。'
+- 不新增自动 spawn/回调；不弱化 guard 与路径边界。
+testing_plan: '在测试交付库派发后台 worker 修改 allowed_paths 单文件：分别用默认配置、`--worktree`、
+
+  `--settings bgIsolation=none` 观察 Edit/Write 与 hook 行为；断言推荐路径成功、
+
+  未授权路径仍拒绝；回归 printf/sed 载荷的路径解析。
+
+  '
+rollback: 仅派发配置/文档与 hook 解析；异常时回退默认后台隔离并改用手工终端执行。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null

@@ -1,0 +1,114 @@
+id: MFP-quant-lab-0023
+title: 生产项目 maintainer 缺少推送本项目 MFP 到 meta-flow 远端仓库的受控权限/通道
+status: submitted
+priority: must
+category: change
+classification: change
+source:
+  project: quant-lab
+  role: maintainer
+  created_by: maintainer
+  created_at: '2026-12-06T14:47:12+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: maintainer
+problem: '生产项目 maintainer（project_kind=production）负责本项目维护与 MFP 分片的提交/同步，
+
+  但当前契约只允许 meta-flow maintainer 向 meta-flow 源码仓 import/archive 并 push。
+
+  生产项目 maintainer 可以把 MFP 提交到全局 inbox，却无法在自身会话内把本项目 MFP
+
+  推送到 meta-flow 远端仓库；唯一可行路径是另开 meta-flow maintainer 会话并由用户在
+
+  终端另行授权 push。该断点导致生产项目 MFP 生命周期必须跨会话交接，且用户明确要求
+
+  生产项目（如 quant-lab）maintainer 需要有推送 MFP 的受控权限。
+
+  本 MFP 与 MFP-quant-lab-0013 相关但不重复：0013 聚焦职责边界与跨项目 MFP
+
+  移动登记；本 MFP 聚焦生产 maintainer 对本项目 MFP 分片的受控推送权限与通道。
+
+  '
+context:
+  scenario: '2026-12-06，quant-lab 生产项目 maintainer 会话：全局 inbox 已有 22 个
+
+    MFP-quant-lab 提交，0015-0022 尚待推送；用户以 TTY 执行
+
+    `mf role --as maintainer` 后，`mf role --json` 仍显示 project_id=quant-lab、
+
+    project_kind=production。随后读取 `/home/hyde/workspace/meta-flow/meta-flow`
+
+    或执行 `mf dev improve import` 仍被 ROLE-R05 拒绝；meta-flow 源码仓保持
+
+    clean（b0dddb8），0015-0022 未进入源码，无法 push。
+
+    '
+  reproduction:
+  - 在 quant-lab 项目根运行 `mf role --json`，确认 project_kind=production（即使 user-tty 已切到
+    maintainer）。
+  - 运行 `git -C /home/hyde/workspace/meta-flow/meta-flow status` 或 `mf dev improve
+    import quant-lab/MFP-quant-lab-0015`，观察 ROLE-R05 拦截：生产 maintainer 不得读写 meta-flow
+    项目文件。
+  - 确认 `mf dev status`：source=/home/hyde/workspace/meta-flow/meta-flow，main，b0dddb8，dirty=false；`mf
+    dev improve list --scope open` 仅到 0014。
+  - 确认需另开 `~/.meta-flow/sessions/maintainer` 会话，并由用户在终端另行授权 git push。
+  expected: "- 生产项目 maintainer 在用户显式授权下，可将**本项目**MFP 分片（限定在\n  `improvements/.../<project_id>/`\
+    \ 或专用分支/PR）推送到 meta-flow 远端；\n  不得读写 meta-flow 源码、模板、agents 或其他项目 MFP。\n- 提供受控入口（命令或流程，例如\
+    \ `mf improve push` / `mf dev improve push`）：\n  校验项目分片与路径、去重/消费标记、外部动作授权、ledger\
+    \ 审计；\n  默认 fail-closed，不自动 push。\n- 推送后仍由 meta-flow 侧完成 import/triage/实施/归档；生产\
+    \ maintainer\n  不获得 meta-flow 源码写权限，ROLE-R05 保护保持不变。\n"
+  actual: '当前只有“另开 meta-flow maintainer 会话 + 用户终端授权 push”一条路径；
+
+    生产项目 maintainer 无法在自身会话内完成本项目 MFP 推送；角色切换
+
+    （`mf role --as maintainer`）不会改变 project_kind，也不能解除 ROLE-R05。
+
+    '
+  evidence:
+  - '`mf role --json`（2026-12-06 14:44Z）：role=maintainer，source=user-tty，project_id=quant-lab，project_kind=production。'
+  - guard 输出：生产 maintainer 不得读写 meta-flow 项目文件（目标 project_id=meta-flow）。
+  - '`mf dev status`：source=/home/hyde/workspace/meta-flow/meta-flow，main，b0dddb8，dirty=false。'
+  - '`mf dev improve list --scope open`：quant-lab 仅 0001-0014（0006 closed/verified）；0015-0022
+    未导入；archive index 中 quant-lab 为 0。'
+  - '`~/.meta-flow/improvements/inbox/quant-lab/`：0015-0022 均为 submitted，22/22 通过
+    validate。'
+  affected:
+  - production maintainer 角色权限与 guard（ROLE-R05 / MFP 项目分片边界）
+  - meta-flow 远端推送流程与 CLI（mf dev improve / 新增受控 push 入口）
+  - 全局 inbox/归档分片、external authorization 与 ledger 审计
+  - 所有 production 项目 maintainer；quant-lab 作为首个验证场景
+acceptance:
+- 生产项目 maintainer 可在用户显式授权下推送本项目 MFP 分片到 meta-flow 远端；路径与内容严格限定本项目，不能修改 meta-flow
+  源码、模板、agents 或其他项目 MFP。
+- 提供可审计的受控入口（命令/流程），包含分片校验、去重/消费标记、外部动作授权校验与 ledger 记录；无授权 fail-closed，不自动 push。
+- 角色切换（mf role --as maintainer）不得被误用为跨项目写权限；guard 继续保护 meta-flow 源码与全局文件（ROLE-R05
+  不回归）。
+- 在 quant-lab 验证：maintainer 推送本项目 0015-0022 MFP 分片成功；越界路径、其他项目 MFP、未授权 push 均被拒绝；meta-flow
+  maintainer 原流程不回归。
+testing_plan: '构造 production 项目（quant-lab）maintainer 会话：
+
+  1) 推送本项目 MFP 分片，断言仅本项目路径被允许，ledger 与授权记录完整；
+
+  2) 尝试写 meta-flow 源码/模板/agents、其他项目 MFP，断言 ROLE-R05 拒绝；
+
+  3) 无用户授权 push，断言 fail-closed；
+
+  4) 用 meta-flow maintainer 会话回归现有 import/archive；
+
+  5) user-tty 切换角色后 project_kind 仍为 production，确认不获得越界权限。
+
+  '
+rollback: 配置开关/权限位；关闭新通道后回退到当前 meta-flow maintainer 会话 + 用户终端授权 push 的流程；不迁移、不改写 MFP
+  数据。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-12-06T14:47:12+00:00'

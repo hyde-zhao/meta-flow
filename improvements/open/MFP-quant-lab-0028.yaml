@@ -1,0 +1,92 @@
+id: MFP-quant-lab-0028
+title: reviewer_workspace_scope_access_gap
+status: accepted
+priority: must
+category: process
+classification: undecided
+source:
+  project: quant-lab
+  role: worker
+  created_by: reviewer-T028（manager 导入）
+  created_at: '2026-12-08T13:50:21.608584+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: reviewer-T028
+problem: 'workspace 作用域任务（含针对 manager verify 任务的独立评审卡）只允许 manager
+
+  执行/访问；worker 身份的独立 reviewer（reviewer-T028，quant-runtime anchor）无法
+
+  show/start/submit，也无法通过 Read/mf context expand 读取任务包或目标 bundle。
+
+  状态机与评审独立性要求（评审者必须是非 manager 的独立 worker）互相冲突。
+
+  '
+context:
+  scenario: 'R3-P3-T028 是对 manager verify 任务 R3-P3-T027 的独立评审任务；
+
+    manager 以非交互 claude -p 新 session 派发 reviewer-T028 执行，要求
+
+    mf task show --review-packet / mf task start --owner reviewer-T028 /
+
+    mf task submit --owner reviewer-T028。
+
+    '
+  reproduction:
+  - 'cd /home/hyde/workspace/quant-lab-r2/quant-runtime && mf role --json  # role=worker,
+    delivery=quant-runtime, grants=[]'
+  - 'mf task prompt R3-P3-T028 -> rc=3 错误: workspace 作用域任务仅 manager 可执行/访问'
+  - mf task show R3-P3-T028 --review-packet -> rc=3 同一错误
+  - mf task start R3-P3-T028 --owner reviewer-T028 -> rc=3 同一错误
+  - mf task show R3-P3-T027 --review-packet -> rc=3 同一错误
+  - mf task submit R3-P3-T028 --blocked --owner reviewer-T028 -> rc=3 同一错误
+  - Read <contract>/.meta-flow/tasks/R3-P3-T028/TASK.yaml -> hook 拒绝（无 lease/无 review_scope
+    继承）
+  - mf context expand <contract 任务卡路径> --reason packet_missing -> hook 拒绝（无 lease）
+  expected: '独立 reviewer 可在被派发的 review 任务上取得 lease 并读取 review packet、
+
+    review_scope 与目标 T027 bundle，完成后 submit 评审结论；或 manager 派发时
+
+    自动把 review 任务绑定到 reviewer 所在子项目/提供显式 grant。
+
+    '
+  actual: '任务为 workspace 作用域，CLI 在 owner 校验前直接拒绝非 manager；reviewer
+
+    无任何合法通道读取任务包或目标 bundle，评审无法开展，也无法提交 BLOCKED。
+
+    '
+  evidence:
+  - 'mf task prompt R3-P3-T028 (rc=3): workspace 作用域任务仅 manager 可执行/访问'
+  - 'mf task show R3-P3-T028 --review-packet (rc=3): 同上'
+  - 'mf task start R3-P3-T028 --owner reviewer-T028 (rc=3): 同上'
+  - 'mf task show R3-P3-T027 --review-packet (rc=3): 同上'
+  - 'mf task submit R3-P3-T028 --blocked --owner reviewer-T028 (rc=3): 同上'
+  - 'mf role --json: grants=[]; anchor delivery=quant-runtime; session_id=627fea51-fdf5-4c35-b049-32d7351903aa'
+  affected:
+  - R3-P3-T028 独立评审无法执行
+  - manager verify 任务（T027）无法获得独立评审，P3 退出证据链受阻
+  - 所有 workspace 作用域的独立评审/verify 派发
+acceptance:
+- workspace 作用域 review 任务可由被指派的非 manager reviewer 以显式 grant/lease 启动与提交。
+- 或 manager 创建 review 任务时绑定 reviewer 子项目，并提供 review_scope 读取目标 bundle。
+- 失败信息区分“非 manager 执行 workspace 任务”与“review 任务未派发/无 lease”，便于排障。
+testing_plan: '用 worker anchor 会话派发一个 workspace 作用域 review 任务：mf task show/start/
+
+  submit 成功；reviewer 能读取目标 bundle 且不能写实现路径；越权仍 fail-closed。
+
+  '
+rollback: 回退 reviewer grant/绑定逻辑；不影响既有 manager-only workspace 写路径。
+privacy:
+  sanitized: true
+  removed: []
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: manager 已用 T028 重绑 quant-runtime/single_subproject 临时解阻（2026-12-08）；本 MFP
+    仍要求原生 grant/绑定能力。
+imported_from: /tmp/MFP-quant-lab-0017.yaml
+submitted_at: '2026-12-08T14:13:43.461242+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-lab/MFP-quant-lab-0028.yaml
+digest: sha256:d7fda062ce317267a8dfb88b817859497b06b2a6d47f6b07e3bfb4514507d46e

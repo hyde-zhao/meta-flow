@@ -1,0 +1,69 @@
+id: MFP-quant-lab-0029
+title: task.reject 后 state.next_action/rework_tasks 残留已拒绝任务
+status: accepted
+priority: should
+category: process
+classification: undecided
+source:
+  project: quant-lab
+  role: manager
+  created_by: manager
+  created_at: '2026-12-09T01:20:14.491543+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: manager
+problem: '任务在第 3 次 NEEDS_REWORK 升级后由 manager 执行 task.reject（rejected），但 state/current.json
+  仍保留 rework_tasks=[该任务] 与 next_action={type: execute_rework, task: 该任务}；mf state
+  rebuild 与 mf state show 均显示“状态对账: OK”，不会清除。 新会话若按 next_action 执行，会对一个已 rejected
+  的任务发起 mf task rework（无效）， 并误判存在 open work，破坏责任链/交接的机器事实。'
+context:
+  scenario: R3-P3-T018 第 3 次 NEEDS_REWORK 触发 review.rework.escalate（2026-12-08T10:57Z）；
+    manager 于 2026-12-08T11:09Z 执行 task.reject，由 R3-P3-T020 承接且 T020 accepted； P3
+    于 2026-12-08T15:35Z 退出、P4 进入。HANDOFF-TO-P4 明确“无未完成 P3 任务”， 但 state 仍把 T018 列为
+    rework_tasks/next_action。
+  reproduction:
+  - cd /home/hyde/workspace/quant-lab-r2/quant-contract
+  - 'mf task list  # 输出末尾：R3-P3-T018 rejected'
+  - 'mf state show  # next_action: {type: execute_rework, task: R3-P3-T018}'
+  - 'mf state rebuild  # 重建后 next_action/rework_tasks 仍指向 R3-P3-T018'
+  - 'grep R3-P3-T018 state/current.json  # rework_tasks/next_action 仍在'
+  expected: state 重建/展示的 rework_tasks 与 next_action 只应来自当前可执行的 TASK/ledger 事实：rejected/accepted
+    任务不得出现在 rework 队列；task.reject 后 next_action 应回落到 下一个可执行项或为空；mf state show 应能识别投影与
+    TASK/ledger 的不一致并报告。
+  actual: 'task.reject 后 rework_tasks/next_action 残留已拒绝任务；mf state rebuild 幂等重建 也不清除；mf
+    state show 仍显示“状态对账: OK”，掩盖了陈旧派生状态。'
+  evidence:
+  - mf task list -> R3-P3-T018 rejected（2026-12-09 复核）
+  - mf state show -> next_action execute_rework R3-P3-T018
+  - mf state rebuild -> counts accepted=41 rejected=1，next_action 不变
+  - 'state/ledger.ndjson: 2026-12-08T11:09:04.594336+00:00 task.reject R3-P3-T018'
+  - 'state/current.json: rework_tasks=["R3-P3-T018"], next_action.task=R3-P3-T018'
+  affected:
+  - mf state show / mf state rebuild 的 next_action 与 rework_tasks 投影
+  - 新会话开场按 next_action 恢复责任链（会被误导到已拒绝任务）
+  - P3/P4 交接、值班派发、mf task next/plan 的可执行任务判断
+acceptance:
+- 'A1: task.reject 作用于有 rework 历史的任务后，state 的 rework_tasks 与 next_action 不再包含该任务；rebuild
+  幂等一致。'
+- 'A2: mf state show 能检测并报告 next_action/rework_tasks 与 TASK.yaml/ledger 的不一致，而不是显示
+  OK。'
+- 'A3: rejected 任务不会被 next_action 提议为 execute_rework；mf task rework 对 rejected 给出明确错误。'
+- 'A4: 回归：真实处于 rework 的任务仍会被正确列入 next_action；accepted/rejected 任务不进入。'
+testing_plan: 构造一个经历 review NEEDS_REWORK 的任务，执行 task.reject，随后运行 mf state rebuild
+  与 mf state show：断言 rework_tasks/next_action 不含该任务、show 报告一致； 再构造一个真实 rework 任务验证仍被列出；最后验证
+  mf task rework 对 rejected 任务 fail-closed。
+rollback: 回退 state 派生逻辑即可；不改 TASK/ledger 真值，无需数据迁移；旧 state 快照可由 mf state rebuild 重新生成。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-12-09T02:50:07.899138+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-lab/MFP-quant-lab-0029.yaml
+digest: sha256:bf6bb95188903c0014e97ab5865e2485190792829fe5f51e94cf68e46f45345f

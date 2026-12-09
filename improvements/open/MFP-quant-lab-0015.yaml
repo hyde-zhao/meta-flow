@@ -1,0 +1,92 @@
+id: MFP-quant-lab-0015
+title: SessionStart 角色锚点仅按 cwd 判定并覆盖 user-tty manager 锚点，导致 manager 会话被锁为 designer
+status: accepted
+priority: must
+category: cli
+classification: bug
+source:
+  project: quant-lab
+  role: manager
+  created_by: manager
+  created_at: '2026-11-30T15:20:00+00:00'
+  mf_version: 1.2.3
+  platform: linux
+  agent: manager
+problem: 'meta-flow 1.2.3 的 SessionStart 钩子（`mf hook session-start`）只按 cwd 的目录角色 `detect_role(cwd)`
+  写入会话角色锚点。当 Claude Code 会话由工作区根 agent（manager） 启动、但 cwd 位于 `quant-contract`（designer
+  设计区）时，钩子把同一 session_id 的锚点 写成 designer（source=session-start）；`read_anchor` 随后按 updated_at
+  取最大值，使该 锚点覆盖用户终端显式写入的 user-tty manager 锚点。宿主实际加载的是 manager agent， 但 mf 运行时把会话判为
+  designer：`mf task create`、manager 路径写入、`git commit` 等全部被 role guard 拒绝；`mf role
+  --as manager` 在非 TTY 下按设计拒绝（AI 会话不得 自升级），只能由用户再次在终端切换角色，工作被硬阻塞。此过程无 role.switch
+  ledger 事件或告警，用户无法从工具输出判断锚点被 SessionStart 覆盖。
+
+  '
+context:
+  scenario: 'quant-lab 工作区有四个子项目；manager 在 workspace 根启动 Claude Code（加载 manager agent），但当前
+    shell/cwd 位于 quant-contract（contract 设计区，目录角色 designer）。用户先前已在终端执行 `mf role --as
+    manager`（user-tty 锚点）。会话 SessionStart 钩子按 cwd 写入 designer 会话锚点，导致 manager 身份丢失。
+
+    '
+  reproduction:
+  - 用户终端执行 `mf role --as manager`，确认 `.meta-flow/session-roles/user-tty.yaml` role=manager
+  - 以 workspace 根 manager agent 启动/恢复会话，但 cwd=/home/hyde/workspace/quant-lab-r2/quant-contract
+  - SessionStart 写入 `.meta-flow/session-roles/<sha256(session_id)[:32]>.yaml`：role=designer、source=session-start、updated_at
+    晚于 user-tty
+  - '`mf role --json` 显示 role=designer、detected=manager（cwd 为工作区根时）；ledger 无 role.switch
+    事件'
+  - '`mf task create ...` 返回“错误: task create 只允许 manager”'
+  - Write `roadmap/R2/phases/P4/**` 与 `git commit` 被 PreToolUse designer 边界 hook 拒绝
+  - 修复只能由用户在用户终端再次执行 `mf role --as manager --reason ...`
+  expected: 'SessionStart 必须优先使用宿主显式 agent 身份（例如环境变量/agent 元数据中的 agent 名称或等价字段）决定角色，只有缺少显式身份时才回退
+    cwd 检测。若同一 workspace 已存在更新的 user-tty 锚点，session-start 覆盖前必须比较来源并在 ledger 记录 `role.anchor.mismatch`（含
+    from/to/cwd/session_id），不得静默覆盖。guard/doctor 在 实际 agent、detected 角色与锚点不一致时应输出明确告警与终端修复命令。非
+    TTY 的 AI 自升级仍必须 fail-closed。
+
+    '
+  actual: 'session_start 忽略宿主显式 agent 身份，仅按 cwd 写锚点；user-tty manager 被 session-start
+    designer 按 updated_at 覆盖；无 mismatch 告警/ledger；manager 操作 全部被拒绝，直到用户手工再次切换角色。
+
+    '
+  evidence:
+  - '`.meta-flow/session-roles/fbd01d1ba7dba7a60ee7e86c90605a45.yaml`：role=designer、source=session-start、session_id=0c1ed9f1-5ade-4ebd-bfca-933e3542ee3c、updated_at=2026-11-30T15:11:22'
+  - '`.meta-flow/session-roles/user-tty.yaml`：role=manager、source=user-tty、updated_at=2026-11-30T12:43（被覆盖）'
+  - '`mf role --json`：role=designer、source=anchor、detected=manager、detected_root=/home/hyde/workspace/quant-lab-r2'
+  - ledger 在 15:11:22 前后无 role.switch 事件（仅此前 manager 的历史事件）
+  - '`mf task create --project-dir . ...` 输出“错误: task create 只允许 manager”'
+  - PreToolUse hook 对 `git commit` 与 Write roadmap/P4 返回“designer 只能写 contract 设计区”
+  affected:
+  - src/meta_flow/roles.py：session_start() 仅调用 detect_role(cwd)；read_anchor() 按 updated_at
+    覆盖 user-tty
+  - hooks/session-start 与 `mf hook session-start`
+  - manager/designer 角色守卫与 PreToolUse hook
+  - 契约目录为 cwd 的 manager 会话、/clear、resume、子项目/多目录会话
+  - 测试：角色优先级、显式 agent 身份、mismatch 告警与续接会话
+acceptance:
+- 'A1: SessionStart 优先消费宿主显式 agent 角色；manager agent 在 contract cwd 启动仍写 manager 锚点。'
+- 'A2: 同一 workspace 已存在 user-tty 锚点时，session-start 覆盖前必须比较来源并在 ledger 记录 role.anchor.mismatch（from/to/cwd/session_id）；不得静默覆盖。'
+- 'A3: guard/doctor 在 agent/detected/锚点不一致时输出明确告警与用户终端修复命令；不得让 AI 自升级。'
+- 'A4: 非 TTY AI 自升级仍 fail-closed；新增回归测试覆盖 manager-in-contract、user-tty 优先、designer
+  显式会话、/clear 续接会话。'
+testing_plan: '构造测试工作区：user-tty 锚点 manager；在不同 cwd（workspace 根、contract、子项目） 调用 session-start，分别验证显式
+  agent manager/designer/worker 与无显式身份的回退； 模拟 session_id 续接与 /clear 重写；验证 mismatch
+  ledger 与 guard/doctor 告警； 验证非 TTY `mf role --as` 仍拒绝。断言 manager-in-contract 不被写成
+  designer， user-tty 不被静默覆盖。
+
+  '
+rollback: '增量修复：保留现有锚点文件；新增显式身份解析与 mismatch 事件为向后兼容字段； 不改变非 TTY 拒绝规则；迁移脚本可回滚；不自动 push。
+
+  '
+privacy:
+  sanitized: true
+  removed: []
+source_record: BUG-0046
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-30T15:18:38.031038+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-lab/MFP-quant-lab-0015.yaml
+digest: sha256:be45bf807375183231e78eef60fb26249f33f7dbe1fa8816ed0176755040c9a8

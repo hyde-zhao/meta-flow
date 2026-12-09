@@ -1,0 +1,78 @@
+id: MFP-quant-lab-0017
+title: 评审包对已提交任务 diff 为 0B 且 inputs.tasks 不解析任务 ID
+status: accepted
+priority: should
+category: bug
+classification: undecided
+source:
+  project: quant-lab
+  role: manager
+  created_by: manager
+  created_at: '2026-12-05T06:56:00+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: manager
+problem: '实现任务先本地 commit 再 `mf task submit` 时，证据目录 `evidence/diff.patch` 为 0B
+
+  （生成器采集工作区 `git diff`，提交后为空），`mf task show <review-task> --review-packet`
+
+  的 Diff 区随之空；reviewer 只能手工 `git show <commit>` 核实。同时 review 任务
+
+  `inputs.tasks: [R2-P4-T005]` 在评审包 Inputs (index) 输出“未找到”（`_find_input`
+
+  只按 contract 相对路径/目录模糊匹配，不解析任务 ID），评审包不自包含。
+
+  该问题与本地空草稿 MFP-0001（diff.patch 采集范围）同源，并补充 inputs.tasks 解析缺口；
+
+  本包为完整正文，MFP-0001/MFP-0002 两个空草稿可作废。
+
+  '
+context:
+  scenario: 'R2 P4：T005/T009 实现任务提交后，由未参与实现的 reviewer 执行 T026/T010 独立评审
+
+    （mf 1.3.1，production 项目）。
+
+    '
+  reproduction:
+  - 实现任务 commit 后再 submit，生成 evidence/diff.patch 为 0B（工作区 clean）。
+  - 'review 任务 TASK.yaml 写 inputs.tasks: [R2-P4-T005]；`mf task show <review> --review-packet`
+    的 Inputs (index) 输出 “tasks: R2-P4-T005 未找到”。'
+  - '`mf task show R2-P4-T026 --review-packet` 与 T010 的 Diff 区为空；reviewer 改用 git show
+    核实。'
+  expected: "1) 已提交任务的评审包 diff 用 base_commit..HEAD（或 evidence 中记录的 commit）生成，\n  \
+    \ 未提交任务仍用工作区 diff；不依赖未跟踪的 evidence/diff.patch。\n2) inputs.tasks 中的任务 ID 解析为目标任务\
+    \ bundle（TASK.yaml/dev-record/handoff/evidence\n   索引与 sha256），不再输出“未找到”。\n3)\
+    \ 评审包保持“不复制全量、只给索引与哈希”的边界。\n"
+  actual: diff 0B；inputs 任务 ID 未找到；评审包需 reviewer 手工补证。
+  evidence:
+  - quant-contract/roadmap/R2/phases/P4/tasks/T010/review.md O5/R3（reviewer 观察）
+  - quant-contract/roadmap/R2/phases/P4/tasks/T026/review.md（同一现象）
+  - quant-contract/roadmap/R2/phases/P4/tasks/T009/evidence/diff.patch（0B，e3b0c4…）
+  - meta_flow/task.py _packet_inputs_lines/_find_input 与 _diff_stat_and_hunks
+  affected:
+  - 'agent: manager'
+  - 'agent: worker/reviewer'
+  - 'tool: mf task show --review-packet、任务包生成器、inputs.tasks 解析'
+acceptance:
+- 已 commit 任务评审包 diff 非空（commit range 生成）；未 commit 任务仍用工作区 diff。
+- inputs.tasks 的任务 ID 解析到目标 bundle（TASK/dev-record/handoff/evidence 索引），不再“未找到”。
+- 回归：已提交/未提交两态各生成一次评审包，diff/input 索引非空且 sha256 正确；不复制全量正文。
+testing_plan: '新增任务包生成单测：已提交任务（构造 commit）与未提交任务各一；inputs.tasks 填任务 ID
+
+  断言解析到目标 bundle。对真实任务执行 `mf task show --review-packet` 断言 Diff 非空、
+
+  Inputs 索引含目标任务；更新评审包文档与 DISPATCH-CARD 说明。
+
+  '
+rollback: 仅影响评审包生成，不改变任务状态机；异常时回退生成器版本。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null

@@ -1,0 +1,17 @@
+id: BUG-0047
+kind: bug
+title: mf improve new 在生产项目错误分配 MFP-0001 到 contract/improvements，且 validate/submit
+  不识别全局 drafts
+status: open
+source_mfp: MFP-quant-lab-0030
+source_project: quant-lab
+acceptance:
+- 'A1: mf improve new 在生产项目分配 MFP-quant-lab-<next>，写入全局 drafts/inbox，不写生产 contract。'
+- 'A2: mf improve validate/submit 能解析生产项目全局 drafts/inbox（或提供显式 flag），路径与 new 输出一致。'
+- 'A3: 生产 contract 中创建 MFP-<seq> 被拒绝并提示 MFP-quant-lab 规则；误创建文件可由创建者清理或由原生命令迁移。'
+- 'A4: 单测覆盖 production vs meta-flow 项目、drafts/inbox/contract 三种路径、序列号分配与冲突。'
+created_at: '2026-12-09T05:04:38.578282+00:00'
+resolution:
+  version: null
+  commit: null
+  note: null
