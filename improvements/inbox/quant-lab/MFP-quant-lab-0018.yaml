@@ -1,0 +1,66 @@
+id: MFP-quant-lab-0018
+title: mf task rework 后 heartbeat 仍是旧 session，watch 误报 done-without-submit（exit 5）
+status: submitted
+priority: should
+category: bug
+classification: undecided
+source:
+  project: quant-lab
+  role: manager
+  created_by: manager
+  created_at: '2026-12-05T06:56:10+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: manager
+problem: |
+  `mf task rework <id>` 开始返工后，任务 lease 已切换到新 session，但任务 bundle 的
+  `heartbeat.json` 仍保留旧 session_id 与旧 lease_expires_at（旧 session 已 done）。
+  `mf task watch` 以 heartbeat.session_id 判定 agent 状态，立即分类为
+  `done-without-submit`、exit 5，并在任务仍正常 in_progress 时生成 stuck-report；
+  实测在返工 worker 启动后约 6 秒内连续两次误报，后台监视失效，需要手工重挂。
+context:
+  scenario: |
+    R2 P4：T009 提交后独立 review T010 结论 NEEDS_REWORK，manager 接受 review 并自动回流
+    T009；派发返工 worker（新 session f8b1eabb）并运行 `mf task watch R2-P4-T009 --timeout 1800`。
+  reproduction:
+  - 'mf task accept <review> --verdict NEEDS_REWORK → 实现任务 status=rework。'
+  - '派发返工 worker；worker 执行 mf task rework <id>，lease 更新为新 session。'
+  - '旧 heartbeat.json 仍为旧 session（state=working, step=submit, lease_expires_at 旧值）。'
+  - '立即运行 mf task watch <id>：classification=done-without-submit、exit=5、生成 stuck-report。'
+  expected: |
+    1) `mf task rework` 清除或重置 beatheart 的 session 绑定（或写入新 lease/session 占位），
+       避免旧 session 状态被当作当前执行者。
+    2) `mf task watch` 以 lease.session_id 为主、heartbeat 仅作新鲜度与步骤输入；heartbeat
+       与 lease 不一致时分类为 stale-heartbeat（可继续监视），不得直接 done-without-submit。
+    3) 回归用例覆盖 rework 后立即 watch、heartbeat 尚未更新的窗口。
+  actual: 'rework 后 watch 立即 exit 5 done-without-submit；stuck-report 误生成；监视需人工重挂。'
+  evidence:
+  - 'quant-contract/roadmap/R2/phases/P4/tasks/T009/heartbeat.json（session d2adf95d，旧 lease）'
+  - 'quant-contract/roadmap/R2/phases/P4/tasks/T009/watch-report.json（classification=done-without-submit, exit=5）'
+  - 'quant-contract/roadmap/R2/phases/P4/tasks/T009/stuck-report.md（返工 worker 正常运行时生成）'
+  - 'T009 lease session f8b1eabb…（started 06:53:28Z），旧 heartbeat at 06:42:56Z'
+  - '相关 MFP-quant-lab-0016（watch 终态语义）为不同根因：本例为 heartbeat/lease 会话绑定陈旧'
+  affected:
+  - 'tool: mf task rework / mf task heartbeat / mf task watch'
+  - 'agent: manager（后台派发与监视）'
+  - 'agent: worker（返工心跳）'
+acceptance:
+- 'rework 开始时 heartbeat 的 session_id 与 lease 一致性有明确处理（重置/标记 stale）。'
+- 'watch 在 heartbeat 与 lease 不一致时不误报 done-without-submit；可输出 stale-heartbeat 并继续。'
+- '回归：rework 后立即 watch（heartbeat 未更新）不生成 stuck-report；正常 done-without-submit 仍能识别。'
+testing_plan: |
+  构造任务：提交→review NEEDS_REWORK→accept→rework；在 rework 后 0/5/30 秒分别运行
+  watch，断言 classification 不为 done-without-submit、无 stuck-report；再模拟真实
+  旧 session done 且 lease 未更新的场景，断言能区分 stale-heartbeat 与 done-without-submit。
+rollback: '仅监视/心跳判定逻辑；不影响任务状态机与 submit 语义；异常可回退 watch 版本。'
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null

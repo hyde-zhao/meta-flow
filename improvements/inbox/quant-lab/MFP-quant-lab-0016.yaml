@@ -1,0 +1,96 @@
+id: MFP-quant-lab-0016
+title: manager 后台派发缺少终态监视契约：watch 非终态退出被误当完成
+status: submitted
+priority: should
+category: template
+classification: change
+source:
+  project: quant-lab
+  role: manager
+  created_by: manager
+  created_at: '2026-12-05T05:14:34.685476+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: manager
+problem: |
+  manager 派发独立后台 worker 后，现有 manager 提示词与 `templates/DISPATCH-CARD.md`
+  只要求“用 `mf task watch` 有界监视”，没有规定必须监视到终态
+  （`submitted`/`blocked`/`accepted`/`rejected`），也没有规定 watch 非终态退出后的
+  处理动作。实际 R2-P4-T023 启动后只做了 60s watch；watch 返回
+  `status=in_progress classification=working exit=3` 后 manager 结束回合。T023 随后在
+  04:15Z 因缺 scipy 进入 `blocked`，manager 直到用户询问才发现，延误约 20 分钟。
+  同时 `mf task watch` 在任务仍 `in_progress` 时也可能以 exit 0 结束（T025 多次出现），
+  调用方无法仅凭 exit code 判断“已到终态”还是“watch 结束但任务未终态”。
+context:
+  scenario: |
+    manager 在 workspace 根派发两个后台 worker（R2-P4-T023 quant-resource、
+    R2-P4-T024 quant-exec），各记录 DISPATCH-CARD 后执行短时 `mf task watch`。
+    T024 正常 submitted；T023 因默认 venv 缺 scipy 在 04:15Z blocked。
+    manager 没有保持 watcher 到终态，也没有在报告前重新检查 `mf task list`，
+    导致 blocked 状态未被发现。T023 的 heartbeat、TASK.yaml、handoff 均已正确落盘，
+    工具链没有丢失事实；缺口在“派发后监视契约”与 watch 的终态语义。
+  reproduction:
+  - 创建 worker 任务并 `mf task start`，记录 DISPATCH-CARD；
+  - 运行 `mf task watch <id> --timeout 60`，任务仍在 `in_progress`；
+  - manager 结束回合，不保留 watcher，也不再轮询；
+  - worker 随后 `submit(BLOCKED)`，任务状态变 `blocked`；
+  - manager 无自动通知，直到用户询问才执行 `mf task list` 发现。
+  - 另：对 `in_progress` 任务运行 `mf task watch --timeout 300`（后台），
+    命令 exit 0 时任务仍 `in_progress`（T025 复现），exit 0 不能代表终态。
+  expected: |
+    1) manager Skill / DISPATCH-CARD 必须定义 `terminal_states` 与
+       `watch_until`：派发后要么保持 watch 到终态，要么显式交接一个后台 watcher
+       并记录 `check_command`；不得以短时 `working` 结果结束回合。
+    2) `mf task watch` 必须明确区分终态/非终态：输出 `classification=terminal|
+       timeout|status_changed|stuck`，非终态退出不得使用与终态相同的 exit 0 语义；
+       建议提供 `--until-terminal`（或等价）让调用方一次等到 `submitted`/`blocked`/
+       `accepted`/`rejected`。
+    3) 报告/交接前必须检查 `mf task list`/`mf task show` 的终态；`done`/`stopped`
+       只是会话状态，不能替代 `submitted`。
+    4) 保持现有边界：不新增真实 spawn/自动回调；`submitted` 仍是唯一完成信号。
+  actual: |
+    manager 提示词与 DISPATCH-CARD 只有“有界 watch”的弱约束；60s watch 返回
+    `working` 后 manager 可以结束回合。`mf task watch` 的 exit 0 在非终态时也出现，
+    调用方容易误判。T023 blocked 未被及时发现；T025 的 watch 也多次在任务仍
+    `in_progress` 时结束。
+  evidence:
+  - 'quant-contract/roadmap/R2/phases/P4/tasks/T023/heartbeat.json：T023 04:15Z blocked'
+  - 'quant-contract/roadmap/R2/phases/P4/tasks/T023/handoff.md：首轮 BLOCKED（缺 scipy）'
+  - 'quant-contract/roadmap/R2/phases/P4/tasks/T023/watch-report.json'
+  - 'quant-contract/roadmap/R2/phases/P4/tasks/T025/watch-report.json：任务仍 in_progress 时 watch 结束'
+  - 'quant-contract/templates/DISPATCH-CARD.md：现有 watch 字段无终态/失败动作'
+  - 'manager agent 提示词：仅写“有界监视，默认 notify-only”，未规定终态等待'
+  affected:
+  - '.claude/agents/manager.md（或 manager 角色 Skill 模板）'
+  - 'quant-contract/templates/DISPATCH-CARD.md'
+  - 'mf task watch 的 classification/exit code/--until-terminal（若采纳）'
+  - 'mf task prompt / 派发说明与测试'
+  - '后台 worker/reviewer 派发流程（不改变 spawn/回调边界）'
+acceptance:
+  - 'A1: manager Skill 与 DISPATCH-CARD 增加 terminal_states/watch_until/watch_incomplete_action；明确“不得以短时 working 结束回合”。'
+  - 'A2: mf task watch 输出明确 classification（terminal/timeout/status_changed/stuck）；非终态退出语义与终态可区分；提供或文档化 --until-terminal 等价能力。'
+  - 'A3: 派发后报告/交接前必须检查终态（mf task list/show）；done/stopped 未 submitted 按 BLOCKED/fallback 处理。'
+  - 'A4: 回归用例覆盖“60s 后 blocked”“watch 非终态退出”“后台 watcher 到 submitted”；不新增自动 spawn/回调。'
+  - 'A5: 旧 watch 用法兼容；模板/CLI 变更可回滚；不改变 submitted 唯一完成信号。'
+testing_plan: |
+  构造两个 worker 任务：A 正常 submitted；B 启动后 60s 进入 blocked。
+  分别用 `mf task watch --timeout 60` 与 `--until-terminal`（若实现）观察：
+  断言 B 的非终态退出 classification 不含 terminal、exit code 可区分；断言 A 只在
+  submitted 后返回 terminal。另用 manager 流程演练：短时 watch 后若未终态，
+  必须保留后台 watcher 或重新检查 `mf task list`，不得直接报告完成。
+rollback: |
+  模板/文档改动可逆；`--until-terminal` 作为增量选项保留旧 watch 行为；
+  不新增真实 spawn/自动回调；不改变 `submitted` 语义与现有 ledger 事件。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-12-05T05:16:00+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-lab/MFP-quant-lab-0016.yaml
