@@ -1,0 +1,66 @@
+id: MFP-quant-lab-0024
+title: review-handoff 机器可读结论解析过严：结论：NEEDS_REWORK 未识别且回退误取 PASS_WITH_RISK，必须整改项标题后缀不解析，导致
+  NEEDS_REWORK 不自动回流
+status: submitted
+priority: should
+category: bug
+classification: change
+source:
+  project: quant-lab
+  role: manager
+  created_by: manager
+  created_at: '2026-12-08T03:42:27.547259+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: manager
+problem: meta_flow.task._read_review_verdict 只匹配 `verdict[:=] <V>`；对中文 `结论：NEEDS_REWORK`
+  不识别，回退扫描按 (PASS_WITH_RISK, NEEDS_REWORK, BLOCKED, PASS) 顺序取子串， 遇到正文含 “不能 PASS/PASS_WITH_RISK”
+  时误判为 PASS_WITH_RISK。于是 NEEDS_REWORK 的 review 在 accept 时与文件结论不一致或错误放行；同时 rework 解析
+  `## 必须整改项` 要求精确标题，`## 必须整改项（in-scope，阻塞验收）` 不匹配，缺 `rework_scope` 行时 也不自动回流。本批次 T007/T009
+  两次触发：T007 需 manager 手动 reject，T009 需 manager 转录机器可读行后才回流。
+context:
+  scenario: R3-P3-T007/T009 独立评审 NEEDS_REWORK；review-handoff 用中文“结论：NEEDS_REWORK”
+    并带 `## 2. 必须整改项（rework_scope，阻塞验收）` 标题；`mf task accept --verdict NEEDS_REWORK`
+    报“评审文件结论为 PASS_WITH_RISK”，且 review submit 时未强制校验缺失的 rework_summary（因 verdict 被误读为
+    PASS_WITH_RISK）。
+  reproduction:
+  - 在 review-handoff.md 写 `- **结论：NEEDS_REWORK**` 与正文“不能 PASS/PASS_WITH_RISK”
+  - mf task accept <review> --verdict NEEDS_REWORK
+  - 观察：错误“评审文件结论为 PASS_WITH_RISK”；review submit 未要求 rework_summary
+  - review-handoff 用 `## 必须整改项（in-scope）` 时，accept 后提示“未列出必须整改项”
+  expected: '支持 `结论：<VERDICT>`/`结论 <VERDICT>` 等常见形式；回退扫描按更长/更具体 verdict 优先且 排除否定语境（或只扫描“结论”段落）；`##
+    必须整改项` 允许括号后缀；`rework_scope: in-scope` 缺失但章节声明 in-scope 时给出明确错误；NEEDS_REWORK submit
+    时强制 rework_summary （reason/risk/impact/expectation）——若 verdict 解析修复，现有 submit
+    校验会生效。'
+  actual: verdict 解析过严且回退顺序误导；章节标题要求精确；verdict 误读后 submit 的 rework_summary 强制校验被跳过；结果需
+    manager 手工转录机器可读行才能回流。
+  evidence:
+  - T009 accept 报错“评审文件结论为 PASS_WITH_RISK，与 accept verdict NEEDS_REWORK 不一致”
+  - T007 accept 后“未自动回流（review-handoff 未列出必须整改项）”
+  - review-handoff T009 §0 manager 转录说明
+  affected:
+  - review/verify 任务 verdict 解析与 NEEDS_REWORK 自动回流
+  - 所有使用中文结论行的项目（quant-lab 等）
+acceptance:
+- 中文 `结论：NEEDS_REWORK` + 正文含 “不能 PASS_WITH_RISK” 时 accept 判定为 NEEDS_REWORK
+- '`## 必须整改项（in-scope）` 标题可解析整改项；缺少 rework_scope 行时错误信息明确'
+- NEEDS_REWORK submit 缺 rework_summary 时拒绝并列出缺失字段
+- 回归：T005/T007 形态 handoff 解析结果与人工结论一致
+testing_plan: 新增单元测试覆盖中英文 verdict 形式、否定语境、标题后缀、缺失 rework_summary； 用 T007/T009 真实 handoff
+  作为 fixture 回归。
+rollback: 无状态迁移；回滚代码即可。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+imported_from: /home/hyde/.meta-flow/improvements/drafts/quant-lab/MFP-quant-lab-0024.yaml
+submitted_at: '2026-12-08T03:43:10.541835+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-lab/MFP-quant-lab-0024.yaml
+digest: sha256:1812715565efc36a0e16d3b466b6e1d4b6de7f9abbe2adf19ebb6941ade6d1c1

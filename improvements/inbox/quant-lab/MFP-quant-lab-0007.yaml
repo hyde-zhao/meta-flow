@@ -1,0 +1,61 @@
+id: MFP-quant-lab-0007
+title: state next_action 未遵守 flow_profile（small 下提示 enter P2）
+status: submitted
+priority: should
+category: cli
+classification: bug
+source:
+  project: quant-lab
+  role: manager
+  created_by: manager
+  created_at: '2026-11-28T12:43:30.772863+00:00'
+  mf_version: 1.1.0
+  platform: linux
+  agent: manager
+problem: '`state/current.json` 的 `next_action` 在 phase exit 后按顺序提示 `enter_phase P2`，未消费
+  flow_profile 的 phase_plan；small profile 下 P2 是 merged_into P1，实际下一 required 阶段是
+  P3。会误导 manager/agent。'
+context:
+  scenario: quant-lab R2（small）：P1 exit 后 `mf state show` 显示 next_action=enter_phase
+    P2；`mf phase show` 显示 P2 merged_into P1、P3 pending；`mf phase exit` 输出 P1→P3。
+  reproduction:
+  - 配置 VERSION.yaml flow_profile=small（P2 merged_into P1、P4 merged_into P3）
+  - 执行 `mf phase exit P1 --approved-by ...`
+  - '`mf state show` 的 next_action 显示 enter_phase P2'
+  - '`mf phase show` 显示 P2 merged_into P1，下一 required 是 P3'
+  expected: next_action 使用 `_next_required_phase`/phase_plan；merged/skipped 阶段不提示进入；state
+    rebuild 后一致；doctor 可校验。
+  actual: next_action 按 PHASES 顺序取下一阶段，忽略 flow_profile。
+  evidence:
+  - quant-contract/state/current.json（next_action=enter_phase P2）
+  - quant-contract/roadmap/R2/VERSION.yaml（small phase_plan）
+  - '`mf phase show`：P2 merged_into P1、P3 pending'
+  affected:
+  - state next_action
+  - mf phase exit/enter
+  - mf state rebuild
+  - doctor
+  - docs
+acceptance:
+- 'A1: next_action 使用 phase_plan/_next_required_phase；small 下 P1 exit 后指向 P3'
+- 'A2: merged/skipped 阶段不出现在 next_action；state rebuild 幂等一致'
+- 'A3: doctor 校验 next_action 与 phase_plan 一致'
+- 'A4: 覆盖 large/small/bugfix/patch/program 五种 profile 的测试'
+- 'A5: 文档说明 next_action 语义'
+testing_plan: 五种 profile 下 phase exit/enter/rebuild，断言 next_action；构造 merged/skipped
+  阶段；回归 large profile 行为。
+rollback: next_action 为派生字段；修复不影响 TASK/ledger 真相。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-28T12:59:40.943405+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-lab/MFP-quant-lab-0007.yaml
+digest: sha256:01f1813de8aff9328b310d577ee3a051bc36634f302f3a67a72a2dcf659772e1

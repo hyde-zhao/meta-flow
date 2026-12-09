@@ -1,0 +1,90 @@
+id: MFP-quant-lab-0011
+title: WIDP 交付流程缺少 DTP 等交付件模板/命令/安装同步（需 meta-flow 全量自检）
+status: submitted
+priority: must
+category: template
+classification: change
+source:
+  project: quant-lab
+  role: manager
+  created_by: manager
+  created_at: '2026-11-29T12:10:00+00:00'
+  mf_version: 1.2.0
+  platform: linux
+  agent: manager
+problem: 'meta-flow R2+ 已采用固定 P1–P6 与 WIDP 交付管线（WI→RP→DTP→DP/SPM→SP→IT）， 但安装层没有同步：全局
+  `~/.meta-flow/templates/standards/PHASE.md` 仍写五阶段 P1–P5， 无 WIDP/DTP；项目 `standards/`
+  复制后同样缺失；`~/.meta-flow/templates/artifacts/` 只有 `DESIGN-PACKAGE.md` 一行 `pipeline:
+  WIDP`，没有 DTP/RP/SPM/SP/IT 模板； `~/.meta-flow/templates/skills/` 不存在，`design-intake`
+  等 skill 未安装； CLI 没有 `mf dtp`，`mf design create` 只产 DP（designer 输出），`mf work create`
+  只产 WP， DTP 只能手工组合 design 任务 + packet，无模板、无校验、无生成命令。 另发现：在已有 `MFP-quant-lab-*` 的项目运行
+  `mf improve new` 生成了 `MFP-0001`， 未按项目前缀/最大序号生成，存在历史 ID 冲突风险。'
+context:
+  scenario: quant-lab R2/P4 0.2.1（quant-agent QMT 模拟端操控）。manager 按 WIDP 创建 REQ-0057、
+    WIDP/RP 文档与 DTP；需要把 RP/约束/要求输出交给 designer。实际只能手工创建 `mf task create --kind design`
+    并在任务包写 `dtp.md`，没有官方 DTP 模板或命令。
+  reproduction:
+  - 'grep -RIn "DTP\\|WIDP" ~/.meta-flow/templates/  # 仅 DESIGN-PACKAGE.md 的 pipeline:
+    WIDP 一行'
+  - 'sed -n 1,30p ~/.meta-flow/templates/standards/PHASE.md  # 仍是五阶段 P1–P5'
+  - 'grep -RIn "DTP\\|WIDP" <project>/standards  # 无结果（安装层未同步）'
+  - 'mf design --help  # 只有 create/accept/list/show；create 产 DP，没有 DTP'
+  - 'mf task --help / mf work --help  # 没有 dtp 命令'
+  - 'mf improve new --title ...  # 在 MFP-quant-lab-0001..0010 存在时生成 MFP-0001（ID 冲突）'
+  expected: meta-flow 对 WIDP 新流程做一次“交付件模板/命令/校验”全量自检：WI、RP、DTP、DP、SPM、SP、IT、WP、 VR、REVIEW、SECURITY-CARD、RELEASE
+    等每个流程交付件都有模板或生成命令、校验规则、安装路径与 用户文档；DTP 有官方模板或 `mf dtp` 生成/查看命令；全局 standards/skills
+    与 source contract 同步； `mf upgrade` 可增量同步且不覆盖项目自定义内容；`mf improve new` 按项目前缀与最大序号生成
+    ID。
+  actual: DTP 等交付件只存在于 meta-flow-contract 的 ADR-011/SPEC-R2-VERSION/WORK-PACKAGES/SKILLS
+    与 source contract standards；安装模板、项目 standards、skills、CLI、doctor 校验均未覆盖。
+  evidence:
+  - ~/.meta-flow/templates/standards/PHASE.md（五阶段，无 WIDP/DTP）
+  - '~/.meta-flow/templates/artifacts/DESIGN-PACKAGE.md（仅 pipeline: WIDP）'
+  - ~/.meta-flow/templates/ 无 skills 目录
+  - <project>/standards/PHASE.md、TASK-CARD.md 无 WIDP/DTP
+  - meta-flow-contract/architecture/adr/ADR-011-work-item-delivery-pipeline.md
+  - meta-flow-contract/standards/PHASE.md §2、TASK-CARD.md §WIDP、ROADMAP.md（source
+    已定义）
+  - ~/.meta-flow/source/templates/skills/design-intake.md（source 有，安装层无）
+  - quant-lab REQ-0057、WIDP-QUANT-AGENT-QMT-CONTROL.md、R2-P4-T002/dtp.md（项目临时做法）
+  - mf improve new 在 MFP-quant-lab-0001..0010 存在时生成 MFP-0001
+  affected:
+  - templates/standards
+  - templates/artifacts
+  - templates/skills
+  - cli（design/task/work）
+  - doctor / task validate
+  - upgrade
+  - docs/user-manual
+  - improve（ID 生成）
+acceptance:
+- 'A1: 输出 WIDP 交付件自检矩阵：交付件 × 模板/命令/校验/安装路径/文档，逐项标注有/无/计划；无缺口或显式延期并记录原因'
+- 'A2: 提供官方 DTP 模板或 `mf dtp create/show`（含 RP、约束、要求输出、验收、状态机），并与 design 任务/DP/SPM
+  衔接'
+- 'A3: 全局 standards 同步 source contract：P1–P6、WIDP/DTP、TASK-CARD 的 SP/IT/spec_package、ROADMAP/VERSION；`mf
+  upgrade` 增量同步且不覆盖项目自定义'
+- 'A4: `design-intake` 等 skills 安装到 `~/.meta-flow/templates/skills/`，`mf skill list/show`
+  可读；项目安装包含 skills'
+- 'A5: doctor/task validate 校验 DTP 必备字段、design 任务必须有 DTP/RP/要求输出、未 accepted DP/SP
+  不得派发 IT；含负向用例'
+- 'A6: 存量项目升级/迁移指南：旧五阶段 standards 如何升级、历史只读边界、避免覆盖项目自定义'
+- 'A7: `mf improve new` 在存量 `MFP-<project>-*` 项目按项目前缀与最大序号生成，不得生成冲突的 `MFP-0001`；含迁移/幂等测试'
+testing_plan: 用全新项目与存量项目（含 MFP-quant-lab-*、旧五阶段 standards）分别安装/升级； 验证 factors：standards/skills/artifacts
+  生成、DTP 创建/校验、design→DP→SP→IT 链路、 doctor/validate 负向（缺 DTP/RP/要求输出/未 accepted SP
+  派发）、upgrade 不覆盖自定义、 improve new ID 递增与冲突检测。
+rollback: 模板/命令为增量；保留旧 standards 只读兼容；upgrade 默认只补缺失/不覆盖； DTP 可为可选工件，未使用 DTP 的项目保持现状；ID
+  生成迁移提供映射/幂等。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-29T12:10:03.415164+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-lab/MFP-quant-lab-0011.yaml
+digest: sha256:89b753ca1e0d1664437acb6c80920d08530e5f2b1e264222d962b507a532ea31

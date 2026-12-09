@@ -1,0 +1,127 @@
+id: MFP-quant-lab-0014
+title: mf dev improve import 与 archive 未共享消费标记/去重：同一 inbox MFP 重复进入 source open 与
+  archive
+status: submitted
+priority: must
+category: cli
+classification: bug
+source:
+  project: quant-lab
+  role: manager
+  created_by: manager
+  created_at: '2026-11-30T12:55:07.940920+00:00'
+  mf_version: 1.2.3
+  platform: linux
+  agent: manager
+problem: "meta-flow 的 MFP 传递流水线存在两条独立入口：\n1. `mf dev improve import`（source_import）从全局\
+  \ inbox 读取 MFP，写入源码\n   `improvements/inbox/` 与 `improvements/open/`（或 closed/records），但不删除或标记\n\
+  \   全局 inbox 中的原文件为“已导入/已消费”。\n2. `mf dev improve archive`（archive_improvement）随后又从同一全局\
+  \ inbox 读取 MFP，\n   写入 `improvements/archive/` 与 `index.json`，且不检查源码 inbox/open/closed/archive\n\
+  \   是否已存在同 ID 记录。\n\n结果是同一个 MFP 同时出现在源码 `inbox/`、`open/`（或 `closed/`）和 `archive/`；\n\
+  archive 文件状态被硬编码为 `archived`，index 条目状态也是 `archived`。直接执行\n`mf improve sync` 会把\
+  \ accepted/verified/in_implementation 语义丢失，只能手工改写\narchive index 才能得到正确的生产项目状态。\n\
+  \n本次 quant-lab 的 12 个 MFP（0001–0012）在 11-29 已由 meta-flow 从全局 inbox 导入到\n源码 open/inbox；11-30\
+  \ maintainer 又对同一批 inbox 执行 archive，生成重复 archive\n副本。archive index 随后被手工修正为 accepted/verified/in_implementation/submitted，\n\
+  再 sync 到 quant-lab `state.json`。这既是重复提交/归档，也是手工修改派生投影。\n"
+context:
+  scenario: 'quant-lab 的 MFP 路径为：
+
+    quant-contract/improvements → `mf improve submit` → 全局 inbox
+
+    `~/.meta-flow/improvements/inbox/quant-lab/` → maintainer `mf dev improve import`
+
+    → meta-flow 源码 `improvements/inbox/` + `improvements/open/`（带 source_record）
+
+    → 后续 `mf dev improve archive` 又从全局 inbox 生成 `improvements/archive/` + index。
+
+    open 文件保留 `inbox_ref` 指向同一全局 inbox，说明它就是从该 inbox 导入的；
+
+    但全局 inbox 没有被消费/标记，archive 也未查重，因此重复。
+
+    '
+  reproduction:
+  - '`ls ~/.meta-flow/improvements/inbox/quant-lab/` 显示 MFP-quant-lab-0001..0013'
+  - 源码提交 8ddeea5、2997bb5 已将 quant-lab MFP 导入 improvements/inbox/ 与 improvements/open/
+  - '`mf dev improve archive quant-lab/MFP-quant-lab-0001 --source <源码目录>` 在 open
+    已有同 ID 时仍成功写入 improvements/archive/MFP-quant-lab-0001.yaml'
+  - archive 文件 status=archived、archived_at=2026-11-30T12:30:47Z；index.json 条目 status=archived
+  - 为让 `mf improve sync` 正确显示 resolved/in_implementation/accepted-not-resolved/submitted，只能手工改写
+    archive index 状态
+  - 同步后 open/inbox/archive 三处仍同时存在同 ID MFP
+  expected: 'import 与 archive 必须共享“已消费/已导入/已归档”标记，并具备幂等性；同一 MFP 不得在
+
+    inbox/open/closed/archive 之间重复。archive 遇到已存在的 MFP 应跳过、更新或移动，
+
+    而不是复制；archive index 状态必须由生命周期原生推导（verified/closed→resolved，
+
+    accepted→accepted-not-resolved，in_implementation→in_implementation），sync 不需要
+
+    手工改 index。目录/流程文档（源码 improvements/README 与 maintainer skill/USER-MANUAL）
+
+    必须统一说明 archive 的定位与优先级。
+
+    '
+  actual: 'source_import 只写 source inbox/open/closed/records，不消费全局 inbox；
+
+    archive_improvement 只读全局 inbox 并写 archive，不查重；archive index 状态固定
+
+    archived。quant-lab 0001–0012 因此在 source open/inbox 与 archive 重复，项目状态
+
+    依赖手工修正 archive index 后才正确。
+
+    '
+  evidence:
+  - 源码 open：improvements/open/MFP-quant-lab-0001..0012.yaml，status=accepted；文件含 inbox_ref
+    指向 /home/hyde/.meta-flow/improvements/inbox/quant-lab/ 与 source_record(CHG/REQ/BUG)
+  - 源码 inbox：improvements/inbox/MFP-quant-lab-0001..0012.yaml，status=submitted（原始导入副本）
+  - 源码 archive：improvements/archive/MFP-quant-lab-0001..0013.yaml，status=archived，archived_at=2026-11-30T12:29–12:30Z
+  - 全局 inbox 仍保留 13 个 quant-lab MFP，未被 import/archive 消费
+  - 源码提交 8ddeea5（import 0006/0009/0010 等）与 2997bb5（import 0012）早于本次 archive
+  - 源码 improvements/README.md 只描述 inbox/open/closed/records，未描述 archive；maintainer
+    skill/USER-MANUAL 又要求 archive，文档语义不一致
+  - src/meta_flow/improve.py：source_import 写 source inbox + open/closed；archive_improvement
+    写 archive + index；两处均无跨目录同 ID 查重/消费标记
+  affected:
+  - mf dev improve import / archive / index / update
+  - mf improve sync 的状态映射
+  - 全局 inbox 消费标记与幂等性
+  - 源码 improvements/inbox/open/closed/archive 目录语义
+  - 源码 improvements/README.md、maintainer skill、USER-MANUAL
+  - 测试：import/archive/sync 重复与幂等
+acceptance:
+- 'A1: import 与 archive 共享已消费标记（如 imported_at/imported_to/archived_at 或 inbox state），重复
+  import/archive 幂等；同一 MFP 不得跨 inbox/open/closed/archive 重复。'
+- 'A2: archive 遇到已存在 MFP 时按明确规则跳过/更新/移动，并输出冲突报告；不得静默复制。'
+- 'A3: archive index 状态由 MFP 生命周期原生推导；mf improve sync 正确输出 resolved/accepted-not-resolved/in_implementation/submitted，无需手工改
+  index。'
+- 'A4: 统一 improvements/README.md、maintainer skill、USER-MANUAL、standards 的目录/流程说明；补充
+  import→archive、archive→import、重复执行与 sync 的回归测试。'
+- 'A5: 对现有重复记录提供一次性 reconciliation 方案（dry-run、冲突报告、可回滚），不丢 MFP 内容/验收标准。'
+testing_plan: '在测试工作区构造：submit→import→archive 同一 MFP；连续 import/archive 两次；
+
+  open 已存在时 archive；archive 已存在时 import；sync 状态映射；全局 inbox 保留/删除
+
+  策略；并覆盖跨项目同名/同 ID、符号链接与路径穿越负例。验证无重复文件、无手工 index
+
+  修改、ledger 记录完整。
+
+  '
+rollback: '为增量修复：保留现有 inbox/open/closed/archive 文件，先 dry-run 冲突与迁移计划；
+
+  迁移脚本可回滚；不删除原始 MFP 内容；不自动 push。
+
+  '
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-30T12:55:40.685719+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-lab/MFP-quant-lab-0014.yaml
+digest: sha256:e1fa0fcb157175b715003c797184af270a97e2c25217b26412a58f9ce1bc0143

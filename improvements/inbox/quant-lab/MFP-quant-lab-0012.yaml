@@ -1,0 +1,87 @@
+id: MFP-quant-lab-0012
+title: mf 1.2.3 后 WIDP standards/CLI 仍缺 DTP/SP/IT 规范与 mf dtp 命令（MFP-quant-lab-0011
+  跟进）
+status: submitted
+priority: must
+category: docs
+classification: bug
+source:
+  project: quant-lab
+  role: manager
+  created_by: manager
+  created_at: '2026-11-30T00:00:00+00:00'
+  mf_version: 1.2.3
+  platform: linux
+  agent: manager
+problem: "MFP-quant-lab-0011 已被 mf 1.2.3 部分实现：已提供 `templates/DTP.md`、`templates/RP.md`、\
+  \ `templates/WORK-PACKAGE.md`、`templates/RELEASE.md` 与 `templates/skills/`，项目已合并\
+  \ 11 个 `.new`。但安装层 standards/CLI 仍未同步： 1. `~/.meta-flow/templates/standards/PHASE.md`\
+  \ 仍是五阶段 P1–P5，未体现 mf 1.2.3 的固定\n   P1–P6 与 WIDP（WI→RP→DTP→DP/SPM→SP→IT）；\n2. `standards/TASK-CARD.md`\
+  \ 没有 WIDP/SP/IT、`spec_package`/`spec_lite`/`release_version` 规范； 3. `standards/ROADMAP.md`、`VERSION.md`\
+  \ 未同步 WIDP/P1–P6 引用； 4. CLI 没有 `mf dtp`（`templates/DTP.md` 自注“`mf dtp` 延期”），DTP\
+  \ 只能按模板手工填写； 5. `mf improve new` 在已有 `MFP-quant-lab-*` 的项目仍生成 `MFP-0001`（ID 冲突，待\
+  \ 1.2.3 复验）。 这些导致项目 standards 与模板/CLI 语义不一致，manager/designer 需要额外解释 DTP/RP/SP。"
+context:
+  scenario: quant-lab R2/P4 0.2.1（quant-agent QMT 操控）。项目已使用 1.2.3 的 DTP/RP 模板创建 `RP-R2-P4-01`、`DTP-R2-P4-01`（任务
+    `R2-P4-T002`），但项目 standards 仍按五阶段/无 WIDP； `mf dtp` 不可用，只能手工填写 DTP。
+  reproduction:
+  - 'grep -n "DTP\\|WIDP\\|P1–P6" ~/.meta-flow/templates/standards/PHASE.md  # 无结果；仍
+    P1–P5'
+  - 'grep -n "spec_package\\|WIDP\\|SP-" ~/.meta-flow/templates/standards/TASK-CARD.md  #
+    无结果'
+  - 'grep -n "WIDP" ~/.meta-flow/templates/standards/ROADMAP.md ~/.meta-flow/templates/standards/VERSION.md  #
+    无/不足'
+  - 'mf dtp --help  # 不存在该子命令'
+  - 'grep -n "mf dtp" ~/.meta-flow/templates/artifacts/DTP.md  # 自注“mf dtp 延期”'
+  - '在已有 MFP-quant-lab-0001..0011 的项目执行 mf improve new  # 生成 MFP-0001'
+  expected: standards/PHASE.md 同步固定 P1–P6 + WIDP；TASK-CARD 增加 SP/IT、spec_package/spec_lite/
+    release_version、验证模式；ROADMAP/VERSION 同步 WIDP；提供 `mf dtp create/show`（或明确 “模板-only”的正式决策并更新标准，不再写“延期”）；`mf
+    improve new` 按项目前缀/最大序号生成； doctor/task validate 校验 DTP/SP/IT 必备字段；用户手册说明。
+  actual: mf 1.2.3 仅提供 artifacts/skills；standards/CLI 未同步；项目侧需手工解释与填写 DTP。
+  evidence:
+  - ~/.meta-flow/templates/standards/PHASE.md（五阶段 P1–P5）
+  - ~/.meta-flow/templates/standards/TASK-CARD.md（无 spec_package/WIDP）
+  - ~/.meta-flow/templates/standards/ROADMAP.md、VERSION.md
+  - ~/.meta-flow/templates/artifacts/DTP.md（含“mf dtp 延期”）
+  - ~/.meta-flow/templates/artifacts/RP.md
+  - quant-contract/templates/DTP.md、RP.md、WORK-PACKAGE.md、RELEASE.md（已合并）
+  - quant-contract/roadmap/R2/phases/P4/RP-R2-P4-01.md、tasks/T002/dtp.md
+  - quant-contract/improvements/MIGRATION-MFP-AUDIT.md §8（1.2.3 更新）
+  - MFP-quant-lab-0011（部分实现记录）
+  affected:
+  - standards/PHASE.md
+  - standards/TASK-CARD.md
+  - standards/ROADMAP.md
+  - standards/VERSION.md
+  - cli（mf dtp）
+  - doctor / task validate
+  - improve（ID 生成）
+  - docs/user-manual
+acceptance:
+- 'A1: standards/PHASE.md 同步固定 P1–P6 与 WIDP（WI→RP→DTP→DP/SPM→SP→IT），与 SPEC-R2-VERSION/ADR-011
+  一致'
+- 'A2: standards/TASK-CARD.md 增加 WIDP/SP/IT 字段规范：spec_package、spec_lite、release_version、work_package、verification
+  mode；与 TASK.yaml 模板一致'
+- 'A3: standards/ROADMAP.md、VERSION.md 同步 WIDP/P1–P6/版本发布引用，消除五阶段残留'
+- 'A4: 提供 `mf dtp create/show`（或正式决策“DTP 模板-only、不提供命令”并更新标准/模板，不再写“延期”）；DTP 校验含 RP/约束/要求输出/验收'
+- 'A5: doctor/task validate 校验 DTP 必备字段、SP accepted 后才派发 IT；含负向用例'
+- 'A6: `mf improve new` 在 `MFP-<project>-*` 存量下按项目前缀/最大序号生成；含迁移/幂等测试'
+- 'A7: 用户手册/迁移指南更新：存量项目 standards 如何同步、旧五阶段文本如何迁移'
+testing_plan: 在全新项目与存量项目（已有 MFP-quant-lab-*、旧五阶段 standards）分别安装/升级； 验证 standards 内容、DTP
+  创建/校验、SP→IT 门禁、doctor/validate 负向、improve new ID 递增。
+rollback: standards/命令为增量；保留旧 standards 只读兼容；`mf upgrade` 默认不覆盖项目自定义； DTP 命令可配置/可关闭；ID
+  生成迁移提供映射/幂等。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-11-29T15:26:44.502439+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-lab/MFP-quant-lab-0012.yaml
+digest: sha256:ad871565252978dbb13b73d646c5589d30df4795182c0c3b1ebc6ad724a8f96d
