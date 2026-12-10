@@ -111,7 +111,8 @@ def test_create_low_task(task_env):
 def test_create_high_task_auto_review(task_env):
     root = task_env["root"]
     result = create_task(
-        root, "安装器改动", risk="high", allowed_paths=["src/**"], acceptance=_acceptance()
+        root, "安装器改动", risk="high", legacy_separate_review=True,
+        allowed_paths=["src/**"], acceptance=_acceptance()
     )
     assert result["task"] == "R1-P1-T001"
     assert result["review_task"] == "R1-P1-T002"
@@ -143,7 +144,8 @@ def test_high_risk_review_flow(task_env):
     root = task_env["root"]
     contract = task_env["contract"]
     result = create_task(
-        root, "安装器改动", risk="high", allowed_paths=["src/**"], acceptance=_acceptance()
+        root, "安装器改动", risk="high", legacy_separate_review=True,
+        allowed_paths=["src/**"], acceptance=_acceptance()
     )
     task_id = result["task"]
     review_id = result["review_task"]
@@ -179,7 +181,8 @@ def test_reject_resets_review(task_env):
     root = task_env["root"]
     contract = task_env["contract"]
     result = create_task(
-        root, "安装器改动", risk="high", allowed_paths=["src/**"], acceptance=_acceptance()
+        root, "安装器改动", risk="high", legacy_separate_review=True,
+        allowed_paths=["src/**"], acceptance=_acceptance()
     )
     task_id = result["task"]
     review_id = result["review_task"]
@@ -203,6 +206,7 @@ def test_needs_rework_in_scope_auto_reopens_and_rework_starts(task_env):
         root,
         "中风险返工",
         risk="medium",
+        legacy_separate_review=True,
         allowed_paths=["src/**"],
         acceptance=_acceptance(),
     )
@@ -307,6 +311,7 @@ def test_needs_rework_high_risk_auto_reopens_for_worker(task_env, risk):
         root,
         "高风险返工",
         risk=risk,
+        legacy_separate_review=True,
         allowed_paths=["src/**"],
         acceptance=_acceptance(),
     )
@@ -341,6 +346,7 @@ def test_needs_rework_out_of_scope_blocked_until_manager_rejects(task_env):
         root,
         "范围外返工",
         risk="medium",
+        legacy_separate_review=True,
         allowed_paths=["src/**"],
         acceptance=_acceptance(),
     )
@@ -384,6 +390,7 @@ def test_needs_rework_non_in_scope_scope_blocks_auto(task_env, scope):
         root,
         "范围门",
         risk="medium",
+        legacy_separate_review=True,
         allowed_paths=["src/**"],
         acceptance=_acceptance(),
     )
@@ -411,6 +418,7 @@ def test_needs_rework_out_of_scope_needs_do_not_block_auto(task_env, requires):
         root,
         "范围外标注",
         risk="medium",
+        legacy_separate_review=True,
         allowed_paths=["src/**"],
         acceptance=_acceptance(),
     )
@@ -440,6 +448,7 @@ def test_needs_rework_missing_scope_declaration_requires_manager(task_env):
         root,
         "缺范围声明",
         risk="medium",
+        legacy_separate_review=True,
         allowed_paths=["src/**"],
         acceptance=_acceptance(),
     )
@@ -466,6 +475,7 @@ def test_needs_rework_section_items_parsed(task_env):
         root,
         "小节格式整改项",
         risk="medium",
+        legacy_separate_review=True,
         allowed_paths=["src/**"],
         acceptance=_acceptance(),
     )
@@ -501,6 +511,7 @@ def test_needs_rework_missing_summary_rejected_at_submit(task_env):
         root,
         "缺返工说明",
         risk="medium",
+        legacy_separate_review=True,
         allowed_paths=["src/**"],
         acceptance=_acceptance(),
     )
@@ -542,6 +553,7 @@ def test_needs_rework_legacy_switch_keeps_manager_gate(task_env, monkeypatch):
         root,
         "旧行为回滚",
         risk="high",
+        legacy_separate_review=True,
         allowed_paths=["src/**"],
         acceptance=_acceptance(),
     )
@@ -569,6 +581,7 @@ def test_needs_rework_negative_verdicts_do_not_reopen(task_env, verdict):
         root,
         "非返工结论",
         risk="medium",
+        legacy_separate_review=True,
         allowed_paths=["src/**"],
         acceptance=_acceptance(),
     )
@@ -628,6 +641,7 @@ def test_rework_resubmit_clears_stale_verdict_and_second_review_passes(task_env)
         root,
         "二次复审",
         risk="medium",
+        legacy_separate_review=True,
         allowed_paths=["src/**"],
         acceptance=_acceptance(),
     )
@@ -688,6 +702,7 @@ def test_rework_resubmit_then_manager_reject_does_not_deadlock(task_env):
         root,
         "复审前退回",
         risk="medium",
+        legacy_separate_review=True,
         allowed_paths=["src/**"],
         acceptance=_acceptance(),
     )
@@ -724,6 +739,7 @@ def test_rework_accepts_submitted_review_needs_rework(task_env):
         root,
         "提交中评审返工",
         risk="medium",
+        legacy_separate_review=True,
         allowed_paths=["src/**"],
         acceptance=_acceptance(),
     )
@@ -760,6 +776,7 @@ def test_accept_review_while_rework_in_progress_preserves_lease_and_metadata(tas
         root,
         "先返工后接受",
         risk="medium",
+        legacy_separate_review=True,
         allowed_paths=["src/**"],
         acceptance=_acceptance(),
     )
@@ -828,6 +845,7 @@ def test_legacy_rejected_stale_verdict_recovers_with_start(task_env):
         root,
         "旧卡恢复",
         risk="medium",
+        legacy_separate_review=True,
         allowed_paths=["src/**"],
         acceptance=_acceptance(),
     )
@@ -1097,7 +1115,8 @@ def test_next_action_prioritizes_inflight_and_review_gate(task_env):
     root = task_env["root"]
     contract = task_env["contract"]
     result = create_task(
-        root, "安装器改动", risk="high", allowed_paths=["src/**"], acceptance=_acceptance()
+        root, "安装器改动", risk="high", legacy_separate_review=True,
+        allowed_paths=["src/**"], acceptance=_acceptance()
     )
     task_id, review_id = result["task"], result["review_task"]
 
@@ -1144,6 +1163,7 @@ def test_review_packet_embeds_reviewed_evidence(task_env):
         root,
         "安装器改动",
         risk="high",
+        legacy_separate_review=True,
         allowed_paths=["src/**"],
         acceptance=_acceptance(),
     )
@@ -1218,7 +1238,8 @@ def test_review_submit_requires_only_review_files(task_env):
     root = task_env["root"]
     contract = task_env["contract"]
     result = create_task(
-        root, "安装器改动", risk="high", allowed_paths=["src/**"], acceptance=_acceptance()
+        root, "安装器改动", risk="high", legacy_separate_review=True,
+        allowed_paths=["src/**"], acceptance=_acceptance()
     )
     task_id, review_id = result["task"], result["review_task"]
     start_task(root, task_id)
@@ -1439,6 +1460,7 @@ def test_second_round_pass_clears_stale_rework_decision(task_env):
         root,
         "复审通过不误回流",
         risk="medium",
+        legacy_separate_review=True,
         allowed_paths=["src/**"],
         acceptance=_acceptance(),
     )
@@ -1489,6 +1511,7 @@ def test_document_task_review_packet_allows_empty_diff(task_env):
         "文档交付",
         kind="document",
         risk="high",
+        legacy_separate_review=True,
         allowed_paths=["docs/**"],
         acceptance=_acceptance(),
     )
@@ -1499,3 +1522,385 @@ def test_document_task_review_packet_allows_empty_diff(task_env):
     start_task(root, review_id)
     text = packet_text(root, review_id, review=True)
     assert "## Diff" in text
+
+
+def test_create_default_single_no_separate_review(task_env):
+    """A1/T056：默认 single，中/高风险不再机械自动建 review 任务。"""
+    root = task_env["root"]
+    expected_modes = {"low": "manager", "medium": "independent", "high": "independent"}
+    for risk in ("low", "medium", "high"):
+        result = create_task(
+            root,
+            f"默认 {risk}",
+            risk=risk,
+            allowed_paths=["src/**"],
+            acceptance=_acceptance(),
+        )
+        assert result["review_task"] is None
+        _, task = load_task(root, result["task"])
+        assert task.get("pipeline") is None
+        assert task["review"]["mode"] == expected_modes[risk]
+        assert task["review"]["separate"] is False
+        assert task["review"]["legacy_separate_review"] is False
+
+
+def test_explicit_review_mode_creates_separate_review(task_env):
+    """A1：显式 --review-mode independent 仍创建独立评审卡（一版兼容）。"""
+    root = task_env["root"]
+    result = create_task(
+        root,
+        "显式独立评审",
+        risk="medium",
+        review_mode="independent",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    assert result["review_task"] == "R1-P1-T002"
+    _, review = load_task(root, "R1-P1-T002")
+    assert review["kind"] == "review"
+    _, task = load_task(root, "R1-P1-T001")
+    assert task["review"]["separate"] is True
+
+
+def test_legacy_separate_review_switch_medium(task_env):
+    """A1：--legacy-separate-review 恢复旧默认（中风险自动独立评审）。"""
+    root = task_env["root"]
+    result = create_task(
+        root,
+        "旧行为",
+        risk="medium",
+        legacy_separate_review=True,
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    assert result["review_task"] == "R1-P1-T002"
+    _, task = load_task(root, "R1-P1-T001")
+    assert task["review"]["legacy_separate_review"] is True
+
+
+def test_pipeline_single_is_default(task_env):
+    """A1：--pipeline single 等价默认（无 pipeline、无 review 卡）。"""
+    root = task_env["root"]
+    result = create_task(
+        root,
+        "single 显式",
+        risk="medium",
+        pipeline="single",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    assert result["review_task"] is None
+    _, task = load_task(root, "R1-P1-T001")
+    assert task.get("pipeline") is None
+
+
+def test_pipeline_implement_review_template(task_env):
+    """A2：implement-review 模板阶段/owner/gate/证据稳定。"""
+    root = task_env["root"]
+    result = create_task(
+        root,
+        "实现评审链",
+        risk="medium",
+        pipeline="implement-review",
+        allowed_paths=["src/**", "docs/**"],
+        acceptance=_acceptance(),
+    )
+    assert result["review_task"] is None
+    _, task = load_task(root, "R1-P1-T001")
+    pipeline = task["pipeline"]
+    assert pipeline["template"] == "implement-review"
+    assert pipeline["current_stage"] == "S1"
+    s1, s2 = pipeline["stages"]
+    assert (s1["id"], s1["kind"], s1["status"], s1["executor_role"]) == (
+        "S1",
+        "implement",
+        "ready",
+        "worker",
+    )
+    assert (s2["id"], s2["kind"], s2["status"], s2["executor_role"]) == (
+        "S2",
+        "review",
+        "planned",
+        "worker",
+    )
+    assert s1["allowed_paths"] == ["src/**", "docs/**"]
+    assert s2["allowed_paths"] == []
+    assert s2["review_scope"] == ["src/**", "docs/**"]
+    assert s1["gate"]["criteria"] and s1["gate"]["evidence"]
+    assert s2["gate"]["criteria"] and s2["gate"]["evidence"]
+
+
+def test_pipeline_fix_verify_and_design_review_templates(task_env):
+    """A2：fix-verify/design-review 模板 executor/gate 矩阵。"""
+    root = task_env["root"]
+    create_task(
+        root,
+        "修复验证链",
+        risk="medium",
+        pipeline="fix-verify",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    _, fix_task = load_task(root, "R1-P1-T001")
+    stages = fix_task["pipeline"]["stages"]
+    assert [(s["id"], s["kind"], s["executor_role"]) for s in stages] == [
+        ("S1", "fix", "worker"),
+        ("S2", "verify", "worker"),
+    ]
+    assert all(s["gate"]["criteria"] for s in stages)
+
+    create_task(
+        root,
+        "设计评审链",
+        kind="design",
+        risk="medium",
+        pipeline="design-review",
+        allowed_paths=["specs/**"],
+        acceptance=_acceptance(),
+    )
+    _, design_task = load_task(root, "R1-P1-T002")
+    stages = design_task["pipeline"]["stages"]
+    assert [(s["id"], s["kind"], s["executor_role"]) for s in stages] == [
+        ("S1", "design", "designer"),
+        ("S2", "review", "manager"),
+    ]
+    assert "禁止自审" in stages[1]["gate"]["criteria"][0]
+
+
+def test_pipeline_release_template_and_legacy_release_steps(task_env):
+    """A2：release 模板阶段矩阵；旧 release_steps 任务只读兼容。"""
+    root = task_env["root"]
+    steps = [
+        {
+            "step": "版本准备",
+            "executor": "worker",
+            "next_owner": "manager",
+            "evidence": "pyproject.toml",
+            "gate": "release check",
+        },
+        {
+            "step": "发布评审",
+            "executor": "manager",
+            "next_owner": "maintainer",
+            "evidence": "review-handoff.md",
+            "gate": "用户发布授权",
+        },
+    ]
+    create_task(
+        root,
+        "发布链",
+        risk="medium",
+        pipeline="release",
+        release_version="1.3.3",
+        release_steps=steps,
+        evidence=["pyproject.toml"],
+        allowed_paths=["pyproject.toml"],
+        acceptance=_acceptance(),
+    )
+    _, pipeline_task = load_task(root, "R1-P1-T001")
+    stages = pipeline_task["pipeline"]["stages"]
+    assert [(s["id"], s["kind"], s["executor_role"]) for s in stages] == [
+        ("S1", "prepare", "worker"),
+        ("S2", "review", "manager"),
+        ("S3", "publish", "maintainer"),
+        ("S4", "smoke", "worker"),
+        ("S5", "final-review", "manager"),
+    ]
+    assert pipeline_task["release_steps"] == steps
+
+    create_task(
+        root,
+        "旧发布卡",
+        risk="medium",
+        release_version="1.3.3",
+        release_steps=steps,
+        evidence=["pyproject.toml"],
+        allowed_paths=["pyproject.toml"],
+        acceptance=_acceptance(),
+    )
+    _, legacy_task = load_task(root, "R1-P1-T002")
+    assert legacy_task.get("pipeline") is None
+    assert legacy_task["release_steps"] == steps
+    assert legacy_task["release_version"] == "1.3.3"
+
+
+def test_pipeline_review_submit_requires_round_update(task_env, monkeypatch):
+    """T051 R2：pipeline review 阶段必须在本轮更新评审文件。"""
+    from meta_flow import roles
+
+    root, contract = task_env["root"], task_env["contract"]
+    monkeypatch.setattr(
+        roles, "current_session_id", lambda *args, **kwargs: "impl-session"
+    )
+    create_task(
+        root,
+        "评审轮次链",
+        risk="medium",
+        pipeline="implement-review",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    task_id = "R1-P1-T001"
+    start_task(root, task_id)
+    _write_worker_files(contract, task_id)
+    submit_task(root, task_id)
+    accept_task(root, task_id, verdict="PASS")
+
+    # S2 start 前写旧 review 文件 → start 记录基线 → 不更新提交应拒绝
+    _write_review_files(contract, task_id, "PASS")
+    monkeypatch.setattr(
+        roles, "current_session_id", lambda *args, **kwargs: "review-session"
+    )
+    start_task(root, task_id)
+    with pytest.raises(TaskError, match="本轮未更新"):
+        submit_task(root, task_id)
+
+    _write_review_files(contract, task_id, "PASS", items=("R2",))
+    submitted = submit_task(root, task_id)
+    assert submitted["status"] == "submitted"
+    accepted = accept_task(root, task_id, verdict="PASS")
+    assert accepted["status"] == "accepted"
+
+
+def test_review_submit_requires_round_update(task_env):
+    """T051 R2：独立 review 任务多轮提交必须更新评审文件。"""
+    root, contract = task_env["root"], task_env["contract"]
+    result = create_task(
+        root,
+        "多轮评审",
+        risk="high",
+        legacy_separate_review=True,
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    task_id, review_id = result["task"], result["review_task"]
+    start_task(root, task_id)
+    _write_worker_files(contract, task_id)
+    submit_task(root, task_id)
+
+    _write_review_files(contract, review_id, "PASS")  # start 前写旧文件
+    start_task(root, review_id)
+    with pytest.raises(TaskError, match="本轮未更新"):
+        submit_task(root, review_id)
+
+    _write_review_files(contract, review_id, "PASS", items=("R2",))
+    data = submit_task(root, review_id)
+    assert data["status"] == "submitted"
+
+
+def test_legacy_review_without_baseline_submits(task_env):
+    """A1：旧 review 任务（无 review_baseline）只读兼容，不强制本轮更新。"""
+    root, contract = task_env["root"], task_env["contract"]
+    result = create_task(
+        root,
+        "旧评审卡",
+        risk="high",
+        legacy_separate_review=True,
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    task_id, review_id = result["task"], result["review_task"]
+    start_task(root, task_id)
+    _write_worker_files(contract, task_id)
+    submit_task(root, task_id)
+
+    review_yaml = (
+        contract
+        / "roadmap" / "R1" / "phases" / "P1" / "tasks" / f"T{review_id[-3:]}"
+        / "TASK.yaml"
+    )
+    _write_review_files(contract, review_id, "PASS")
+    start_task(root, review_id)
+    # 模拟旧卡：start 后移除基线（旧工具不会写该字段）
+    review_data = yaml.safe_load(review_yaml.read_text(encoding="utf-8"))
+    review_data.pop("review_baseline", None)
+    review_yaml.write_text(
+        yaml.safe_dump(review_data, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+    data = submit_task(root, review_id)
+    assert data["status"] == "submitted"
+
+
+def test_design_review_pipeline_forbids_manager_self_review(task_env, monkeypatch):
+    """T051 R4：design-review 的 manager 评审不得与设计阶段同一会话（自审）。"""
+    from meta_flow import roles
+
+    root, contract = task_env["root"], task_env["contract"]
+    create_task(
+        root,
+        "设计评审自审",
+        kind="design",
+        risk="medium",
+        pipeline="design-review",
+        allowed_paths=["specs/**"],
+        acceptance=_acceptance(),
+    )
+    task_id = "R1-P1-T001"
+    monkeypatch.setattr(
+        roles, "current_session_id", lambda *args, **kwargs: "designer-session"
+    )
+    monkeypatch.setenv("MF_ROLE", "designer")
+    start_task(root, task_id)
+    _write_worker_files(contract, task_id)
+    submit_task(root, task_id)
+    accept_task(root, task_id, verdict="PASS")
+
+    monkeypatch.setenv("MF_ROLE", "manager")
+    with pytest.raises(TaskError, match="自审|同一会话"):
+        start_task(root, task_id)
+
+    monkeypatch.setattr(
+        roles, "current_session_id", lambda *args, **kwargs: "manager-session"
+    )
+    started = start_task(root, task_id)
+    assert started["status"] == "in_progress"
+    _, task = load_task(root, task_id)
+    assert task["pipeline"]["current_stage"] == "S2"
+    assert task["pipeline"]["stages"][1]["status"] == "in_progress"
+
+
+def test_chain_views_show_pipeline(task_env, monkeypatch, capsys):
+    """A2：show/list/summary/graph 链视图输出稳定。"""
+    from meta_flow import cli as cli_module
+    from meta_flow import task as task_module
+
+    root = task_env["root"]
+    create_task(
+        root,
+        "链视图",
+        risk="medium",
+        pipeline="implement-review",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    graph_data = task_module.graph(root)
+    node = next(item for item in graph_data["nodes"] if item["id"] == "R1-P1-T001")
+    assert node["pipeline"]["template"] == "implement-review"
+    assert [item["id"] for item in node["pipeline"]["stages"]] == ["S1", "S2"]
+    summary_data = task_module.summary(root)
+    chain = next(
+        item for item in summary_data["pipelines"] if item["id"] == "R1-P1-T001"
+    )
+    assert chain["current_stage"] == "S1"
+    assert [item["kind"] for item in chain["stages"]] == ["implement", "review"]
+
+    monkeypatch.setattr(cli_module, "_effective_role", lambda args: ("manager", root))
+    assert cli_module.main(["task", "graph", "--project-dir", str(root)]) == 0
+    graph_out = capsys.readouterr().out
+    assert "implement-review" in graph_out and "S1:implement/ready" in graph_out
+
+    assert cli_module.main(["task", "summary", "--project-dir", str(root)]) == 0
+    summary_out = capsys.readouterr().out
+    assert "任务链:" in summary_out and "implement-review" in summary_out
+
+    assert (
+        cli_module.main(
+            ["task", "show", "R1-P1-T001", "--stages", "--project-dir", str(root)]
+        )
+        == 0
+    )
+    stages_out = capsys.readouterr().out
+    assert "pipeline: implement-review" in stages_out
+    assert "* S1 implement status=ready" in stages_out
+    assert "gate: 实现与自验 L1 完成" in stages_out

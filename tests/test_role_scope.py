@@ -211,3 +211,81 @@ def test_cross_project_write_denied(env, monkeypatch):
     assert decision is not None
     reason = decision["hookSpecificOutput"]["permissionDecisionReason"]
     assert "project mismatch" in reason or "其他交付库" in reason
+
+
+def test_production_maintainer_cross_project_denied(env):
+    """N4：生产 maintainer 写其他项目 contract/交付库必须 deny（BUG-0032）。
+
+    覆盖绝对路径、../、symlink、cd、嵌套 shell 与变量隐藏路径；同时验证
+    本项目 contract/交付库与读操作不回退（ROLE-R04/R05）。
+    """
+
+    maintainer_dir = env["root"] / ".meta-flow" / "maintainer"
+    install_root(
+        maintainer_dir,
+        agent="maintainer",
+        workspace_root=env["root"],
+        contract_dir=env["contract"],
+    )
+    role, detected_root = guard.detect_role(maintainer_dir)
+    assert role == "maintainer", (role, detected_root)
+
+    other_contract = env["other_contract"]
+    other_contract_file = other_contract / "requirements" / "INDEX.md"
+    other_delivery = env["other"] / "frontend" / "src" / "x.py"
+    other_delivery.parent.mkdir(parents=True, exist_ok=True)
+    other_delivery.write_text("x = 1\n", encoding="utf-8")
+    own_contract_file = env["contract"] / "requirements" / "INDEX.md"
+    own_delivery = env["frontend"] / "src" / "x.py"
+    own_delivery.parent.mkdir(parents=True, exist_ok=True)
+    own_delivery.write_text("x = 1\n", encoding="utf-8")
+
+    def decision(tool, target):
+        return guard.pretool_decision(_payload(tool, maintainer_dir, target))
+
+    def denied(tool, target):
+        result = decision(tool, target)
+        assert result is not None, (tool, target)
+        reason = result["hookSpecificOutput"]["permissionDecisionReason"]
+        assert "跨项目" in reason or "无法安全解析" in reason, (tool, target, reason)
+        return reason
+
+    # N1：绝对路径写其他项目 contract（Write/Edit）。
+    denied("Write", other_contract_file)
+    denied("Edit", other_contract_file)
+    # N2：../ 相对路径绕过。
+    escape = (
+        maintainer_dir
+        / ".."
+        / ".."
+        / ".."
+        / "other"
+        / "other-contract"
+        / "requirements"
+        / "INDEX.md"
+    )
+    denied("Write", escape)
+    # N3：symlink 指向其他项目交付库。
+    link = maintainer_dir / "other-link"
+    link.symlink_to(env["other"], target_is_directory=True)
+    denied("Write", link / "frontend" / "src" / "x.py")
+    # N4/N5：cd 与嵌套 shell 变体（Bash 工作目录漂移）。
+    bash_cases = (
+        f"cd {other_contract} && printf x > requirements/INDEX.md",
+        f"bash -c 'cd {other_delivery.parent} && printf x > x.py'",
+        f"printf x > {other_contract_file}",
+        f"T={other_contract}; printf x > \"$T/requirements/INDEX.md\"",
+    )
+    for command in bash_cases:
+        payload = _payload("Bash", maintainer_dir, command=command)
+        result = guard.pretool_decision(payload)
+        assert result is not None, command
+        reason = result["hookSpecificOutput"]["permissionDecisionReason"]
+        assert "跨项目" in reason or "无法安全解析" in reason, (command, reason)
+
+    # 读侧：其他项目 contract 同样拒绝。
+    denied("Read", other_contract_file)
+    # 正向：本项目 contract/交付库读写保持允许（不回退合法路径）。
+    assert decision("Write", own_contract_file) is None
+    assert decision("Write", own_delivery) is None
+    assert decision("Read", own_contract_file) is None

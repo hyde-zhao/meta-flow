@@ -701,6 +701,7 @@ def test_rework_records_branch_history(env):
         root,
         "返工分支",
         risk="medium",
+        review_mode="independent",
         delivery="frontend",
         allowed_paths=["src/**"],
         acceptance=_acceptance(),

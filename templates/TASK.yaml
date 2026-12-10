@@ -12,6 +12,7 @@ spec_lite:                 # P4/P5 轻量 IT（spec_package: null）时必填
   acceptance: []
   dependencies: []
 release_version: null      # release 任务填写
+pipeline: null             # single|implement-review|fix-verify|design-review|release；阶段 gate 不是新 acceptance
 branch: null
 base_commit: null
 branch_history: []

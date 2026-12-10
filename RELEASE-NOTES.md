@@ -1,5 +1,154 @@
 # 发布说明
 
+## 1.3.3（V1/R3 P4：watch 终态、生产 maintainer 与任务链）
+
+- 版本：1.3.3（V1/R3 P4 维护发布）
+- 日期：2026-12-10
+- 状态：**P4 发布候选（准备完成，未发布）**。版本单源同步
+  `pyproject.toml`、`src/meta_flow/__init__.py`、`delivery.yaml` 与本节；
+  正式 freeze、preflight、安装/升级 smoke、annotated tag、push 与安装面发布由
+  maintainer 在用户显式授权后执行；契约库 `release/RELEASE-1.3.3.yaml` 与真实
+  contract 同步同由 maintainer 完成。
+- 范围：REQ-0032（1.3.3 试运行任务终态监视与生产 maintainer 职责/推送治理）+
+  用户 2026-12-09 D1-3/D1-4 决定将任务链（pipeline）并入本版本：
+  - **A watch 终态**（A1–A3）：`mf task watch` 终态分类/退出码、
+    `--until-terminal`、rework 后 heartbeat/lease 一致性、阶段级 watch；
+  - **B 生产 maintainer 渲染与职责**（A4/A6）：按 `project_kind` 渲染模板、
+    职责/权限矩阵、项目绑定与 doctor 检查；
+  - **C 任务链与默认评审**（A8/A9）：pipeline/阶段执行单元、release/
+    implement-review/fix-verify/design-review 模板、默认不再机械建 review 任务。
+  - 关联修复：BUG-0031（major）、BUG-0032（major）、BUG-0033（critical）。
+- **本版本未交付 / defer（不得宣称完成）**：
+  - **REQ-0032 A5 未完成**：受控 MFP 推送入口 `mf improve push` 被跳过
+    （T057 B-push 取消，post-release）；当前生产项目 MFP 推送仍走“提交到
+    `~/.meta-flow/improvements/inbox/<project_id>/` → meta-flow maintainer
+    导入/归档”的既有路径，不新增远端分片推送能力。生产 maintainer 模板中关于
+    `mf improve push` 的指引在本版本不可用。
+  - **MFP-quant-lab-0013 A8/A10/A11 未完成**：移动登记/消费标记/对账
+    （B-ledger，T059）defer 到 1.3.4，设计见 DP-R3-P4-1.3.3 §B.4，本版本只
+    保留既有行为。
+  - 非目标：R4 安全硬化（BUG-0026/0019/0020、MFP-0046/0052/0053/0124）、
+    MFP-0116/0117 成本治理、BUG.yaml 文档口径、MFP-0128–0131 triage。
+
+### Added
+
+- **watch 终态监视（A，T052/T053）**：`mf task watch` 输出
+  `classification=terminal|timeout|status_changed|stuck|stale-heartbeat|done-without-submit`
+  与 `terminal`/`terminal_state`/`stage` 字段；**非终态不再 exit 0**。新增
+  `--until-terminal`（等待终态集合）、`--terminal-states`（覆盖默认
+  `submitted,blocked,accepted,rejected,cancelled`）与 `--until-stage`
+  （等待指定阶段终态）；`--json` 输出稳定字段。rework 后以 `lease.session_id`
+  为权威：heartbeat 会话不一致或缺失时分类为 `stale-heartbeat` 继续监视，
+  不误报 `done-without-submit`、不写 stuck-report。
+- **任务链与阶段执行（C，T050/T051）**：`TASK.yaml` 可选 `pipeline`（链=验收/
+  用户可见单位，阶段=session/lease/allowed_paths/证据单位）；阶段状态
+  `planned|ready|in_progress|submitted|passed|failed|blocked|skipped`；
+  `mf task start/submit/accept/rework/release/withdraw` 阶段感知；阶段级
+  ledger 事件（`stage.started/submitted/verdict/rework/reset`、
+  `pipeline.created/accepted/rejected`）；`mf task show --stages`、
+  `--packet --stage <Sx>`、`mf task list` 的 `chain=` 标注、`mf task summary`
+  链汇总与 `mf task graph` pipeline 标注。无 `pipeline` 的旧任务等价 `single`，
+  只读兼容。
+- **链模板与默认评审策略（C，T056）**：`mf task create --pipeline
+  {single,implement-review,fix-verify,design-review,release}`；`release` 模板
+  （prepare→review→publish→smoke→final-review）用于每版本发布；
+  `implement-review`/`fix-verify`/`design-review` 用于必要独立评审场景。
+  **默认不再机械创建 review 任务**：`single` 任务由 worker 自验 + manager
+  验收；高风险任务如需独立评审，显式使用 `--pipeline` 或
+  `--review-mode independent|user`。
+- **生产 maintainer 渲染（B，T054/T055）**：`mf install claude --agent
+  maintainer` 与 `mf upgrade` 按 `project_kind` 渲染 `meta-flow` /
+  `production` / `pending` 模板；生产模板明确本项目 meta-flow 流程/工具维护、
+  `~/.meta-flow/improvements/inbox|drafts/<project_id>/` 管理、MFP 推送边界与
+  “不读写本机 meta-flow 源码/全局管理文件”职责；安装位置仍为
+  `<root>/.meta-flow/maintainer`，不覆盖项目根 manager。`doctor` 检查
+  project_kind/模板名/identity_status/必需段落/digest/CLAUDE 受管块；
+  `mf role --json` 输出 `identity_status`。
+
+### Changed
+
+- **watch 退出码语义（1.3.3）**：0=submitted/accepted（终态），2=blocked/
+  rejected/cancelled，3=非终态/超时/status_changed/stale-heartbeat，
+  4=stuck，5=done-without-submit，6=无心跳/legacy；`rework` 由旧版 exit 2
+  改为 3（status_changed）。`--legacy-exit-codes` 仅把 `rework` 映射回 2
+  一版，**不恢复**“非终态 exit 0”。
+- **默认评审行为**：`mf task create` 默认 `single`、不自动创建独立 review 卡；
+  `review.mode` 仍记录策略但仅显式 `--review-mode independent|user` 或
+  `--legacy-separate-review`（一版兼容开关）才建独立 review 卡；产物字段
+  `review.separate`/`review.legacy_separate_review` 写 ledger 便于审计与回滚。
+  旧 review 任务与旧 `release_steps` 保持只读兼容，不迁移。
+- **多轮评审校验**：review/verify 阶段或独立 review 任务 `start` 记录
+  review 文件基线（mtime+digest），`submit` 要求本轮 `review.md`/
+  `review-handoff.md` 已更新，拒绝“沿用上一轮评审”；无基线的旧 review 任务
+  跳过校验。design-review 的 manager 评审阶段与设计阶段同会话/同 owner 时
+  拒绝 start（禁止自审）。
+- **派发契约**：`templates/DISPATCH-CARD.md` 与 manager 提示词补
+  `terminal_states`/`watch_until`/`watch_incomplete_action`/`watch_command`/
+  `watch_log`/`watch_pid`；派发后不得以短时 `working` 结束回合，
+  `done/stopped` 会话状态不代替任务 `submitted` 终态。
+
+### Fixed
+
+- **BUG-0031（major，T065/T066）**：1.3.3 全量回归 2 failed——watch
+  `stage-passed` 断言与 DISPATCH-CARD notify-only 文案不一致；已同步测试断言
+  与模板字段（`terminal_states`/`watch_until`/`watch_incomplete_action`），
+  非修复者独立复验通过（status=verified）。
+- **BUG-0032（major，T067/T068）**：生产 maintainer guard 直写其他项目
+  contract 未被拒绝（T054 负向矩阵 N4 PARTIAL，XFAIL）；已补 guard
+  跨项目直写隔离并让 `mf role --json` 输出 `identity_status`；负向用例转为
+  正向断言拒绝，非修复者独立复验通过（status=verified）。
+- **BUG-0033（critical，T069/T070）**：1.3.3 全量回归 25 failed——跨任务
+  测试/模板未同步 + `mf task rework` 路径 TypeError；已同步测试/模板并修复
+  rework 接口，非修复者独立复验通过（status=verified；全量 895 passed /
+  0 failed）。
+- 注：上述 BUG 为 verification 流，关闭按同子项目非修复者复验流程完成；
+  本说明只声称“已修复并独立复验（verified）”，不声称已关闭。
+
+### Residual risks（发布门由 manager/用户确认）
+
+- **REQ-0032 A5 未完成（T057 B-push 跳过，post-release）**：`mf improve push`
+  受控推送入口、远端分片路径白名单与 push ledger 未交付；生产 maintainer
+  模板中的该指引在 1.3.3 不可用，推送仍由 meta-flow maintainer 经全局 inbox
+  导入/归档。发布门不得把 A5 记为完成。
+- **MFP-quant-lab-0013 A8/A10/A11 defer 1.3.4（T059 B-ledger 取消）**：
+  完整 MFP 移动登记/消费标记/对账未实施；1.3.3 不改变既有 MFP 流转行为。
+- **watch 退出码变化影响旧脚本**：`rework` 2→3、非终态不再 0；仅
+  `--legacy-exit-codes` 一版兼容 `rework`，无其他回退开关。依赖旧退出码的
+  自动化需在升级时调整。
+- **默认不自动建 review 的行为变更**：可能影响既有高风险任务习惯；
+  `--legacy-separate-review` 仅一版兼容，后续版本移除前需改用显式
+  `--pipeline`/`--review-mode`。
+- **release 链 dogfood**：1.3.3 发布任务当前按 legacy 单任务（`release_steps`）
+  准备；若 manager 在发布准备评审时切换为 `pipeline: release` 链，阶段/评审
+  记录见任务 bundle；回退 legacy 的风险由 manager 在发布记录中确认（A6）。
+- 1.3.2 已接受风险不变：preflight 记录非防篡改（签名留 R4）、MFP-0011 并行
+  快照（P5）、宿主 `worktree.bgIsolation` 语义；1.3.0/1.3.1 风险（BUG-0026/
+  0019/0020 等）继续按 R4 处理。
+
+### Upgrade notes
+
+- 详细步骤见 `docs/UPGRADE-1.3.3.md` 与 `release/UPGRADE-1.3.3.md`：
+  `mf dev install --yes` → `mf bootstrap --force`（如需）→ 根/contract/
+  maintainer/子项目 `mf upgrade --dry-run` 后实际 upgrade → `mf doctor --global`
+  与 `mf skill validate` → 角色切换/外部授权 → `mf release freeze` →
+  `mf release preflight` → annotated tag → `mf release check --require-tag`。
+  顺序不得颠倒：preflight 依赖 freeze 生成的发布清单。
+- 1.3.2→1.3.3 无数据迁移；无 `pipeline` 的旧任务保持 `single` 只读兼容。
+  生产 maintainer 安装目录在 `mf upgrade` 后按 `project_kind` 重渲染
+  （pending 身份在 workspace 回填后重渲染）。
+- 使用 watch 的脚本需适配新退出码/`classification`；需要一版兼容时加
+  `--legacy-exit-codes`（仅 `rework`）。
+
+### Evidence
+
+- 版本一致性：`pyproject.toml`、`src/meta_flow/__init__.py`、`delivery.yaml`
+  与本节均为 1.3.3；交付库 `release/RELEASE-1.3.3.yaml` 同版本。
+- 回归：全量 `uv run --frozen pytest -q`、`uv run ruff check`（本发布任务
+  证据见 `evidence/release-1.3.3.md`）；BUG-0031/0032/0033 复验证据见对应
+  fix/review 任务 bundle。
+- freeze/preflight/smoke/tag/push 证据由 maintainer 在用户授权后按发布步骤表
+  执行；本发布说明不构成已发布声明。
+
 ## 1.3.2（V1/R3 P4：发布/升级链、派发批次与记录模式治理）
 
 - 版本：1.3.2（V1/R3 P4 维护发布）

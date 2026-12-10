@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 
@@ -98,3 +99,88 @@ def handoff_boundary_issues(
                 f"批次收口缺 /clear 或新会话提醒: {relative}"
             )
     return issues
+
+
+def maintainer_template_report(path: str | Path) -> dict[str, list[str]]:
+    """检查 maintainer 安装镜像的模板版本/必需段落/digest。
+
+    R3-P4-T054（DP-R3-P4-1.3.3 §B.1/§B.5）：只读检查，不写文件。
+    - ``errors``：project_kind 非法、模板与 kind 不匹配、agent 缺失、必需段落
+      缺失、digest 不一致、CLAUDE 受管块缺失（fail-closed 依据）。
+    - ``warnings``：身份 pending（bootstrap 占位）、模板版本落后（需 mf upgrade）。
+    非 maintainer 安装返回空。
+    """
+    from . import global_store, templates
+    from .install import InstallError, load_install_manifest
+
+    project = Path(path).expanduser().resolve()
+    report: dict[str, list[str]] = {"errors": [], "warnings": []}
+    try:
+        manifest = load_install_manifest(project)
+    except InstallError:
+        report["errors"].append(
+            f"缺少安装记录: {project / '.meta-flow/install.yaml'}"
+        )
+        return report
+    if manifest.get("role") != "maintainer":
+        return report
+
+    kind = str(manifest.get("project_kind") or "").strip()
+    if kind not in templates.MAINTAINER_TEMPLATE_BY_KIND:
+        report["errors"].append(f"maintainer project_kind 非法: {kind!r}")
+        return report
+    expected_template = templates.MAINTAINER_TEMPLATE_BY_KIND[kind]
+    if manifest.get("template") != expected_template:
+        report["errors"].append(
+            "maintainer 模板与 project_kind 不匹配: "
+            f"{manifest.get('template')!r} != {expected_template!r}"
+        )
+    expected_status = "pending" if kind == "pending" else "complete"
+    if manifest.get("identity_status") != expected_status:
+        report["errors"].append(
+            "maintainer identity_status 不匹配: "
+            f"{manifest.get('identity_status')!r} != {expected_status!r}"
+        )
+    if kind == "pending":
+        report["warnings"].append(
+            "maintainer 身份 pending：完成 mf workspace init/attach 或 mf upgrade 回填"
+        )
+
+    agent_rel = Path(".claude/agents/maintainer.md")
+    agent_path = project / agent_rel
+    if not agent_path.is_file():
+        report["errors"].append(f"maintainer agent 缺失: {agent_rel}")
+    else:
+        content = agent_path.read_text(encoding="utf-8")
+        report["errors"].extend(templates.maintainer_template_issues(kind, content))
+        digest = "sha256:" + hashlib.sha256(content.encode("utf-8")).hexdigest()
+        if manifest.get("prompt_digest") != digest:
+            report["errors"].append(
+                "maintainer 提示词 digest 与安装记录不一致（提示词被修改或模板漂移）"
+            )
+
+    claude_path = project / "CLAUDE.md"
+    if not claude_path.is_file():
+        report["errors"].append("maintainer CLAUDE.md 缺失")
+    else:
+        text = claude_path.read_text(encoding="utf-8")
+        if "meta-flow:maintainer:start" not in text or "meta-flow:maintainer:end" not in text:
+            report["errors"].append("maintainer CLAUDE.md 缺少受管块")
+
+    try:
+        global_version = global_store.load_manifest().get("template_version")
+    except global_store.GlobalStoreError:
+        global_version = None
+    recorded = manifest.get("template_version")
+    if global_version and recorded != global_version:
+        report["warnings"].append(
+            f"maintainer 模板版本 {recorded} 与全局 {global_version} 不一致；"
+            "运行 mf upgrade 刷新"
+        )
+    return report
+
+
+def maintainer_template_issues(path: str | Path) -> list[str]:
+    """返回 maintainer 安装镜像的模板错误列表（doctor/测试用；空 = 通过）。"""
+    return maintainer_template_report(path)["errors"]
+

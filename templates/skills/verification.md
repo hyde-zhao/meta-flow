@@ -29,6 +29,7 @@ budget: 验证任务包
 
 - 不修改实现/验收标准；只读验证范围。
 - 不评审自己参与的任务；PASS_WITH_RISK 写风险与接受人。
+- 多轮/多阶段评审：本轮 `mf task start` 后重写 review.md/review-handoff.md 并写轮次与结论；沿用旧轮会被 submit 拒绝（T051 R2）。
 
 ## 失败/升级
 

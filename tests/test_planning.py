@@ -339,7 +339,12 @@ def test_task_orchestration_and_leases(project_env):
 def test_rework_state_next_owner_and_execute(project_env):
     root, contract = project_env
     result = create_task(
-        root, "返工状态", risk="medium", allowed_paths=["src/**"], acceptance=_acceptance()
+        root,
+        "返工状态",
+        risk="medium",
+        review_mode="independent",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
     )
     task_id, review_id = result["task"], result["review_task"]
     start_task(root, task_id)
@@ -369,7 +374,12 @@ def test_rework_state_next_owner_and_execute(project_env):
 def test_rework_decision_state_requires_manager(project_env):
     root, contract = project_env
     result = create_task(
-        root, "范围外返工", risk="high", allowed_paths=["src/**"], acceptance=_acceptance()
+        root,
+        "范围外返工",
+        risk="high",
+        review_mode="independent",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
     )
     task_id, review_id = result["task"], result["review_task"]
     start_task(root, task_id)
@@ -392,7 +402,12 @@ def test_rework_decision_state_requires_manager(project_env):
 def test_rework_resubmit_state_resets_review_stage(project_env):
     root, contract = project_env
     result = create_task(
-        root, "复审状态", risk="medium", allowed_paths=["src/**"], acceptance=_acceptance()
+        root,
+        "复审状态",
+        risk="medium",
+        review_mode="independent",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
     )
     task_id, review_id = result["task"], result["review_task"]
     start_task(root, task_id)
@@ -422,7 +437,12 @@ def test_rework_resubmit_state_resets_review_stage(project_env):
 def test_state_rework_flags_follow_review_current_state(project_env):
     root, contract = project_env
     result = create_task(
-        root, "R3 状态", risk="medium", allowed_paths=["src/**"], acceptance=_acceptance()
+        root,
+        "R3 状态",
+        risk="medium",
+        review_mode="independent",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
     )
     task_id, review_id = result["task"], result["review_task"]
     start_task(root, task_id)

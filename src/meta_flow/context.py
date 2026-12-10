@@ -102,6 +102,20 @@ def _in_progress_tasks(contract: Path, delivery: str | None) -> list[dict[str, A
     return tasks
 
 
+def _task_pipeline_stage(task: dict[str, Any]) -> dict[str, Any] | None:
+    pipeline = task.get("pipeline")
+    if not isinstance(pipeline, dict):
+        return None
+    stages = pipeline.get("stages")
+    if not isinstance(stages, list) or not stages:
+        return None
+    current = str(pipeline.get("current_stage") or "")
+    for item in stages:
+        if isinstance(item, dict) and str(item.get("id") or "") == current:
+            return item
+    return next((item for item in stages if isinstance(item, dict)), None)
+
+
 def _task_session_ids(task: dict[str, Any]) -> list[str]:
     ids: list[str] = []
     lease = task.get("lease") if isinstance(task.get("lease"), dict) else {}
@@ -109,8 +123,19 @@ def _task_session_ids(task: dict[str, Any]) -> list[str]:
     independence = (
         review.get("independence") if isinstance(review.get("independence"), dict) else {}
     )
+    stage = _task_pipeline_stage(task)
+    stage_lease = (
+        stage.get("lease") if isinstance((stage or {}).get("lease"), dict) else {}
+    )
+    stage_independence = (
+        stage.get("independence")
+        if isinstance((stage or {}).get("independence"), dict)
+        else {}
+    )
     for value in (
         lease.get("session_id"),
+        stage_lease.get("session_id"),
+        stage_independence.get("session_id"),
         independence.get("session_id"),
         task.get("implemented_session_id"),
     ):
@@ -204,6 +229,20 @@ def _review_output_allowed(relative: str, tasks: list[dict[str, Any]]) -> bool:
 def _task_scope_paths(task: dict[str, Any], contract: Path) -> list[str]:
     from .task import _find_task_data  # 延迟导入，避免模块级循环
 
+    pipeline = task.get("pipeline")
+    if isinstance(pipeline, dict) and pipeline.get("stages"):
+        from .task import (
+            _current_stage,
+            _stage_allowed_paths,
+            _stage_readonly,
+            _stage_scope_paths,
+        )
+
+        stage = _current_stage(pipeline)
+        if stage is not None:
+            if _stage_readonly(stage):
+                return _stage_scope_paths(pipeline, stage)
+            return _stage_allowed_paths(stage)
     paths = [str(item) for item in task.get("allowed_paths") or []]
     kind = str(task.get("kind") or "")
     review = task.get("review") if isinstance(task.get("review"), dict) else {}

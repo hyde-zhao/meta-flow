@@ -85,6 +85,8 @@ def test_project_identity_consistent_across_roles(env, monkeypatch, capsys):
         assert data["project_id"] == "demo", (path, data)
         assert data["project_kind"] == "production", (path, data)
         assert data["install_scope"] == scope, (path, data)
+        # R3-P4-T067/BUG-0032 F2：mf role --json 直接透传 identity_status。
+        assert data["identity_status"] == "complete", (path, data)
     code, data, _ = _role_json(monkeypatch, capsys, env["sub"])
     assert data["delivery"] == "frontend"
 
@@ -147,6 +149,26 @@ def test_anchor_written_with_identity_fields(env):
     assert anchor["project_kind"] == "production"
     assert anchor["install_scope"] == "subproject"
     assert anchor["delivery"] == "frontend"
+
+
+def test_role_json_identity_status_pending(tmp_path, monkeypatch, capsys):
+    """R3-P4-T054 A3：bootstrap maintainer pending 时 mf role --json 显示 pending。"""
+    home = tmp_path / "global"
+    monkeypatch.setenv("META_FLOW_HOME", str(home))
+    bootstrap()
+    root = tmp_path / "loose"
+    root.mkdir()
+    install_dir = root / ".meta-flow" / "maintainer"
+    install_root(install_dir, agent="maintainer")
+
+    code, data, captured = _role_json(monkeypatch, capsys, install_dir)
+    assert code == 0, captured.err
+    assert data["role"] == "maintainer"
+    assert data["project_id"] == "pending"
+    assert data["project_kind"] == "pending"
+    assert data["install_scope"] == "maintainer-standalone"
+    # R3-P4-T067/BUG-0032 F2：pending 身份经 mf role --json 直接可见。
+    assert data["identity_status"] == "pending"
 
 
 def test_agent_tools_match_role_matrix(env):

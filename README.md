@@ -4,7 +4,7 @@
 
 ## 状态
 
-**v1.3.2 / R3 1.3.x（P4：发布/升级链、派发批次与记录模式治理）**。当前已实现安装/升级、工作区、MFP、P1–P6 发布列车、WIDP、角色/守卫/状态/发布可用性治理、后台任务心跳/监视与质量/控制闭环：
+**v1.3.3 / R3 1.3.x（P4：watch 终态、生产 maintainer 与任务链）**。当前已实现安装/升级、工作区、MFP、P1–P6 发布列车、WIDP、角色/守卫/状态/发布可用性治理、后台任务心跳/监视与质量/控制闭环：
 
 ```text
 mf bootstrap
@@ -16,7 +16,9 @@ mf req add/list/show/update/trace/validate
 mf roadmap show/plan/close/sizing/classify
 mf phase show/enter/review/exit
 mf task create/list/show/validate/start/submit/accept/reject/prompt
-mf task heartbeat/watch                  # 后台心跳与有界监视（1.3.1）
+mf task create --pipeline single|implement-review|fix-verify|design-review|release  # 任务链（1.3.3）
+mf task show <id> --stages               # 链接/阶段视图（1.3.3）
+mf task heartbeat/watch                  # 心跳与有界监视；watch 支持 --until-terminal/--until-stage（1.3.3）
 mf task graph/plan/next/release/summary
 mf task withdraw                         # 提交后自撤回（下游未处理）
 mf task review dispatch <review-id> ...  # 自动 reviewer（spawn-requested/fallback）
@@ -37,22 +39,31 @@ mf role --as <role> --reason <text>   # 仅用户终端
 mf hook pretool / mf hook session-start
 ```
 
-1.3.2 聚焦 R3 P4 补丁范围（REQ-0031：发布/升级链、派发批次与记录模式治理）：
-发布/升级 preflight 与 production 版本源配置、全局模板刷新与历史
-`templates/agents` 迁移、授权 annotated tag push 与 push 管道解析、后台 worker
-共享 checkout、记录/排期/实施三态、派发失败 fail-closed 与批次收口、任务卡
-`--from` 字段完整性。
-1.3.1 为 R3 P4 上下文与文档冗余治理（REQ-0030：心跳/监视、spec_lite、packet
-瘦身、读取策略、输出压缩、文档治理；历史）。1.3.0 为 R3 首发（REQ-0029：角色
-职责/项目身份/任务派发、guard 误伤与 shell 路径、提交/状态/rework、
-install/upgrade 与发布门禁、MFP 粒度规则；SP-01..05；历史）。
-1.3.2 非目标：R4 安全硬化（branch guard/外部动作绕过）、成本治理
-（MFP-0116/0117/0120）、REQ-0014/0022；MFP-0119 清单审批/例外字段消费为
-独立项。发布门残余风险（用户确认）：preflight 记录非防篡改（R4 签名）、
-MFP-0011 并行快照（P5）、宿主 `worktree.bgIsolation` 语义、W4
-PASS_WITH_RISK/F1/F2（1.3.1）、BUG-0026（F4）、BUG-0019/0020、F5/F7/F9、
-T014 R1–R4。R2 1.2.x（1.2.0 首发 P1–P6/WIDP；1.2.1–1.2.3 热修复与增量）、
-R1 1.1.x 与 R0 1.0.x 历史见 [RELEASE-NOTES](RELEASE-NOTES.md)。
+1.3.3 聚焦 R3 P4 维护范围（REQ-0032：watch 终态、生产 maintainer 与任务链）：
+`mf task watch` 终态分类/退出码与 `--until-terminal`/`--until-stage`（非终态
+不再 exit 0，rework 后 heartbeat/lease 一致）；任务链 pipeline 与阶段执行
+（release/implement-review/fix-verify/design-review 模板，默认不再机械建
+review）；生产 maintainer 按 `project_kind` 渲染与职责边界；修复
+BUG-0031/0032/0033。**未交付**：REQ-0032 A5 `mf improve push` 受控 MFP 推送
+（T057 跳过，post-release；推送仍走全局 inbox + meta-flow maintainer 归档）、
+MFP-quant-lab-0013 A8/A10/A11（T059 defer 1.3.4）。
+1.3.2 为 R3 P4 发布/升级链、派发批次与记录模式治理（REQ-0031：preflight/
+production 版本源、模板刷新与迁移、授权 tag push、后台共享 checkout、
+BUG triage 三态、派发失败收口、任务卡 `--from`；历史）。1.3.1 为 R3 P4
+上下文与文档冗余治理（REQ-0030：心跳/监视、spec_lite、packet 瘦身、读取
+策略、输出压缩、文档治理；历史）。1.3.0 为 R3 首发（REQ-0029：角色职责/
+项目身份/任务派发、guard 误伤与 shell 路径、提交/状态/rework、install/upgrade
+与发布门禁、MFP 粒度规则；SP-01..05；历史）。
+1.3.3 非目标：R4 安全硬化（branch guard/外部动作绕过）、成本治理
+（MFP-0116/0117/0120）、REQ-0014/0022、BUG.yaml 文档口径。发布门残余风险
+（用户确认）：REQ-0032 A5 未完成（post-release）、0013 A8/A10/A11 defer
+1.3.4、watch 退出码/默认评审行为变化（legacy 开关仅一版）、release 链
+dogfood 或 legacy 回退由 manager 记录；1.3.2 及更早已接受风险不变
+（preflight 记录非防篡改（R4 签名）、MFP-0011 并行快照（P5）、宿主
+`worktree.bgIsolation` 语义、1.3.1 W4 PASS_WITH_RISK/F1/F2、BUG-0026（F4）、
+BUG-0019/0020、F5/F7/F9、T014 R1–R4）。R2 1.2.x（1.2.0 首发 P1–P6/WIDP；
+1.2.1–1.2.3 热修复与增量）、R1 1.1.x 与 R0 1.0.x 历史见
+[RELEASE-NOTES](RELEASE-NOTES.md)。
 
 ## 安装
 
@@ -60,12 +71,12 @@ R1 1.1.x 与 R0 1.0.x 历史见 [RELEASE-NOTES](RELEASE-NOTES.md)。
 
 ```bash
 UV_NO_CACHE=1 uv tool install --force git+ssh://git@github.com/hyde-zhao/meta-flow@main
-mf --version        # 应为 1.3.2
+mf --version        # 应为 1.3.3
 mf bootstrap
 ```
 
-> 1.3.2 为 R3 P4 维护发布；发布后可用 `@v1.3.2` 安装。1.3.1 为 R3 P4 维护发布
-> （历史），1.3.0 为 R3 首发（历史）。同版本号源码迭代必须带
+> 1.3.3 为 R3 P4 维护发布；发布后可用 `@v1.3.3` 安装。1.3.2 为 R3 P4 维护发布
+> （历史），1.3.1 为 R3 P4 维护发布（历史），1.3.0 为 R3 首发（历史）。同版本号源码迭代必须带
 > `UV_NO_CACHE=1` 或 `--reinstall`（MFP-0029）。
 
 生成 `~/.meta-flow/`：
@@ -138,6 +149,13 @@ manager 的评审/变更流程。安装状态记录在工作区根 `.meta-flow/t
   `mf upgrade --dry-run` 对 install/全局 manifest 版本不一致给出 warning 或非零判定；
   `mf install claude --agent maintainer --project-dir <root>` 支持未接入项目的
   maintainer bootstrap（安装到 `<root>/.meta-flow/maintainer`）。
+
+1.3.3 安装/升级行为：`mf install claude --agent maintainer` 与 `mf upgrade`
+按 `project_kind` 渲染 maintainer 模板（`meta-flow`/`production`/`pending`；
+安装位置仍为 `<root>/.meta-flow/maintainer`，不覆盖项目根 manager），
+`mf upgrade` 重渲染并由 `mf doctor` 检查模板/身份/必需段落；
+`mf role --json` 输出 `identity_status`。watch 终态/任务链为工具行为变更，
+不涉及安装面；详见 [docs/UPGRADE-1.3.3.md](docs/UPGRADE-1.3.3.md)。
 
 1.3.2 安装/升级行为：worker 的项目级 `.claude/settings.json` 合并
 `worktree.bgIsolation=none`（已有值不覆盖，非法配置 fail-closed，卸载条件移除）；
@@ -278,7 +296,11 @@ SessionStart hook 会按宿主会话目录写角色锚点；用户终端可用
 
 ## 维护者
 
-`maintainer` 负责 meta-flow 自身与项目安装更新：
+`maintainer` 负责 meta-flow 自身与项目安装更新；生产项目安装的
+`maintainer`（`project_kind=production`）只维护本项目 meta-flow 流程/工具与
+`~/.meta-flow/improvements/inbox|drafts/<project_id>/`，不读写本机 meta-flow
+源码/全局管理文件；本项目 MFP 推送仍走全局 inbox + meta-flow maintainer
+导入/归档（`mf improve push` 受控推送在 1.3.3 未交付，post-release）：
 
 ```bash
 mf dev status
@@ -387,7 +409,8 @@ mf docs summary
 
 ```bash
 # manager 创建任务；必须绑定子项目（子项目 cwd 内可自动绑定）；
-# 中高风险会自动生成 review 任务
+# 默认 single，不自动生成 review 任务；需要独立评审时显式建链/指定评审模式
+# （--pipeline implement-review|fix-verify|design-review 或 --review-mode independent）
 mf task create --title "实现 X" --risk high --delivery backend \
   --allowed-path "src/**" --acceptance "命令 mf X 成功"
 mf task validate R1-P1-T001
@@ -420,15 +443,23 @@ mf task accept R1-P1-T001 --verdict PASS
 ```
 
 - 低风险：manager 先 review，再验收。
-- 心跳/后台监视（1.3.1）：worker 在 start 后、长命令前后、异常与 submit 前写
-  `mf task heartbeat`（state=working 默认/waiting/long_tool/blocked/error/done；
-  仅 in_progress 且 lease 有效可写）；manager 用 `mf task watch` 有界轮询
-  （默认 notify-only；`--stop-on-stuck` 只停止 heartbeat.session_id 匹配的
-  background agent）；报告/退出码与派发卡字段见
-  `docs/HEARTBEAT-WATCH-1.3.1.md` 与 `templates/DISPATCH-CARD.md`。
+- 心跳/后台监视（1.3.1 引入，1.3.3 终态语义）：worker 在 start 后、长命令前后、
+  异常与 submit 前写 `mf task heartbeat`（state=working 默认/waiting/long_tool/
+  blocked/error/done；仅 in_progress 且 lease 有效可写）；manager 用
+  `mf task watch` 有界轮询（默认 notify-only；`--stop-on-stuck` 只停止
+  heartbeat.session_id 匹配的 background agent）。1.3.3 起 watch 输出
+  `classification`（terminal/timeout/status_changed/stuck/stale-heartbeat/
+  done-without-submit），**非终态不 exit 0**，`--until-terminal`/
+  `--until-stage` 等到真正终态，`rework` 退出码 3（`--legacy-exit-codes`
+  仅一版兼容）；派发卡字段 `terminal_states`/`watch_until`/
+  `watch_incomplete_action`/`watch_command`/`watch_log`/`watch_pid` 见
+  `templates/DISPATCH-CARD.md`。
 - P4/P5 轻量派发：单子项目 IT 可用 `spec_package: null` + `--spec-lite`
   （scope/interfaces/acceptance/dependencies）；P2/P3 仍必须 accepted SP。
-- 中/高风险：worker2 独立 review，之后 manager 验收；高风险不能降级为 manager 自审或 `--no-review`。
+- 中/高风险：默认仍不机械建 review 任务（`single` = worker 自验 + manager 验收）；
+  需要独立评审时用 `--pipeline implement-review`（或 `--review-mode independent`）
+  在链内评审，或显式建独立 review 卡；高风险不能降级为 manager 自审。
+  `--legacy-separate-review` 仅一版恢复旧“按默认 review mode 自动建卡”行为。
 - 评审结论从 `review-handoff.md` / `review.md` 读取；manager 不能用 `--verdict` 覆盖相反结论。
 - 评审不通过：`review-handoff.md` 用“人话”列出原因/风险/影响/期望与必须整改项；
   实现 worker 直接 `mf task rework <id>` 返工（CHG-0004，不经 manager 范围裁决），返工后复审。

@@ -589,6 +589,23 @@ def reset_anchor(
     return {"root": str(root), "session_id": sid, "removed": removed}
 
 
+def identity_status(view: dict[str, Any] | None) -> str:
+    """项目身份完整度：complete|pending|invalid|unknown（ROLE-R03/R07）。
+
+    R3-P4-T054：``mf role --json`` 显式暴露身份状态；pending 表示 bootstrap
+    maintainer 尚未回填，安装/doctor 需 warning 且不得渲染生产职责。
+    """
+    if not view or not view.get("project_id"):
+        return "unknown"
+    project_id = str(view.get("project_id"))
+    project_kind = str(view.get("project_kind") or "")
+    if project_id == identity.PENDING or project_kind == identity.PENDING:
+        return "pending"
+    if project_kind not in identity.PROJECT_KINDS:
+        return "invalid"
+    return "complete"
+
+
 def _anchor_identity(anchor: dict[str, Any]) -> dict[str, Any] | None:
     """锚点身份：优先书写字段；旧锚点缺字段时按 project_id/角色推导。
 
@@ -693,6 +710,7 @@ def describe(start: Path) -> dict[str, Any]:
         "project_id": (project_identity or {}).get("project_id"),
         "project_kind": (project_identity or {}).get("project_kind"),
         "install_scope": (project_identity or {}).get("install_scope"),
+        "identity_status": identity_status(project_identity),
         "delivery": delivery_value,
         "identity_source": (project_identity or {}).get("source"),
         "warnings": identity.identity_warnings(project_identity),

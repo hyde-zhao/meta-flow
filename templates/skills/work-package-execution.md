@@ -18,7 +18,7 @@ budget: 任务包 budget
 ## 步骤
 
 1. `mf work show <wp>` 读上下文/任务/验收；`mf task prompt <id>` 确认责任（有任务卡时）。
-2. `mf work start <wp>` / `mf task start <id>` 取得范围；只写 allowed_paths；确认任务显示的 roadmap/version/branch；start 后 `mf task heartbeat <id> --state working --step "开始 <步骤>"`。
+2. `mf work start <wp>` / `mf task start <id>` 取得范围；任务卡有 `pipeline` 时先 `mf task show <id> --stages` 看阶段表、`--packet --stage <Sx>` 读阶段包，按当前阶段 `mf task start/submit`（阶段 lease/allowed_paths 独立）；只写 allowed_paths；确认任务显示的 roadmap/version/branch；start 后 `mf task heartbeat <id> --state working --step "开始 <步骤>"`。
 3. 按 IT 引用实施：P3/P4/P5 的 IT 核对 `spec_package`（accepted SP）；P4/P5 轻量 IT 使用任务内 spec-lite（范围/接口/验收/依赖）；release task 只做发布，不夹带功能源码。
 4. 按验收实现；先写负例/边界，再做最小实现切片。
 5. 自验 L1（targeted → compatibility → full）；pytest 默认 `-q` + 摘要/尾部，全量日志写 evidence，只回传退出码/关键行/证据路径；需要独立验证时说明场景。
@@ -31,6 +31,7 @@ budget: 任务包 budget
 - 空阶段不得建任务；未 accepted SP 不得实施；不跨子项目/其他 R；不自验收；不声称 L2/L3 通过。
 - 发布/关闭证据由 release task/P6 负责，IT 不代替发布门。
 - 一个会话只执行一个任务；提交/阻塞后结束会话；`/clear` 不构成独立评审会话。
+- pipeline 的 review/verify 阶段只读，必须与实现/设计阶段不同 session/owner；评审提交必须在本轮 start 后更新 review.md/review-handoff.md（多轮/多阶段模板）。
 
 ## 失败/升级
 

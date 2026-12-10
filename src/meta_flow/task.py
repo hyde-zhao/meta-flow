@@ -83,6 +83,638 @@ def _default_owner_for(kind: str) -> str:
     return "worker"
 
 
+# ---------------------------------------------------------------------------
+# 任务链（pipeline）与阶段执行单元（R3-P4-T050 / DP-R3-P4-1.3.3 §C）
+#
+# 链 = 验收/用户可见单位（仍是单个任务 ID）；阶段 = session/lease/
+# allowed_paths/证据单位。`pipeline` 可选：缺失 = single（旧行为不变）。
+# 阶段 gate 不是新 acceptance；任务 acceptance 唯一。
+# ---------------------------------------------------------------------------
+PIPELINE_STAGE_STATUSES = (
+    "planned",
+    "ready",
+    "in_progress",
+    "submitted",
+    "passed",
+    "failed",
+    "blocked",
+    "skipped",
+)
+PIPELINE_STAGE_KINDS = (
+    "implement",
+    "fix",
+    "design",
+    "review",
+    "verify",
+    "prepare",
+    "publish",
+    "smoke",
+    "final-review",
+)
+# review/verify/final-review 阶段只读实现产物（写路径仅流程文件），
+# 阶段并集不放行。
+PIPELINE_READONLY_KINDS = frozenset({"review", "verify", "final-review"})
+PIPELINE_IMPLEMENT_KINDS = frozenset({"implement", "fix", "design"})
+PIPELINE_STAGE_EXECUTORS = {
+    "implement": "worker",
+    "fix": "worker",
+    "design": "designer",
+    "review": "worker",
+    "verify": "worker",
+    "prepare": "worker",
+    "publish": "maintainer",
+    "smoke": "worker",
+    "final-review": "manager",
+}
+# M4：阶段 kind → 允许的 executor_role。防止自定义阶段把 design 配给
+# worker、把 publish 配给非 maintainer，破坏角色/发布职责分离。
+PIPELINE_STAGE_EXECUTOR_ALLOWED: dict[str, frozenset[str]] = {
+    "implement": frozenset({"worker"}),
+    "fix": frozenset({"worker"}),
+    "design": frozenset({"designer"}),
+    "review": frozenset({"worker", "manager"}),
+    "verify": frozenset({"worker", "manager"}),
+    "prepare": frozenset({"worker"}),
+    "publish": frozenset({"maintainer"}),
+    "smoke": frozenset({"worker"}),
+    "final-review": frozenset({"manager"}),
+}
+# 任务链模板（R3-P4-T056 / DP-R3-P4-1.3.3 §C.5–C.8）：阶段 = session/lease/
+# allowed_paths/证据单位；阶段 gate 只是执行门，不是新的任务 acceptance。
+# 默认 single（不建链、不机械建 review）；显式 --pipeline 选择以下模板。
+# legacy 一版兼容：--legacy-separate-review 恢复旧行为（中高风险自动建独立
+# review 任务），回滚方式见 docs/PIPELINE-1.3.3.md。
+PIPELINE_TEMPLATE_NAMES = (
+    "single",
+    "implement-review",
+    "fix-verify",
+    "design-review",
+    "release",
+)
+PIPELINE_TEMPLATES: dict[str, list[dict[str, Any]]] = {
+    "implement-review": [
+        {
+            "id": "S1",
+            "kind": "implement",
+            "gate": {
+                "criteria": ["实现与自验 L1 完成", "dev-record/handoff/证据齐全"],
+                "evidence": ["dev-record.md", "handoff.md", "evidence/diff.patch"],
+            },
+        },
+        {
+            "id": "S2",
+            "kind": "review",
+            "review_scope": "task",
+            "gate": {
+                "criteria": ["评审结论 PASS|PASS_WITH_RISK", "本轮 review 文件已更新"],
+                "evidence": ["review.md", "review-handoff.md"],
+            },
+        },
+    ],
+    "fix-verify": [
+        {
+            "id": "S1",
+            "kind": "fix",
+            "gate": {
+                "criteria": ["根因/修复/回归证据齐全"],
+                "evidence": ["dev-record.md", "handoff.md", "evidence/diff.patch"],
+            },
+        },
+        {
+            "id": "S2",
+            "kind": "verify",
+            "review_scope": "task",
+            "gate": {
+                "criteria": ["独立验证结论 PASS|PASS_WITH_RISK", "验证者非实现者"],
+                "evidence": ["review.md", "review-handoff.md"],
+            },
+        },
+    ],
+    "design-review": [
+        {
+            "id": "S1",
+            "kind": "design",
+            "gate": {
+                "criteria": ["设计包/SPEC/映射产出完整"],
+                "evidence": ["dev-record.md", "handoff.md", "specs/"],
+            },
+        },
+        {
+            "id": "S2",
+            "kind": "review",
+            "executor_role": "manager",
+            "review_scope": "task",
+            "gate": {
+                "criteria": [
+                    "manager 设计评审（必须与设计阶段不同会话，禁止自审）",
+                    "结论 PASS|PASS_WITH_RISK",
+                ],
+                "evidence": ["review.md", "review-handoff.md"],
+            },
+        },
+    ],
+    "release": [
+        {
+            "id": "S1",
+            "kind": "prepare",
+            "gate": {
+                "criteria": ["release task 步骤表/版本/发布说明准备完成"],
+                "evidence": ["dev-record.md", "handoff.md"],
+            },
+        },
+        {
+            "id": "S2",
+            "kind": "review",
+            "executor_role": "manager",
+            "review_scope": "task",
+            "gate": {
+                "criteria": ["发布评审结论 PASS|PASS_WITH_RISK", "用户发布授权记录"],
+                "evidence": ["review.md", "review-handoff.md"],
+            },
+        },
+        {
+            "id": "S3",
+            "kind": "publish",
+            "gate": {
+                "criteria": ["freeze/smoke/tag/push 完成", "只推当前分支"],
+                "evidence": ["RELEASE manifest", "smoke log"],
+            },
+        },
+        {
+            "id": "S4",
+            "kind": "smoke",
+            "gate": {
+                "criteria": ["安装/升级 smoke 通过"],
+                "evidence": ["evidence/smoke.log"],
+            },
+        },
+        {
+            "id": "S5",
+            "kind": "final-review",
+            "gate": {
+                "criteria": ["manager 终审通过", "发布≠关闭（P6 关闭）"],
+                "evidence": ["review.md", "review-handoff.md"],
+            },
+        },
+    ],
+}
+
+
+def _pipeline_of(data: dict[str, Any]) -> dict[str, Any] | None:
+    """读取 TASK.yaml pipeline；缺失 = single；存在但非法 fail-closed。"""
+    raw = data.get("pipeline")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise TaskError("pipeline 必须是映射（旧任务无此字段视为 single）")
+    stages = raw.get("stages")
+    if not isinstance(stages, list) or not stages:
+        raise TaskError("pipeline.stages 必须是非空列表")
+    return raw
+
+
+def _pipeline_stages(pipeline: dict[str, Any]) -> list[dict[str, Any]]:
+    return [item for item in pipeline.get("stages") or [] if isinstance(item, dict)]
+
+
+def _stage_by_id(pipeline: dict[str, Any], stage_id: Any) -> dict[str, Any] | None:
+    text = str(stage_id or "")
+    for stage in _pipeline_stages(pipeline):
+        if str(stage.get("id") or "") == text:
+            return stage
+    return None
+
+
+def _current_stage(pipeline: dict[str, Any]) -> dict[str, Any] | None:
+    stage = _stage_by_id(pipeline, pipeline.get("current_stage"))
+    if stage is not None:
+        return stage
+    stages = _pipeline_stages(pipeline)
+    return stages[0] if stages else None
+
+
+def _stage_executor(stage: dict[str, Any]) -> str:
+    kind = str(stage.get("kind") or "")
+    return str(
+        stage.get("executor_role")
+        or stage.get("owner_role")
+        or PIPELINE_STAGE_EXECUTORS.get(kind)
+        or "worker"
+    )
+
+
+def _stage_readonly(stage: dict[str, Any]) -> bool:
+    return str(stage.get("kind") or "") in PIPELINE_READONLY_KINDS
+
+
+def _stage_allowed_paths(stage: dict[str, Any]) -> list[str]:
+    return [str(item) for item in stage.get("allowed_paths") or [] if str(item)]
+
+
+def _stage_review_scope(stage: dict[str, Any]) -> list[str]:
+    return [str(item) for item in stage.get("review_scope") or [] if str(item)]
+
+
+def _stage_before(pipeline: dict[str, Any], stage: dict[str, Any]) -> list[dict[str, Any]]:
+    """返回阶段之前的阶段列表（顺序推进语义）。"""
+    items: list[dict[str, Any]] = []
+    for item in _pipeline_stages(pipeline):
+        if str(item.get("id")) == str(stage.get("id")):
+            break
+        items.append(item)
+    return items
+
+
+def _stage_after(pipeline: dict[str, Any], stage: dict[str, Any]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    seen = False
+    for item in _pipeline_stages(pipeline):
+        if seen:
+            items.append(item)
+        if str(item.get("id")) == str(stage.get("id")):
+            seen = True
+    return items
+
+
+def _pipeline_previous_paths(
+    pipeline: dict[str, Any], stage: dict[str, Any]
+) -> list[str]:
+    """阶段之前的已执行阶段 allowed_paths（review/verify 只读实现产物）。"""
+    paths: list[str] = []
+    for item in _stage_before(pipeline, stage):
+        paths.extend(_stage_allowed_paths(item))
+    return list(dict.fromkeys(paths))
+
+
+def _stage_scope_paths(
+    pipeline: dict[str, Any], stage: dict[str, Any]
+) -> list[str]:
+    """阶段可读范围：本阶段 review_scope + 之前实现阶段 allowed_paths。"""
+    paths = _stage_review_scope(stage)
+    if _stage_readonly(stage):
+        paths.extend(_pipeline_previous_paths(pipeline, stage))
+    return list(dict.fromkeys(item for item in paths if item))
+
+
+def _pipeline_sequence_errors(data: dict[str, Any]) -> list[str]:
+    """阶段 schema/顺序/current_stage 一致性（validate/start/accept 共用）。"""
+    pipeline = _pipeline_of(data)
+    if pipeline is None:
+        return []
+    stages = _pipeline_stages(pipeline)
+    errors: list[str] = []
+    if not stages:
+        return ["pipeline.stages 为空"]
+    ids: list[str] = []
+    for item in stages:
+        stage_id = str(item.get("id") or "").strip()
+        if not stage_id:
+            errors.append("pipeline.stages 条目缺少 id")
+            continue
+        if stage_id in ids:
+            errors.append(f"pipeline.stages id 重复: {stage_id}")
+        ids.append(stage_id)
+        if re.fullmatch(r"S\d+", stage_id) is None:
+            errors.append(f"阶段 id 必须形如 S1: {stage_id}")
+        kind = str(item.get("kind") or "")
+        if kind not in PIPELINE_STAGE_KINDS:
+            errors.append(f"阶段 {stage_id} kind 非法: {kind}")
+        status = str(item.get("status") or "")
+        if status not in PIPELINE_STAGE_STATUSES:
+            errors.append(f"阶段 {stage_id} status 非法: {status}")
+        executor = _stage_executor(item)
+        if executor not in roles.ROLE_NAMES:
+            errors.append(f"阶段 {stage_id} executor_role 非法: {executor}")
+        allowed_executors = PIPELINE_STAGE_EXECUTOR_ALLOWED.get(kind)
+        if allowed_executors and executor not in allowed_executors:
+            errors.append(
+                f"阶段 {stage_id} kind={kind} 的 executor_role 必须为 "
+                f"{'/'.join(sorted(allowed_executors))}: {executor}"
+            )
+        if _stage_readonly(item) and _stage_allowed_paths(item):
+            errors.append(f"review/verify 阶段 {stage_id} allowed_paths 必须为空（只读）")
+    if not ids:
+        return errors
+    current_id = str(pipeline.get("current_stage") or "")
+    if current_id not in ids:
+        errors.append(f"pipeline.current_stage={current_id!r} 不在 stages 中")
+    else:
+        current_index = ids.index(current_id)
+        for index, item in enumerate(stages):
+            status = str(item.get("status") or "")
+            if index < current_index and status not in {"passed", "skipped"}:
+                errors.append(
+                    f"阶段 {ids[index]} 在 current_stage {current_id} 之前但 "
+                    f"status={status}（应为 passed/skipped）"
+                )
+            if index == current_index and status not in {
+                "planned",
+                "ready",
+                "in_progress",
+                "submitted",
+                "blocked",
+                "failed",
+            }:
+                errors.append(f"当前阶段 {ids[index]} status={status} 非法")
+            if index > current_index and status not in {
+                "planned",
+                "ready",
+                "skipped",
+                "failed",
+                "blocked",
+            }:
+                errors.append(
+                    f"阶段 {ids[index]} 在 current_stage 之后但 status={status}"
+                    "（应为 planned/ready/skipped；failed/blocked 视为回退痕迹）"
+                )
+    active = [
+        item
+        for item in stages
+        if str(item.get("status") or "") in {"in_progress", "submitted"}
+    ]
+    if len(active) > 1:
+        errors.append(
+            "pipeline 同时存在多个 in_progress/submitted 阶段: "
+            + ", ".join(str(item.get("id")) for item in active)
+        )
+    return errors
+
+
+def _pipeline_scope_errors(data: dict[str, Any]) -> list[str]:
+    """INV-1：阶段不得扩大任务 allowed_paths/security。"""
+    pipeline = _pipeline_of(data)
+    if pipeline is None:
+        return []
+    task_allowed = [str(item) for item in data.get("allowed_paths") or [] if str(item)]
+    errors: list[str] = []
+    for stage in _pipeline_stages(pipeline):
+        stage_id = stage.get("id")
+        paths = _stage_allowed_paths(stage)
+        if _stage_readonly(stage):
+            if paths:
+                errors.append(f"阶段 {stage_id} 只读但声明 allowed_paths")
+            continue
+        if not paths and task_allowed:
+            # 空阶段路径不扩大任何写权限（阶段只能写空集）。
+            continue
+        for path in paths:
+            if task_allowed and _matches(path, task_allowed):
+                continue
+            errors.append(
+                f"阶段 {stage_id} allowed_paths={path} 超出任务 allowed_paths"
+            )
+            break
+    return errors
+
+
+def _pipeline_errors(data: dict[str, Any]) -> list[str]:
+    errors = _pipeline_sequence_errors(data)
+    if errors:
+        return errors
+    return _pipeline_scope_errors(data)
+
+
+def _build_pipeline(
+    template: str,
+    *,
+    task_allowed: list[str],
+    kind: str,
+) -> dict[str, Any] | None:
+    """按内置模板生成阶段结构（single/None 返回 None；gate 为执行门）。"""
+    name = str(template or "single").strip() or "single"
+    if name == "single":
+        return None
+    definitions = PIPELINE_TEMPLATES.get(name)
+    if definitions is None:
+        raise TaskError(
+            f"未知 pipeline 模板 {name!r}；可选: "
+            + ", ".join(PIPELINE_TEMPLATE_NAMES)
+        )
+    if not definitions:
+        return None
+    stages: list[dict[str, Any]] = []
+    for index, spec in enumerate(definitions):
+        stage_kind = str(spec["kind"])
+        executor = str(
+            spec.get("executor_role")
+            or PIPELINE_STAGE_EXECUTORS.get(stage_kind)
+            or "worker"
+        )
+        readonly = stage_kind in PIPELINE_READONLY_KINDS
+        allowed = [] if readonly else list(task_allowed)
+        if stage_kind == "design" and "executor_role" not in spec:
+            executor = "designer"
+        gate_def = spec.get("gate") if isinstance(spec.get("gate"), dict) else {}
+        stage: dict[str, Any] = {
+            "id": str(spec["id"]),
+            "kind": stage_kind,
+            "owner_role": executor,
+            "executor_role": executor,
+            "status": "ready" if index == 0 else "planned",
+            "allowed_paths": allowed,
+            "review_scope": (
+                list(task_allowed)
+                if stage_kind in {"review", "verify"} and spec.get("review_scope") == "task"
+                else []
+            ),
+            "gate": {
+                "criteria": [str(item) for item in gate_def.get("criteria") or []],
+                "evidence": [str(item) for item in gate_def.get("evidence") or []],
+            },
+            "lease": None,
+            "evidence": [],
+            "verdict": None,
+            "round": 0,
+        }
+        stages.append(stage)
+    return {
+        "template": name,
+        "current_stage": stages[0]["id"],
+        "stages": stages,
+        "rounds": [],
+    }
+
+
+def _stage_actor_allowed(task_id: str, data: dict[str, Any], stage: dict[str, Any]) -> None:
+    """阶段执行者角色校验：review/verify 归 worker，设计评审 manager，
+    publish 归 maintainer；任何角色不得冒充其他执行者。"""
+    role = _actor_role()
+    executor = _stage_executor(stage)
+    if role == "maintainer":
+        return
+    if role == "manager":
+        if executor != "manager":
+            raise TaskError(
+                f"任务 {task_id} 阶段 {stage.get('id')} 的执行者是 {executor}；"
+                "manager 只能执行阶段 executor_role=manager 的评审/验证/决策",
+                3,
+            )
+        return
+    if executor == "manager":
+        raise TaskError(
+            f"任务 {task_id} 阶段 {stage.get('id')} 由 manager 执行；"
+            f"{role} 不得冒充 manager 评审/验收",
+            3,
+        )
+    if executor == "designer" and role != "designer":
+        raise TaskError(
+            f"阶段 {stage.get('id')} 执行者是 designer；{role} 不得冒充 designer",
+            3,
+        )
+    if role == "designer" and executor != "designer":
+        raise TaskError(
+            f"阶段 {stage.get('id')} 执行者是 {executor}；designer 只能执行 design 阶段",
+            3,
+        )
+    if executor == "maintainer":
+        raise TaskError(
+            f"任务 {task_id} 阶段 {stage.get('id')} 由 maintainer 执行"
+            "（publish/发布职责）；"
+            f"{role} 不得冒充 maintainer，发布阶段必须在 maintainer 会话执行",
+            3,
+        )
+    if role != executor:
+        raise TaskError(
+            f"任务 {task_id} 阶段 {stage.get('id')} 执行者是 {executor}；"
+            f"{role} 不得冒充 {executor} 执行阶段",
+            3,
+        )
+
+
+def _stage_identity(task: dict[str, Any], stage: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "reviewer_role": _stage_executor(stage),
+        "owner": str(os.environ.get("MF_WORKER_ID") or "").strip() or None,
+        "session_id": roles.current_session_id(),
+        "implemented_by": task.get("implemented_by"),
+        "implemented_session_id": task.get("implemented_session_id"),
+        "checked_at": _now(),
+    }
+
+
+def _stage_independence_errors(
+    task: dict[str, Any],
+    stage: dict[str, Any],
+    *,
+    owner: str | None = None,
+) -> list[str]:
+    """INV-2：review/verify 阶段必须非实现者、不同会话；身份缺失 fail-closed。
+
+    R3-P4-T056（T051 R4）：design-review 模板允许 manager 做设计评审，但
+    manager 不得与前置设计/实现阶段同一会话或同一 owner（禁止自审）；
+    即 manager 评审也必须与设计/实现者会话分离。
+    """
+    if not _stage_readonly(stage):
+        return []
+    if _stage_executor(stage) == "manager":
+        # 设计文档/规格评审由 manager 执行（ROLE-R13），不套用 worker 实现者
+        # 规则；但必须与前置实现/设计阶段不同会话（禁止 manager 自审）。
+        pipeline = (
+            task.get("pipeline") if isinstance(task.get("pipeline"), dict) else None
+        )
+        if pipeline is None:
+            return []
+        errors: list[str] = []
+        session_id = roles.current_session_id()
+        identity_owner = str(owner or os.environ.get("MF_WORKER_ID") or "").strip()
+        for item in _stage_before(pipeline, stage):
+            if str(item.get("kind") or "") not in PIPELINE_IMPLEMENT_KINDS:
+                continue
+            previous_session, previous_owner = _stage_identity_session(item)
+            if session_id and previous_session and session_id == previous_session:
+                errors.append(
+                    f"manager 评审阶段 {stage.get('id')} 与前置阶段 "
+                    f"{item.get('id')}（{item.get('kind')}）是同一会话；"
+                    "设计评审禁止自审（/clear 不改变 session_id），"
+                    "请在独立 manager 会话评审"
+                )
+            if identity_owner and previous_owner and identity_owner == previous_owner:
+                errors.append(
+                    f"manager 评审阶段 {stage.get('id')} 与前置阶段 "
+                    f"{item.get('id')}（{item.get('kind')}）的 owner 相同"
+                    f"（{identity_owner}）；设计评审禁止自审"
+                )
+        return errors
+    errors: list[str] = []
+    identity_owner = str(owner or os.environ.get("MF_WORKER_ID") or "").strip()
+    session_id = roles.current_session_id()
+    implemented_by = str(task.get("implemented_by") or "").strip()
+    implemented_session = str(task.get("implemented_session_id") or "").strip()
+    if not implemented_by and not implemented_session:
+        errors.append(
+            "被评审任务缺少实现者身份（implemented_session_id/implemented_by 缺失）；"
+            "评审阶段 start 拒绝（fail-closed）：先由实现阶段提交并记录实现者"
+        )
+    if implemented_by and identity_owner and identity_owner == implemented_by:
+        errors.append(f"评审者 {identity_owner} 是实现者，不能自评审")
+    if implemented_session:
+        if not session_id:
+            errors.append(
+                "被评审任务记录了实现会话，但评审阶段缺少 session_id（fail-closed）："
+                "请在独立会话运行，或由宿主提供 CLAUDE_CODE_SESSION_ID"
+            )
+        elif session_id == implemented_session:
+            errors.append(
+                "评审者与实现者是同一会话（/clear 不改变 session_id），不算独立"
+            )
+    return errors
+
+
+def _stage_identity_session(
+    stage: dict[str, Any],
+) -> tuple[str, str]:
+    """阶段身份 (session_id, owner)：review/verify 认 independence，
+    其他阶段认阶段 lease；缺失返回空串由调用方 fail-closed。"""
+    if _stage_readonly(stage):
+        identity = stage.get("independence")
+        identity = identity if isinstance(identity, dict) else {}
+        owner = identity.get("reviewer_owner") or identity.get("owner") or ""
+        return str(identity.get("session_id") or "").strip(), str(owner).strip()
+    lease = stage.get("lease")
+    lease = lease if isinstance(lease, dict) else {}
+    owner = lease.get("actor_id") or lease.get("owner") or ""
+    return str(lease.get("session_id") or "").strip(), str(owner).strip()
+
+
+def _stage_identity_errors(
+    task_id: str,
+    stage: dict[str, Any],
+    *,
+    actor: str | None,
+    session_id: str | None,
+    action: str,
+) -> list[str]:
+    """M2：阶段命令与阶段身份绑定；session/owner 缺失或不一致 fail-closed。
+
+    review/verify 阶段只认 start 时记录的 independence（评审会话/owner）；
+    实现等其他阶段只认阶段 lease（start 会话）。/clear 不改 session_id，
+    实现者或其他 worker 会话无法代提交/代撤回/接管评审阶段。
+    """
+    expected_session, expected_owner = _stage_identity_session(stage)
+    stage_id = stage.get("id")
+    errors: list[str] = []
+    if not expected_session:
+        errors.append(
+            f"阶段 {stage_id} 缺少阶段身份 session（fail-closed）："
+            "必须由阶段执行者在 start 的会话内操作；lease 过期请 mf task release "
+            "后重新 start"
+        )
+    actual_session = str(session_id or "").strip()
+    if not actual_session:
+        errors.append(f"阶段 {stage_id} {action} 缺少当前 session_id（fail-closed）")
+    elif expected_session and actual_session != expected_session:
+        errors.append(
+            f"阶段 {stage_id} 由会话 {expected_session} 启动；"
+            f"当前会话 {actual_session} 不得{action}"
+        )
+    actual_owner = str(actor or "").strip()
+    if expected_owner and actual_owner and actual_owner != expected_owner:
+        errors.append(
+            f"阶段 {stage_id} 由 {expected_owner} 启动；{actual_owner} 不得{action}"
+        )
+    return errors
+
+
 class TaskError(Exception):
     """任务操作失败。"""
 
@@ -916,8 +1548,14 @@ def create_task(
     verify: str | None = None,
     release_version: str | None = None,
     release_steps: list[dict[str, Any]] | None = None,
+    pipeline: str | None = None,
+    legacy_separate_review: bool = False,
 ) -> dict[str, Any]:
-    """创建任务卡；中高风险自动创建独立 review 任务。"""
+    """创建任务卡；默认 single 且不机械自动建 review（R3-P4-T056）。
+
+    review 任务只在显式 `--review-mode independent|user` 或一版兼容开关
+    `--legacy-separate-review` 下创建（旧行为）；pipeline 链由阶段承载评审。
+    """
     contract = resolve_contract(project)
     state = load_current_state(contract)
     roadmap = str(state.get("roadmap") or "R1")
@@ -952,6 +1590,10 @@ def create_task(
         raise TaskError(f"risk 只能是 {'|'.join(RISKS)}")
 
     default_mode = "manager" if kind == "decision" else DEFAULT_REVIEW[risk]
+    explicit_review_mode = review_mode is not None or (
+        isinstance(data.get("review"), dict)
+        and bool((data.get("review") or {}).get("mode"))
+    )
     mode = review_mode or (data.get("review") or {}).get("mode") or default_mode
     if mode not in {"manager", "independent", "user"}:
         raise TaskError("review.mode 只能是 manager|independent|user")
@@ -1024,6 +1666,34 @@ def create_task(
     )
     if not isinstance(release_steps_value, list):
         raise TaskError("release_steps 必须是列表")
+
+    # R3-P4-T050：任务链（pipeline）可选；默认 single 行为不变。
+    pipeline_data: dict[str, Any] | None = None
+    raw_pipeline = data.get("pipeline")
+    if pipeline is not None and str(pipeline).strip() not in {"", "single"}:
+        pipeline_data = _build_pipeline(
+            str(pipeline),
+            task_allowed=[str(item) for item in allowed or []],
+            kind=kind,
+        )
+    elif isinstance(raw_pipeline, dict):
+        pipeline_data = dict(raw_pipeline)
+    elif raw_pipeline is not None:
+        raise TaskError("pipeline 必须是映射或 single")
+    if pipeline_data is not None:
+        if kind == "review":
+            raise TaskError(
+                "review task 不使用 pipeline；请用 --pipeline implement-review/fix-verify"
+                " 或单任务 kind=implement + --review-mode"
+            )
+        pipeline_errors = _pipeline_errors(
+            {
+                "allowed_paths": [str(item) for item in allowed or []],
+                "pipeline": pipeline_data,
+            }
+        )
+        if pipeline_errors:
+            raise TaskError("pipeline 不完整: " + "；".join(pipeline_errors))
 
     # T033 A2：任务必须绑定子项目作用域；旧任务缺 scope 时按 single_subproject 兼容。
     raw_scope = data.get("scope")
@@ -1203,6 +1873,8 @@ def create_task(
     task["security"] = security_data
     task["owner_role"] = requested_owner
     task["executor_role"] = requested_executor
+    if pipeline_data is not None:
+        task["pipeline"] = pipeline_data
     if owner_confirmation is not None:
         task["owner_confirmation"] = owner_confirmation
     # WIDP（CHG-0013/DP-R2-01 §8.6）：IT 必须引用 accepted SP；未 accepted 拒绝派发。
@@ -1237,7 +1909,20 @@ def create_task(
         )
 
     review_id = None
-    if kind != "review" and with_review and mode in {"independent", "user"}:
+    # R3-P4-T056：默认不再机械自动建 review 任务。
+    # - 显式 --review-mode independent|user：按请求创建独立评审卡；
+    # - --legacy-separate-review：一版兼容旧行为（默认模式=independent/user 时建卡）；
+    # - pipeline 任务由 S2 review/verify 阶段承载，不另建 review 卡。
+    separate_review = bool(
+        kind != "review"
+        and with_review
+        and pipeline_data is None
+        and (
+            legacy_separate_review
+            or (explicit_review_mode and mode in {"independent", "user"})
+        )
+    )
+    if separate_review:
         review_num = num + 1
         review_id = f"{roadmap}-{phase}-T{review_num:03d}"
         review_bundle = _bundle(contract, review_id)
@@ -1279,6 +1964,12 @@ def create_task(
         _save(_task_path(contract, review_id), review_task)
         task["reviewed_by_task"] = review_id
 
+    # 审计/回滚：记录是否创建独立 review 卡与一版兼容开关状态。
+    review_meta = task.get("review") if isinstance(task.get("review"), dict) else {}
+    review_meta["separate"] = review_id is not None
+    review_meta["legacy_separate_review"] = bool(legacy_separate_review)
+    task["review"] = review_meta
+
     _save(_task_path(contract, task_id), task)
     ledger_append(
         contract,
@@ -1295,6 +1986,9 @@ def create_task(
             "executor_role": requested_executor,
             "spec_package": spec_package_value,
             "spec_lite": bool(spec_lite_value),
+            "review_mode": mode,
+            "separate_review": review_id is not None,
+            "legacy_separate_review": bool(legacy_separate_review),
         },
     )
     if spec_warnings:
@@ -1305,6 +1999,25 @@ def create_task(
                 "task": task_id,
                 "spec_package": spec_package_value,
                 "warnings": spec_warnings,
+            },
+        )
+    if pipeline_data is not None:
+        ledger_append(
+            contract,
+            {
+                "event": "pipeline.created",
+                "task": task_id,
+                "template": pipeline_data.get("template"),
+                "stages": [
+                    {
+                        "id": item.get("id"),
+                        "kind": item.get("kind"),
+                        "status": item.get("status"),
+                    }
+                    for item in _pipeline_stages(pipeline_data)
+                ],
+                "from": None,
+                "to": "ready",
             },
         )
     if owner_confirmation is not None:
@@ -1352,6 +2065,12 @@ def validate_task(project: str | Path, task_id: str) -> dict[str, Any]:
     # MFP-0123：fix/implement 任务就绪门禁（draft 草稿只警告，不阻断）。
     readiness_messages = task_readiness_errors(contract, data)
     inputs_warnings = task_inputs_warnings(contract, data)
+    # R3-P4-T050：pipeline 阶段 schema/顺序/INV-1 校验；旧任务无 pipeline 不报错。
+    pipeline_messages: list[str] = []
+    try:
+        pipeline_messages = _pipeline_errors(data)
+    except TaskError as exc:
+        pipeline_messages = [str(exc)]
     owner = data.get("owner_role")
     executor = data.get("executor_role")
     mapping: list[str] = []
@@ -1387,7 +2106,7 @@ def validate_task(project: str | Path, task_id: str) -> dict[str, Any]:
                     f"（目标 kind={target.get('kind')}），当前 owner_role={owner}, "
                     f"executor_role={executor}；不得生成无人可执行的评审卡"
                 )
-    for message in scope_messages + security_messages + mapping:
+    for message in scope_messages + security_messages + mapping + pipeline_messages:
         (errors if active else warnings).append(message)
     if readiness_messages:
         if active and data.get("status") != "draft":
@@ -1517,6 +2236,29 @@ def summary_text(data: dict[str, Any], contract: str | Path | None = None) -> st
     )
     if branch_state["observed"] or branch_state["detached"]:
         branch_line += f"（当前 {branch_state['observed'] or 'detached'}）"
+    pipeline_data = (
+        data.get("pipeline") if isinstance(data.get("pipeline"), dict) else None
+    )
+    pipeline_lines: list[str] = []
+    if pipeline_data is not None:
+        stages_text = ", ".join(
+            f"{item.get('id')}:{item.get('status')}"
+            for item in pipeline_data.get("stages") or []
+            if isinstance(item, dict)
+        )
+        pipeline_lines.append(
+            f"pipeline: {pipeline_data.get('template') or '-'} "
+            f"current={pipeline_data.get('current_stage') or '-'} stages={stages_text}"
+        )
+        current_stage = _current_stage(pipeline_data)
+        if current_stage is not None:
+            pipeline_lines.append(
+                f"stage: {current_stage.get('id')} "
+                f"kind={current_stage.get('kind')} "
+                f"executor={_stage_executor(current_stage)} "
+                f"round={current_stage.get('round') or 0} "
+                f"status={current_stage.get('status')}"
+            )
     return "\n".join(
         [
             f"任务: {data.get('id')} [{data.get('status')}] kind={data.get('kind')} risk={risk}",
@@ -1546,6 +2288,7 @@ def summary_text(data: dict[str, Any], contract: str | Path | None = None) -> st
                 if acceptance
                 else ""
             ),
+            *pipeline_lines,
             f"关联: review={data.get('reviewed_by_task') or '-'} "
             f"fixes={', '.join(str(item) for item in data.get('fixes') or []) or '-'}",
         ]
@@ -1695,6 +2438,1016 @@ def _review_independence_errors(
     return errors
 
 
+def _pipeline_stage_snapshot(stage: dict[str, Any] | None) -> dict[str, Any] | None:
+    if stage is None:
+        return None
+    return {
+        "id": stage.get("id"),
+        "kind": stage.get("kind"),
+        "status": stage.get("status"),
+        "round": stage.get("round"),
+        "verdict": stage.get("verdict"),
+    }
+
+
+def _start_pipeline_stage(
+    project: str | Path,
+    task_id: str,
+    path: Path,
+    data: dict[str, Any],
+    *,
+    owner: str | None = None,
+) -> dict[str, Any]:
+    """启动当前阶段：顺序推进、阶段 lease、review/verify 独立性（INV-2）。"""
+    contract = resolve_contract(project)
+    pipeline = _pipeline_of(data)
+    if pipeline is None:
+        raise TaskError(f"任务 {task_id} 没有 pipeline")
+    pipeline_errors = _pipeline_errors(data)
+    if pipeline_errors:
+        raise TaskError("pipeline 校验失败，拒绝 start: " + "；".join(pipeline_errors))
+    stage = _current_stage(pipeline)
+    if stage is None:
+        raise TaskError(f"任务 {task_id} pipeline 缺少当前阶段，拒绝 start")
+    _stage_actor_allowed(task_id, data, stage)
+    _task_project_identity_guard(project, contract, action="start")
+    status = str(data.get("status") or "")
+    stage_status = str(stage.get("status") or "")
+    stage_kind = str(stage.get("kind") or "")
+    if status == "rework":
+        raise TaskError(
+            f"任务 {task_id} 处于返工状态；请用 mf task rework {task_id} 开始阶段返工"
+        )
+    if status not in {"ready", "rejected", "in_progress"}:
+        raise TaskError(f"任务 {task_id} 当前状态 {status} 不能 start 阶段")
+    lease = data.get("lease") if isinstance(data.get("lease"), dict) else {}
+    if stage_status == "in_progress":
+        if not _lease_expired(data):
+            raise TaskError(
+                f"任务 {task_id} 阶段 {stage.get('id')} 已被占用"
+                f"（lease 到 {lease.get('expires_at')}）"
+            )
+    elif stage_status not in {"planned", "ready"}:
+        raise TaskError(
+            f"阶段 {stage.get('id')} 当前状态 {stage_status} 不能 start；"
+            "阶段必须处于 ready（上一阶段已 passed）"
+        )
+    if status == "in_progress" and not _lease_expired(data):
+        if stage_status != "in_progress":
+            raise TaskError(
+                "任务卡与阶段状态不一致（任务 in_progress 但当前阶段不是 in_progress）；"
+                "先 mf task validate / mf state rebuild"
+            )
+    for item in _stage_before(pipeline, stage):
+        if str(item.get("status")) not in {"passed", "skipped"}:
+            raise TaskError(
+                f"不能跳过阶段 {item.get('id')}（status={item.get('status')}）；"
+                "阶段只能按顺序推进（fail-closed）"
+            )
+    if _stage_readonly(stage):
+        independence_errors = _stage_independence_errors(data, stage, owner=owner)
+        if independence_errors:
+            raise TaskError("；".join(independence_errors))
+    spec_start_warnings: list[str] = []
+    if stage_kind in PIPELINE_IMPLEMENT_KINDS:
+        readiness_errors = task_readiness_errors(contract, data)
+        if readiness_errors:
+            raise TaskError(
+                "任务卡未就绪，拒绝 start: "
+                + "；".join(readiness_errors)
+                + "；先 mf task validate 并补全（MFP-0123）"
+            )
+        inputs_warnings = task_inputs_warnings(contract, data)
+        if inputs_warnings:
+            raise TaskError(
+                "inputs 声明但不可读，拒绝 start: "
+                + "；".join(inputs_warnings)
+            )
+        security_errors = task_security_errors(data)
+        if security_errors:
+            raise TaskError(
+                "安全类任务缺少必要字段，拒绝 start（先 mf task validate）: "
+                + "；".join(security_errors)
+            )
+        number = widp.roadmap_number(str(data.get("roadmap") or ""))
+        spec_issues = widp.dispatch_issues(
+            contract, data, require_missing=number is not None and number >= 3
+        )
+        if spec_issues["errors"]:
+            raise TaskError(
+                "SP→IT 派发校验失败，拒绝 start: " + "；".join(spec_issues["errors"])
+            )
+        spec_start_warnings = list(spec_issues["warnings"])
+    _check_dependencies(contract, data)
+    _check_wave_conflicts(contract, data)
+    _record_task_branch(data, contract)
+    project_path = Path(project).expanduser().resolve()
+    exclude = contract if contract.is_relative_to(project_path) else None
+    if stage_kind in PIPELINE_IMPLEMENT_KINDS:
+        _save_worktree_snapshot(
+            project_path, path.parent / "evidence" / "worktree-start.json", exclude
+        )
+    executor = _stage_executor(stage)
+    lease = _new_lease(owner or executor, task_id, str(data.get("wave") or "W1"))
+    previous_task_status = status
+    previous_stage_status = stage_status
+    stage["status"] = "in_progress"
+    stage["lease"] = lease
+    stage["started_at"] = _now()
+    stage["round"] = int(stage.get("round") or 0)
+    if _stage_readonly(stage):
+        identity = _stage_identity(data, stage)
+        stage["independence"] = identity
+        stage["reviewer_owner"] = identity["owner"]
+        # T051 R2：记录本轮 review 文件基线，submit 时校验本轮已更新。
+        stage["review_baseline"] = _review_files_baseline(path.parent)
+    data["status"] = "in_progress"
+    data["next_owner"] = executor
+    data["started_at"] = _now()
+    data["lease"] = lease
+    if spec_start_warnings:
+        data["spec_package_warnings"] = spec_start_warnings
+        ledger_append(
+            contract,
+            {
+                "event": "task.spec_package.warning",
+                "task": task_id,
+                "spec_package": data.get("spec_package"),
+                "warnings": spec_start_warnings,
+            },
+        )
+    _save(path, data)
+    ledger_append(
+        contract,
+        {
+            "event": "stage.started",
+            "task": task_id,
+            "stage": stage.get("id"),
+            "kind": stage.get("kind"),
+            "round": stage.get("round"),
+            "executor_role": executor,
+            "session_id": lease.get("session_id"),
+            "lease": lease.get("expires_at"),
+            "from": previous_stage_status,
+            "to": "in_progress",
+        },
+    )
+    ledger_append(
+        contract,
+        {
+            "event": "task.start",
+            "task": task_id,
+            "stage": stage.get("id"),
+            "lease": lease.get("expires_at"),
+            "owner": lease.get("owner"),
+            "branch": data.get("branch"),
+            "base_commit": data.get("base_commit"),
+            "from": previous_task_status,
+            "to": "in_progress",
+        },
+    )
+    refresh_current(contract)
+    return data
+
+
+def _submit_pipeline_stage(
+    project: str | Path,
+    task_id: str,
+    path: Path,
+    data: dict[str, Any],
+    *,
+    handoff: str | Path | None = None,
+    dev_record: str | Path | None = None,
+    owner: str | None = None,
+    blocked: bool | None = None,
+) -> dict[str, Any]:
+    """提交当前阶段：review/verify 阶段只读并校验独立性证据；BLOCKED 转 manager。"""
+    contract = resolve_contract(project)
+    pipeline = _pipeline_of(data)
+    if pipeline is None:
+        raise TaskError(f"任务 {task_id} 没有 pipeline")
+    pipeline_errors = _pipeline_errors(data)
+    if pipeline_errors:
+        raise TaskError("pipeline 校验失败，拒绝 submit: " + "；".join(pipeline_errors))
+    stage = _current_stage(pipeline)
+    if stage is None:
+        raise TaskError(f"任务 {task_id} pipeline 缺少当前阶段")
+    _stage_actor_allowed(task_id, data, stage)
+    _task_project_identity_guard(project, contract, action="submit")
+    if str(data.get("status")) != "in_progress" or str(stage.get("status")) != "in_progress":
+        raise TaskError(
+            f"任务 {task_id} 状态 {data.get('status')} / 阶段 "
+            f"{stage.get('status')} 不能 submit；先 mf task start"
+        )
+    lease = data.get("lease") if isinstance(data.get("lease"), dict) else {}
+    if owner and lease.get("owner") and lease.get("owner") != owner:
+        raise TaskError(
+            f"任务 {task_id} lease owner={lease.get('owner')}，与提交者 {owner} 不一致"
+        )
+    actor = (
+        owner
+        or os.environ.get("MF_WORKER_ID")
+        or lease.get("actor_id")
+        or lease.get("owner")
+    )
+    identity_errors = _stage_identity_errors(
+        task_id,
+        stage,
+        actor=actor,
+        session_id=roles.current_session_id(),
+        action="submit",
+    )
+    if identity_errors:
+        raise TaskError("；".join(identity_errors))
+    project_path = Path(project).expanduser().resolve()
+    exclude = contract if contract.is_relative_to(project_path) else None
+    bundle = path.parent
+    readonly = _stage_readonly(stage)
+    stage_kind = str(stage.get("kind") or "")
+    handoff_path: Path | None = None
+    stage_verdict: str | None = None
+    if readonly:
+        for name in ("review.md", "review-handoff.md"):
+            item = bundle / name
+            if not item.is_file() or not item.read_text(encoding="utf-8").strip():
+                raise TaskError(f"评审阶段 {stage.get('id')} 缺少 {name}")
+        # T051 R2：多轮/多阶段模板必须在本轮更新评审文件，不能沿用旧轮。
+        round_errors = _review_round_errors(
+            bundle,
+            stage.get("review_baseline"),
+            label=f"阶段 {stage.get('id')} round={stage.get('round')}",
+        )
+        if round_errors:
+            raise TaskError("；".join(round_errors))
+        stage_verdict = _read_review_verdict(bundle)
+        if stage_verdict is None:
+            raise TaskError(
+                f"评审阶段 {stage.get('id')} 缺少 verdict：在 review-handoff.md 写明结论"
+            )
+        if stage_verdict == "NEEDS_REWORK":
+            _, summary_missing = _read_rework_summary(bundle)
+            if summary_missing:
+                raise TaskError(
+                    "review-handoff.md 结论 NEEDS_REWORK 时必须包含 rework_summary "
+                    "人话说明：reason/risk/impact/expectation；当前缺少 "
+                    + ", ".join(summary_missing)
+                )
+    else:
+        handoff_path = _process_file(
+            project_path, bundle, task_id, handoff, "handoff.md", "handoffs"
+        )
+        if not handoff_path.is_file() or not handoff_path.read_text(
+            encoding="utf-8"
+        ).strip():
+            raise TaskError(f"缺少有效交接文件: {handoff_path}")
+        if data.get("dev_record") == "required":
+            dev_path = _process_file(
+                project_path, bundle, task_id, dev_record, "dev-record.md", "dev-records"
+            )
+            if not dev_path.is_file() or not dev_path.read_text(
+                encoding="utf-8"
+            ).strip():
+                raise TaskError(f"缺少开发记录: {dev_path}")
+    is_blocked = False
+    if not readonly:
+        is_blocked = (
+            bool(blocked) if blocked is not None else _handoff_blocked(handoff_path)
+        )
+    stage_view = dict(data)
+    stage_view["allowed_paths"] = _stage_allowed_paths(stage)
+    owned: list[str] | None = None
+    attributed: dict[str, str] = {}
+    violations: list[str] = []
+    if stage_kind in PIPELINE_IMPLEMENT_KINDS:
+        owned, attributed, violations = _partition_changes(
+            contract, project_path, stage_view, bundle, exclude
+        )
+        if violations and not is_blocked:
+            raise TaskError(
+                "变更超出阶段 allowed_paths/forbidden，拒绝提交：\n  - "
+                + "\n  - ".join(violations)
+            )
+        if attributed:
+            ownership = bundle / "evidence" / "ownership.json"
+            ownership.parent.mkdir(parents=True, exist_ok=True)
+            ownership.write_text(
+                json.dumps(
+                    {
+                        "task": task_id,
+                        "stage": stage.get("id"),
+                        "isolated_from": attributed,
+                        "owned": owned or [],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                    sort_keys=True,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        evidence_paths = _task_diff_paths(project_path, stage_view)
+        _capture_diff(
+            project_path, bundle / "evidence" / "diff.patch", paths=evidence_paths
+        )
+    if is_blocked:
+        stage["status"] = "blocked"
+        stage["blocked_at"] = _now()
+        stage["verdict"] = "BLOCKED"
+        data["status"] = "blocked"
+        data["submitted_at"] = _now()
+        if actor:
+            data["implemented_by"] = actor
+        data["implemented_session_id"] = roles.current_session_id()
+        data["next_owner"] = "manager"
+        data["lease"] = None
+        _save(path, data)
+        ledger_append(
+            contract,
+            {
+                "event": "stage.submitted",
+                "task": task_id,
+                "stage": stage.get("id"),
+                "kind": stage.get("kind"),
+                "round": stage.get("round"),
+                "blocked": True,
+                "from": "in_progress",
+                "to": "blocked",
+            },
+        )
+        ledger_append(
+            contract,
+            {
+                "event": "task.blocked",
+                "task": task_id,
+                "stage": stage.get("id"),
+                "next_owner": "manager",
+                "from": "in_progress",
+                "to": "blocked",
+                "violations": violations,
+                "isolated": attributed,
+            },
+        )
+        refresh_current(contract)
+        return data
+    stage["status"] = "submitted"
+    stage["submitted_at"] = _now()
+    if readonly:
+        stage["verdict"] = stage_verdict
+    data["status"] = "submitted"
+    data["submitted_at"] = _now()
+    data["next_owner"] = "manager"
+    data["lease"] = None
+    if actor:
+        if readonly:
+            data["reviewed_by"] = actor
+            data["reviewed_session_id"] = roles.current_session_id()
+        else:
+            data["implemented_by"] = actor
+            data["implemented_session_id"] = roles.current_session_id()
+    _save(path, data)
+    ledger_append(
+        contract,
+        {
+            "event": "stage.submitted",
+            "task": task_id,
+            "stage": stage.get("id"),
+            "kind": stage.get("kind"),
+            "round": stage.get("round"),
+            "verdict": stage.get("verdict"),
+            "evidence_digest": _evidence_digest(bundle),
+            "from": "in_progress",
+            "to": "submitted",
+        },
+    )
+    ledger_append(
+        contract,
+        {
+            "event": "task.submit",
+            "task": task_id,
+            "stage": stage.get("id"),
+            "next_owner": "manager",
+            "from": "in_progress",
+            "to": "submitted",
+            "evidence_digest": _evidence_digest(bundle),
+        },
+    )
+    refresh_current(contract)
+    return data
+
+
+def _stage_rework_target(
+    pipeline: dict[str, Any], stage: dict[str, Any]
+) -> dict[str, Any] | None:
+    """NEEDS_REWORK 回退目标：当前阶段之前最近的实现类阶段。"""
+    for item in reversed(_stage_before(pipeline, stage)):
+        if str(item.get("kind") or "") in PIPELINE_IMPLEMENT_KINDS:
+            return item
+    return None
+
+
+def _accept_pipeline_stage(
+    project: str | Path,
+    task_id: str,
+    path: Path,
+    data: dict[str, Any],
+    *,
+    verdict: str = "PASS",
+    note: str | None = None,
+    user_approved_by: str | None = None,
+) -> dict[str, Any]:
+    """接受当前阶段：推进下一阶段或完成链；NEEDS_REWORK 回到实现阶段 round+1。"""
+    contract = resolve_contract(project)
+    pipeline = _pipeline_of(data)
+    if pipeline is None:
+        raise TaskError(f"任务 {task_id} 没有 pipeline")
+    pipeline_errors = _pipeline_errors(data)
+    if pipeline_errors:
+        raise TaskError("pipeline 校验失败，拒绝 accept: " + "；".join(pipeline_errors))
+    stage = _current_stage(pipeline)
+    if stage is None:
+        raise TaskError(f"任务 {task_id} pipeline 缺少当前阶段")
+    if str(data.get("status")) != "submitted" or str(stage.get("status")) != "submitted":
+        raise TaskError(
+            f"任务 {task_id} 状态 {data.get('status')} / 阶段 "
+            f"{stage.get('status')} 不能 accept"
+        )
+    if verdict not in {"PASS", "PASS_WITH_RISK", "NEEDS_REWORK", "BLOCKED"}:
+        raise TaskError("verdict 非法")
+    readonly = _stage_readonly(stage)
+    if readonly:
+        recorded = _read_review_verdict(path.parent)
+        if recorded is None:
+            raise TaskError("评审阶段缺少 verdict：在 review-handoff.md 写明结论")
+        if recorded != verdict:
+            raise TaskError(
+                f"评审文件结论为 {recorded}，与 accept verdict {verdict} 不一致"
+            )
+    if verdict == "NEEDS_REWORK":
+        target = _stage_rework_target(pipeline, stage)
+        if target is None:
+            raise TaskError(
+                "NEEDS_REWORK 没有可回退的实现阶段；阶段 gate 不能替代任务 acceptance，"
+                "manager 应 reject/开新卡处理"
+            )
+        scope = _read_rework_scope(path.parent)
+        items = scope.get("items") or []
+        stage["status"] = "failed"
+        stage["verdict"] = "NEEDS_REWORK"
+        stage["accepted_at"] = _now()
+        target_id = str(target.get("id"))
+        target_round = int(target.get("round") or 0) + 1
+        target["status"] = "ready"
+        target["round"] = target_round
+        target["verdict"] = None
+        target["lease"] = None
+        pipeline["current_stage"] = target_id
+        rework_count = int(data.get("rework_count") or 0) + 1
+        data["rework_count"] = rework_count
+        rounds = list(pipeline.get("rounds") or [])
+        rounds.append(
+            {
+                "stage": stage.get("id"),
+                "round": target_round,
+                "verdict": "NEEDS_REWORK",
+                "items": items,
+                "at": _now(),
+            }
+        )
+        pipeline["rounds"] = rounds
+        data["rework"] = {
+            "review_task": None,
+            "review_verdict": "NEEDS_REWORK",
+            "review_status": "accepted",
+            "stage": stage.get("id"),
+            "target_stage": target_id,
+            "scope": scope.get("scope"),
+            "requires": scope.get("requires") or [],
+            "items": items,
+            "allowed_paths": _stage_allowed_paths(target),
+            "decision": "auto",
+            "auto": True,
+            "reason": None,
+            "rework_count": rework_count,
+            "opened_at": _now(),
+            "notify": ["manager"],
+        }
+        escalated = rework_count >= 3
+        if escalated:
+            data["status"] = "blocked"
+            data["next_owner"] = "manager"
+            data["rework"]["escalated"] = True
+            data["rework"]["reason"] = (
+                f"第 {rework_count} 次 NEEDS_REWORK：停止自动循环，升级 manager/user；"
+                "需输出轮次摘要/根因假设/选项，人工决定前不再自动推进"
+            )
+        else:
+            data["status"] = "rework"
+            data["next_owner"] = _stage_executor(target)
+        data["lease"] = None
+        _save(path, data)
+        ledger_append(
+            contract,
+            {
+                "event": "stage.verdict",
+                "task": task_id,
+                "stage": stage.get("id"),
+                "round": stage.get("round"),
+                "verdict": "NEEDS_REWORK",
+                "from": "submitted",
+                "to": "failed",
+            },
+        )
+        ledger_append(
+            contract,
+            {
+                "event": "stage.rework",
+                "task": task_id,
+                "stage": stage.get("id"),
+                "target_stage": target_id,
+                "round": target_round,
+                "items": items,
+                "rework_count": rework_count,
+                "escalated": escalated,
+                "next_owner": data.get("next_owner"),
+                "from": "submitted",
+                "to": "blocked" if escalated else "ready",
+            },
+        )
+        ledger_append(
+            contract,
+            {
+                "event": "stage.reset",
+                "task": task_id,
+                "stage": target_id,
+                "round": target_round,
+                "reason": "review NEEDS_REWORK 回退实现阶段",
+                "from": "passed",
+                "to": "blocked" if escalated else "ready",
+            },
+        )
+        ledger_append(
+            contract,
+            {
+                "event": "task.rework.open",
+                "task": task_id,
+                "stage": target_id,
+                "review_task": None,
+                "decision": "auto",
+                "items": items,
+                "rework_count": rework_count,
+                "escalated": escalated,
+                "notify": ["manager"],
+                "from": "submitted",
+                "to": data.get("status"),
+            },
+        )
+        if escalated:
+            ledger_append(
+                contract,
+                {
+                    "event": "review.rework.escalate",
+                    "task": task_id,
+                    "stage": stage.get("id"),
+                    "rework_count": rework_count,
+                    "rounds": rounds,
+                    "next_owner": "manager",
+                    "notify": ["manager", "user"],
+                },
+            )
+        refresh_current(contract)
+        return data
+    if verdict == "BLOCKED":
+        stage["status"] = "blocked"
+        stage["verdict"] = "BLOCKED"
+        stage["accepted_at"] = _now()
+        data["status"] = "blocked"
+        data["next_owner"] = "manager"
+        data["lease"] = None
+        _save(path, data)
+        ledger_append(
+            contract,
+            {
+                "event": "stage.verdict",
+                "task": task_id,
+                "stage": stage.get("id"),
+                "round": stage.get("round"),
+                "verdict": "BLOCKED",
+                "from": "submitted",
+                "to": "blocked",
+            },
+        )
+        ledger_append(
+            contract,
+            {"event": "task.blocked", "task": task_id, "stage": stage.get("id"),
+             "next_owner": "manager", "from": "submitted", "to": "blocked"},
+        )
+        refresh_current(contract)
+        return data
+    task_acceptance = [
+        item for item in data.get("acceptance") or [] if isinstance(item, dict)
+    ]
+    following_stages = _stage_after(pipeline, stage)
+    if not following_stages and not task_acceptance:
+        raise TaskError(
+            "链完成验收必须基于任务 acceptance（阶段 gate 不是新 acceptance）；"
+            "请先在任务卡补全 acceptance，不得由阶段 gate 冒充验收（INV-3）"
+        )
+    stage["status"] = "passed"
+    stage["verdict"] = verdict
+    stage["accepted_at"] = _now()
+    stage["acceptance_note"] = note
+    if following_stages:
+        following = following_stages[0]
+        if str(following.get("status")) not in {"planned", "skipped", "failed"}:
+            raise TaskError(
+                f"下一阶段 {following.get('id')} 状态为 {following.get('status')}，"
+                "拒绝推进（阶段状态被篡改或未按顺序推进，fail-closed）"
+            )
+        # failed 是上一轮返工痕迹：返工后重新打开为 ready（round 保留）。
+        following["status"] = "ready"
+        following["verdict"] = None
+        following["lease"] = None
+        following["submitted_at"] = None
+        pipeline["current_stage"] = following.get("id")
+        data["status"] = "in_progress"
+        data["next_owner"] = _stage_executor(following)
+        data["lease"] = None
+        _save(path, data)
+        # M3：阶段间 in_progress（当前阶段 ready、无任务 lease）合法；补
+        # task.* 事件，避免 state reconcile 把 task.submit 与 in_progress 误对账。
+        ledger_append(
+            contract,
+            {
+                "event": "task.advance",
+                "task": task_id,
+                "stage": following.get("id"),
+                "next_owner": data.get("next_owner"),
+                "from": "submitted",
+                "to": "in_progress",
+            },
+        )
+        ledger_append(
+            contract,
+            {
+                "event": "stage.verdict",
+                "task": task_id,
+                "stage": stage.get("id"),
+                "round": stage.get("round"),
+                "verdict": verdict,
+                "next_stage": following.get("id"),
+                "next_owner": data.get("next_owner"),
+                "from": "submitted",
+                "to": "passed",
+            },
+        )
+        refresh_current(contract)
+        return data
+    risk_level = str((data.get("risk") or {}).get("level"))
+    if risk_level == "critical" and not user_approved_by:
+        raise TaskError("critical 任务需要用户验收：--user-approved-by <用户/记录>")
+    if user_approved_by:
+        data["user_approved_by"] = user_approved_by
+        data["user_approved_at"] = _now()
+    data["status"] = "accepted"
+    data["next_owner"] = "manager"
+    data["accepted_at"] = _now()
+    data["acceptance_note"] = note
+    data["acceptance_verdict"] = verdict
+    _save(path, data)
+    for bug_id in data.get("fixes") or []:
+        bug.mark_fixed(contract, str(bug_id), task_id)
+    ledger_append(
+        contract,
+        {
+            "event": "stage.verdict",
+            "task": task_id,
+            "stage": stage.get("id"),
+            "round": stage.get("round"),
+            "verdict": verdict,
+            "from": "submitted",
+            "to": "passed",
+        },
+    )
+    ledger_append(
+        contract,
+        {
+            "event": "pipeline.accepted",
+            "task": task_id,
+            "template": pipeline.get("template"),
+            "verdict": verdict,
+            "stages": len(_pipeline_stages(pipeline)),
+            "from": "submitted",
+            "to": "accepted",
+        },
+    )
+    ledger_append(
+        contract,
+        {
+            "event": "task.accept",
+            "task": task_id,
+            "verdict": verdict,
+            "stage": stage.get("id"),
+            "fixes": data.get("fixes") or [],
+            "from": "submitted",
+            "to": "accepted",
+        },
+    )
+    refresh_current(contract)
+    return data
+
+
+def _rework_pipeline_stage(
+    project: str | Path,
+    task_id: str,
+    path: Path,
+    data: dict[str, Any],
+    *,
+    owner: str | None = None,
+    note: str | None = None,
+) -> dict[str, Any]:
+    """开始阶段返工：仅 review NEEDS_REWORK 后的目标实现阶段。"""
+    contract = resolve_contract(project)
+    pipeline = _pipeline_of(data)
+    if pipeline is None:
+        raise TaskError(f"任务 {task_id} 没有 pipeline")
+    pipeline_errors = _pipeline_errors(data)
+    if pipeline_errors:
+        raise TaskError("pipeline 校验失败，拒绝 rework: " + "；".join(pipeline_errors))
+    status = str(data.get("status") or "")
+    if status != "rework":
+        raise TaskError(
+            f"任务 {task_id} 当前状态 {status} 不能 rework；"
+            "阶段返工仅在 review NEEDS_REWORK 自动回流后使用"
+        )
+    stage = _current_stage(pipeline)
+    if stage is None:
+        raise TaskError(f"任务 {task_id} pipeline 缺少当前阶段")
+    stage_status = str(stage.get("status") or "")
+    if stage_status not in {"ready", "failed"}:
+        raise TaskError(
+            f"阶段 {stage.get('id')} 状态 {stage_status} 不能 rework；"
+            "返工目标阶段必须 ready（accept NEEDS_REWORK 已回退）"
+        )
+    if str(stage.get("kind") or "") not in PIPELINE_IMPLEMENT_KINDS:
+        raise TaskError(
+            f"阶段 {stage.get('id')} kind={stage.get('kind')} 不是实现阶段；"
+            "NEEDS_REWORK 只能回到实现/修复阶段"
+        )
+    _stage_actor_allowed(task_id, data, stage)
+    _task_project_identity_guard(project, contract, action="rework")
+    _check_dependencies(contract, data)
+    _check_wave_conflicts(contract, data)
+    _record_task_branch(data, contract)
+    project_path = Path(project).expanduser().resolve()
+    exclude = contract if contract.is_relative_to(project_path) else None
+    _save_worktree_snapshot(
+        project_path, path.parent / "evidence" / "worktree-start.json", exclude
+    )
+    executor = _stage_executor(stage)
+    lease = _new_lease(owner or executor, task_id, str(data.get("wave") or "W1"))
+    previous_lease = data.get("lease") if isinstance(data.get("lease"), dict) else {}
+    if not previous_lease:
+        stage_lease = stage.get("lease")
+        previous_lease = stage_lease if isinstance(stage_lease, dict) else {}
+    _reset_heartbeat_for_rework(
+        contract,
+        data,
+        bundle=path.parent,
+        previous_lease=previous_lease,
+        new_lease=lease,
+    )
+    previous = data.get("status")
+    stage["status"] = "in_progress"
+    stage["lease"] = lease
+    stage["started_at"] = _now()
+    data["status"] = "in_progress"
+    data["next_owner"] = executor
+    data["started_at"] = _now()
+    data["lease"] = lease
+    rework = data.get("rework") if isinstance(data.get("rework"), dict) else {}
+    rework.update(
+        {
+            "started_at": _now(),
+            "lease": lease.get("expires_at"),
+            "lease_owner": lease.get("owner"),
+            "note": note or rework.get("note"),
+        }
+    )
+    data["rework"] = rework
+    _save(path, data)
+    ledger_append(
+        contract,
+        {
+            "event": "stage.started",
+            "task": task_id,
+            "stage": stage.get("id"),
+            "kind": stage.get("kind"),
+            "round": stage.get("round"),
+            "rework": True,
+            "session_id": lease.get("session_id"),
+            "lease": lease.get("expires_at"),
+            "from": stage_status,
+            "to": "in_progress",
+        },
+    )
+    ledger_append(
+        contract,
+        {
+            "event": "task.rework",
+            "task": task_id,
+            "stage": stage.get("id"),
+            "review_task": None,
+            "items": rework.get("items") or [],
+            "allowed_paths": _stage_allowed_paths(stage),
+            "lease": lease.get("expires_at"),
+            "lease_owner": lease.get("owner"),
+            "notify": ["manager"],
+            "from": previous,
+            "to": "in_progress",
+        },
+    )
+    refresh_current(contract)
+    return data
+
+
+def _release_pipeline_stage(
+    project: str | Path,
+    task_id: str,
+    path: Path,
+    data: dict[str, Any],
+    *,
+    reason: str = "lease 释放",
+    force: bool = False,
+) -> dict[str, Any]:
+    """释放当前阶段 lease 并回到 ready（manager 回收/裁决）。"""
+    contract = resolve_contract(project)
+    pipeline = _pipeline_of(data)
+    if pipeline is None:
+        raise TaskError(f"任务 {task_id} 没有 pipeline")
+    pipeline_errors = _pipeline_errors(data)
+    if pipeline_errors:
+        raise TaskError("pipeline 校验失败，拒绝 release: " + "；".join(pipeline_errors))
+    stage = _current_stage(pipeline)
+    if stage is None:
+        raise TaskError(f"任务 {task_id} pipeline 缺少当前阶段")
+    status = str(data.get("status") or "")
+    if status not in {"ready", "rejected", "in_progress", "blocked"}:
+        raise TaskError(f"任务 {task_id} 当前状态 {status} 不能 release")
+    stage_status = str(stage.get("status") or "")
+    if stage_status == "submitted":
+        raise TaskError(
+            f"阶段 {stage.get('id')} 已提交；先 accept 或由 manager reject/withdraw"
+        )
+    if status == "in_progress" and not _lease_expired(data) and not force:
+        raise TaskError(f"任务 {task_id} lease 未过期；manager 回收需 --force")
+    previous = status
+    previous_stage = stage_status
+    stage["status"] = "ready"
+    stage["lease"] = None
+    data["status"] = "ready"
+    data["next_owner"] = _stage_executor(stage)
+    data["lease"] = None
+    data["release_reason"] = reason
+    _save(path, data)
+    ledger_append(
+        contract,
+        {
+            "event": "stage.reset",
+            "task": task_id,
+            "stage": stage.get("id"),
+            "reason": reason,
+            "from": previous_stage,
+            "to": "ready",
+        },
+    )
+    ledger_append(
+        contract,
+        {
+            "event": "task.release",
+            "task": task_id,
+            "stage": stage.get("id"),
+            "reason": reason,
+            "from": previous,
+            "to": "ready",
+        },
+    )
+    refresh_current(contract)
+    return data
+
+
+def _withdraw_pipeline_stage(
+    project: str | Path,
+    task_id: str,
+    path: Path,
+    data: dict[str, Any],
+    *,
+    reason: str,
+    owner: str | None = None,
+) -> dict[str, Any]:
+    """撤回当前 submitted 阶段（下游阶段未开始时）；回到 in_progress。"""
+    contract = resolve_contract(project)
+    pipeline = _pipeline_of(data)
+    if pipeline is None:
+        raise TaskError(f"任务 {task_id} 没有 pipeline")
+    pipeline_errors = _pipeline_errors(data)
+    if pipeline_errors:
+        raise TaskError("pipeline 校验失败，拒绝 withdraw: " + "；".join(pipeline_errors))
+    if not str(reason or "").strip():
+        raise TaskError("withdraw 必须提供 --reason")
+    stage = _current_stage(pipeline)
+    if stage is None:
+        raise TaskError(f"任务 {task_id} pipeline 缺少当前阶段")
+    if str(data.get("status")) != "submitted" or str(stage.get("status")) != "submitted":
+        raise TaskError(
+            f"任务 {task_id} 状态 {data.get('status')} / 阶段 "
+            f"{stage.get('status')} 不能 withdraw；只有 submitted 且下游未处理时可撤回"
+        )
+    for item in _stage_after(pipeline, stage):
+        if str(item.get("status")) not in {"planned", "skipped"}:
+            raise TaskError(
+                f"下游阶段 {item.get('id')} 已开始（{item.get('status')}），不得 withdraw"
+            )
+    executor = _stage_executor(stage)
+    role = _actor_role()
+    if role not in {executor, "maintainer"}:
+        raise TaskError(f"阶段 {stage.get('id')} 执行者是 {executor}；{role} 不得撤回")
+    actor = str(owner or os.environ.get("MF_WORKER_ID") or "").strip() or None
+    if role != "maintainer":
+        # M2：withdraw 按阶段类型取提交者（review/verify=reviewed_*，
+        # 实现=implemented_*）；会话必须一致，缺失 fail-closed。
+        if _stage_readonly(stage):
+            expected_session = str(data.get("reviewed_session_id") or "").strip()
+            expected_owner = str(data.get("reviewed_by") or "").strip()
+        else:
+            expected_session = str(data.get("implemented_session_id") or "").strip()
+            expected_owner = str(data.get("implemented_by") or "").strip()
+        if not expected_session:
+            fallback_session, fallback_owner = _stage_identity_session(stage)
+            expected_session = fallback_session
+            expected_owner = expected_owner or fallback_owner
+        if not expected_session:
+            raise TaskError(
+                f"阶段 {stage.get('id')} 未记录提交会话（fail-closed），不能 withdraw；"
+                "请由阶段执行者会话提交，或由 manager 裁决"
+            )
+        actual_session = roles.current_session_id()
+        if not actual_session:
+            raise TaskError("withdraw 缺少当前 session_id（fail-closed）", 3)
+        if actual_session != expected_session:
+            raise TaskError(
+                f"阶段 {stage.get('id')} 由会话 {expected_session} 提交；"
+                f"当前会话 {actual_session} 不得代撤回"
+            )
+        if expected_owner and actor and actor != expected_owner:
+            raise TaskError(
+                f"阶段 {stage.get('id')} 由 {expected_owner} 提交；{actor} 不得代撤回"
+            )
+    previous_stage = str(stage.get("status"))
+    lease = _new_lease(owner or executor, task_id, str(data.get("wave") or "W1"))
+    count = int(data.get("withdraw_count") or 0) + 1
+    withdrawals = data.get("withdrawals")
+    withdrawals = list(withdrawals) if isinstance(withdrawals, list) else []
+    withdrawals.append({"reason": str(reason).strip(), "at": _now(), "by": role, "count": count})
+    stage["status"] = "in_progress"
+    stage["lease"] = lease
+    stage["submitted_at"] = None
+    stage["verdict"] = None
+    data["status"] = "in_progress"
+    data["next_owner"] = executor
+    data["withdraw_count"] = count
+    data["withdrawals"] = withdrawals
+    data["withdrawn_at"] = _now()
+    data["lease"] = lease
+    data["started_at"] = _now()
+    _save(path, data)
+    ledger_append(
+        contract,
+        {
+            "event": "stage.reset",
+            "task": task_id,
+            "stage": stage.get("id"),
+            "reason": str(reason).strip(),
+            "from": previous_stage,
+            "to": "in_progress",
+        },
+    )
+    ledger_append(
+        contract,
+        {
+            "event": "task.withdraw",
+            "task": task_id,
+            "stage": stage.get("id"),
+            "reason": str(reason).strip(),
+            "withdraw_count": count,
+            "lease": lease.get("expires_at"),
+            "from": "submitted",
+            "to": "in_progress",
+        },
+    )
+    refresh_current(contract)
+    return data
+
+
 def start_task(
     project: str | Path,
     task_id: str,
@@ -1702,6 +3455,8 @@ def start_task(
     owner: str | None = None,
 ) -> dict[str, Any]:
     path, data = load_task(project, task_id)
+    if _pipeline_of(data) is not None:
+        return _start_pipeline_stage(project, task_id, path, data, owner=owner)
     _ensure_task_actor(task_id, data)
     _task_project_identity_guard(project, resolve_contract(project), action="start")
     # MFP-0123：fix/implement 任务卡就绪门禁；不静默 start 必然 BLOCKED 的卡。
@@ -1789,7 +3544,9 @@ def start_task(
                 f"{expected}，当前角色 {actor_role}；设计文档/规格评审=manager，"
                 "实现/verify 评审=未参与实现的独立 worker"
             )
-        if expected == "worker":
+        if expected in {"worker", "manager"}:
+            # R3-P4-T056（T051 R4）：manager 设计评审同样不得与作者/实现者
+            # 同一会话或同一 owner（禁止自审）；/clear 不改变 session_id。
             independence_errors = _review_independence_errors(
                 target, owner=owner, session_id=os.environ.get("CLAUDE_CODE_SESSION_ID")
             )
@@ -1815,6 +3572,8 @@ def start_task(
             "checked_at": _now(),
         }
         data["review"] = review
+        # T051 R2：记录本轮 review 文件基线；submit 时校验本轮已更新。
+        data["review_baseline"] = _review_files_baseline(path.parent)
         if expected == "manager":
             # 设计评审由 manager 执行；记录 manager 身份供审计
             data["reviewed_by"] = identity["owner"] or "manager"
@@ -1880,6 +3639,10 @@ def rework_task(
     lease。worker 不得直接从 submitted 编辑/开始。
     """
     path, data = load_task(project, task_id)
+    if _pipeline_of(data) is not None:
+        return _rework_pipeline_stage(
+            project, task_id, path, data, owner=owner, note=note
+        )
     _ensure_task_actor(task_id, data)
     _task_project_identity_guard(project, resolve_contract(project), action="rework")
     status = str(data.get("status"))
@@ -1920,6 +3683,15 @@ def rework_task(
         owner or str(data.get("executor_role") or data.get("owner_role") or "worker"),
         task_id,
         str(data.get("wave") or "W1"),
+    )
+    _reset_heartbeat_for_rework(
+        contract,
+        data,
+        bundle=path.parent,
+        previous_lease=(
+            data.get("lease") if isinstance(data.get("lease"), dict) else {}
+        ),
+        new_lease=lease,
     )
     items = existing.get("items") or scope.get("items") or []
     data["rework"] = {
@@ -1986,6 +3758,10 @@ def withdraw_task(
     保留证据并追加 withdraw 记录；已处理一律拒绝（改用 rework/CHG/BUG/新任务）。
     """
     path, data = load_task(project, task_id)
+    if _pipeline_of(data) is not None:
+        return _withdraw_pipeline_stage(
+            project, task_id, path, data, reason=reason, owner=owner
+        )
     _ensure_task_actor(task_id, data)
     if not str(reason or "").strip():
         raise TaskError("withdraw 必须提供 --reason")
@@ -2697,6 +4473,17 @@ def submit_task(
     blocked: bool | None = None,
 ) -> dict[str, Any]:
     path, data = load_task(project, task_id)
+    if _pipeline_of(data) is not None:
+        return _submit_pipeline_stage(
+            project,
+            task_id,
+            path,
+            data,
+            handoff=handoff,
+            dev_record=dev_record,
+            owner=owner,
+            blocked=blocked,
+        )
     _ensure_task_actor(task_id, data)
     _task_project_identity_guard(project, resolve_contract(project), action="submit")
     if data.get("status") != "in_progress":
@@ -2759,6 +4546,14 @@ def submit_task(
             item = bundle / name
             if not item.is_file() or not item.read_text(encoding="utf-8").strip():
                 raise TaskError(f"评审任务缺少 {name}")
+        # T051 R2：多轮 review 必须在本轮 start 后更新评审文件，不能沿用旧轮。
+        round_errors = _review_round_errors(
+            bundle,
+            data.get("review_baseline"),
+            label=f"review round={data.get('round') or 1}",
+        )
+        if round_errors:
+            raise TaskError("；".join(round_errors))
         # MFP-0037：NEEDS_REWORK 必须写人话返工说明，缺失拒绝提交。
         review_verdict = _read_review_verdict(bundle)
         if review_verdict == "NEEDS_REWORK":
@@ -2995,6 +4790,70 @@ def submit_task(
                 _save(path, data)
     refresh_current(resolve_contract(project))
     return data
+
+
+REVIEW_FILES = ("review.md", "review-handoff.md")
+
+
+def _review_files_baseline(bundle: Path) -> dict[str, dict[str, Any]]:
+    """start 时记录 review 文件基线（mtime/digest），提交时校验本轮更新。"""
+    baseline: dict[str, dict[str, Any]] = {}
+    for name in REVIEW_FILES:
+        path = bundle / name
+        if not path.is_file():
+            continue
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        baseline[name] = {
+            "mtime_ns": stat.st_mtime_ns,
+            "digest": _content_hash(path),
+        }
+    return baseline
+
+
+def _review_round_errors(
+    bundle: Path,
+    baseline: Any,
+    *,
+    label: str,
+) -> list[str]:
+    """T051 R2：review/verify 提交必须证明本轮文件已更新（多轮/多阶段模板）。
+
+    基线缺失（旧任务/旧阶段）跳过，保持只读兼容；基线存在时要求文件
+    mtime 更新或内容 digest 变化，否则拒绝沿用上一轮评审文件。
+    """
+    if not isinstance(baseline, dict) or not baseline:
+        return []
+    errors: list[str] = []
+    for name in REVIEW_FILES:
+        path = bundle / name
+        if not path.is_file():
+            continue
+        recorded = baseline.get(name)
+        if not isinstance(recorded, dict):
+            # start 时文件不存在 → 本轮新建，视为已更新。
+            continue
+        try:
+            current_mtime = path.stat().st_mtime_ns
+        except OSError:
+            continue
+        current_digest = _content_hash(path)
+        old_digest = str(recorded.get("digest") or "")
+        try:
+            old_mtime = int(recorded.get("mtime_ns") or 0)
+        except (TypeError, ValueError):
+            old_mtime = 0
+        if current_digest and old_digest and current_digest != old_digest:
+            continue
+        if current_mtime > old_mtime:
+            continue
+        errors.append(
+            f"{name} 本轮未更新（{label}）：仍是 start 前的旧内容；"
+            "请在本轮 start 后重写评审文件并写本轮结论/round"
+        )
+    return errors
 
 
 REVIEW_VERDICT_RE = re.compile(
@@ -3600,6 +5459,16 @@ def accept_task(
     legacy_rework: bool = False,
 ) -> dict[str, Any]:
     path, data = load_task(project, task_id)
+    if _pipeline_of(data) is not None:
+        return _accept_pipeline_stage(
+            project,
+            task_id,
+            path,
+            data,
+            verdict=verdict,
+            note=note,
+            user_approved_by=user_approved_by,
+        )
     if data.get("status") != "submitted":
         raise TaskError(f"任务 {task_id} 当前状态 {data.get('status')} 不能 accept")
     if verdict not in {"PASS", "PASS_WITH_RISK", "NEEDS_REWORK", "BLOCKED"}:
@@ -3797,6 +5666,18 @@ def reject_task(project: str | Path, task_id: str, reason: str) -> dict[str, Any
     path, data = load_task(project, task_id)
     role = _actor_role()
     status = str(data.get("status") or "")
+    if status != "ready" and _pipeline_of(data) is not None:
+        # M5：pipeline 任务的阶段状态与任务状态必须一起迁移；直接 reject
+        # 会把 submitted 阶段留在 card 里形成不可恢复状态。写卡前 fail-closed，
+        # 给出可执行的恢复路径（accept verdict / release）。
+        raise TaskError(
+            f"任务 {task_id} 是 pipeline 任务（status={status}），reject 不适用："
+            "直接拒绝会留下不可恢复的 submitted/阶段状态。请用 "
+            "mf task accept --verdict NEEDS_REWORK|BLOCKED 处理当前 submitted 阶段，"
+            "或用 mf task release 回收 lease（in_progress/blocked）；"
+            "范围外问题由 manager 另开 BUG/MFP/CHG 或新卡",
+            3,
+        )
     if status == "ready":
         return _cancel_ready_owned_task(
             project, task_id, path, data, reason=reason, action="reject", role=role
@@ -3929,15 +5810,32 @@ def graph(project: str | Path) -> dict[str, Any]:
     known = {str(task.get("id")) for task in tasks}
     for task in tasks:
         task_id = str(task.get("id"))
-        nodes.append(
-            {
-                "id": task_id,
-                "status": task.get("status"),
-                "wave": task.get("wave") or "W1",
-                "kind": task.get("kind"),
-                "risk": (task.get("risk") or {}).get("level"),
-            }
+        pipeline = (
+            task.get("pipeline") if isinstance(task.get("pipeline"), dict) else None
         )
+        node = {
+            "id": task_id,
+            "status": task.get("status"),
+            "wave": task.get("wave") or "W1",
+            "kind": task.get("kind"),
+            "risk": (task.get("risk") or {}).get("level"),
+        }
+        if pipeline is not None:
+            node["pipeline"] = {
+                "template": pipeline.get("template"),
+                "current_stage": pipeline.get("current_stage"),
+                "stages": [
+                    {
+                        "id": item.get("id"),
+                        "kind": item.get("kind"),
+                        "status": item.get("status"),
+                        "executor": _stage_executor(item),
+                        "round": item.get("round") or 0,
+                    }
+                    for item in _pipeline_stages(pipeline)
+                ],
+            }
+        nodes.append(node)
         for dep in task.get("depends_on") or []:
             if str(dep) in known:
                 edges.append({"from": str(dep), "to": task_id, "type": "depends_on"})
@@ -4030,6 +5928,10 @@ def release_task(
     force: bool = False,
 ) -> dict[str, Any]:
     path, data = load_task(project, task_id)
+    if _pipeline_of(data) is not None:
+        return _release_pipeline_stage(
+            project, task_id, path, data, reason=reason, force=force
+        )
     if data.get("status") not in {"ready", "rejected", "in_progress"}:
         raise TaskError(f"任务 {task_id} 当前状态 {data.get('status')} 不能 release")
     previous = str(data.get("status"))
@@ -4053,6 +5955,33 @@ def summary(project: str | Path) -> dict[str, Any]:
     data = task_summary(contract)
     data["next"] = next_tasks(project, limit=5)
     data["open_bugs"] = len(bug.open_blockers(project))
+    # R3-P4-T056：summary 链视图（pipeline 任务 → 模板/当前阶段/阶段表）。
+    pipelines: list[dict[str, Any]] = []
+    for task in list_tasks(project):
+        if task.get("status") not in ACTIVE_STATUSES:
+            continue
+        pipeline = task.get("pipeline") if isinstance(task.get("pipeline"), dict) else None
+        if pipeline is None:
+            continue
+        pipelines.append(
+            {
+                "id": task.get("id"),
+                "status": task.get("status"),
+                "template": pipeline.get("template"),
+                "current_stage": pipeline.get("current_stage"),
+                "stages": [
+                    {
+                        "id": item.get("id"),
+                        "kind": item.get("kind"),
+                        "status": item.get("status"),
+                        "executor": _stage_executor(item),
+                        "round": item.get("round") or 0,
+                    }
+                    for item in _pipeline_stages(pipeline)
+                ],
+            }
+        )
+    data["pipelines"] = pipelines
     return data
 
 
@@ -4596,11 +6525,34 @@ def _evidence_index_lines(
     warnings = _evidence_organization_warnings(bundle, {"acceptance": acceptance})
     return lines, warnings, truncated
 
-def packet_text(project: str | Path, task_id: str, *, review: bool = False) -> str:
+def packet_text(
+    project: str | Path,
+    task_id: str,
+    *,
+    review: bool = False,
+    stage: str | None = None,
+) -> str:
     contract = resolve_contract(project)
     project_path = Path(project).expanduser().resolve()
     path, data = load_task(project, task_id)
     bundle = path.parent
+    pipeline_data = (
+        data.get("pipeline") if isinstance(data.get("pipeline"), dict) else None
+    )
+    stage_view: dict[str, Any] | None = None
+    if pipeline_data is not None:
+        if review:
+            raise TaskError(
+                "pipeline 任务请用 mf task show <id> --packet --stage <Sx> 查看阶段包；"
+                "--review-packet 用于独立 review 任务"
+            )
+        stage_view = (
+            _stage_by_id(pipeline_data, stage)
+            if stage
+            else _current_stage(pipeline_data)
+        )
+        if stage_view is None:
+            raise TaskError(f"任务 {task_id} 不存在阶段: {stage}")
     review_target_id: str | None = None
     target_data: dict[str, Any] | None = None
     review_bundle = bundle
@@ -4668,9 +6620,42 @@ def packet_text(project: str | Path, task_id: str, *, review: bool = False) -> s
         )
     )
     lines.append("")
+    if stage_view is not None:
+        stages_text = ", ".join(
+            f"{item.get('id')}:{item.get('kind')}/{item.get('status')}"
+            for item in _pipeline_stages(pipeline_data or {})
+        )
+        lines.append("## Pipeline")
+        lines.append(
+            f"- template: {str((pipeline_data or {}).get('template') or '-')} "
+            f"current: {str((pipeline_data or {}).get('current_stage') or '-')}"
+        )
+        lines.append(f"- stages: {stages_text}")
+        rounds = (pipeline_data or {}).get("rounds") or []
+        if rounds:
+            lines.append(
+                "- rounds: "
+                + ", ".join(
+                    f"{item.get('stage')}#{item.get('round')}={item.get('verdict')}"
+                    for item in rounds
+                    if isinstance(item, dict)
+                )
+            )
+        lines.append(
+            f"- stage packet: {stage_view.get('id')}（阶段材料独立预算；"
+            "不把整链材料塞入）"
+        )
+        lines.append("")
     lines.append("## Read policy")
     lines.append(f"- must_read: TASK.yaml, {', '.join(input_refs) or '(none)'}")
-    lines.append("- may_read: 自己的任务 bundle、allowed_paths；评审任务另加 review_scope")
+    lines.append(
+        "- may_read: "
+        + (
+            f"当前阶段 {stage_view.get('id')} allowed_paths/review_scope；任务 bundle"
+            if stage_view is not None
+            else "自己的任务 bundle、allowed_paths；评审任务另加 review_scope"
+        )
+    )
     if review:
         lines.append(
             "- review_scope 内任意大小文件可 Read 或 `mf context expand --reason packet_missing` "
@@ -4682,6 +6667,18 @@ def packet_text(project: str | Path, task_id: str, *, review: bool = False) -> s
     )
     lines.append("- do_not_read: 其他任务、其他版本、archive、完整契约库")
     lines.append(f"- budget: files={max_files}, bytes={max_bytes}（effort={data.get('effort')}）")
+    if stage_view is not None:
+        lines.append(
+            f"- stage: {stage_view.get('id')} kind={stage_view.get('kind')} "
+            f"status={stage_view.get('status')} round={stage_view.get('round')}"
+        )
+        if _stage_readonly(stage_view):
+            scope_items = _stage_scope_paths(pipeline_data or {}, stage_view)
+            lines.append(
+                "- stage_review_scope: "
+                + (", ".join(scope_items) or "(空)")
+                + "；review/verify 阶段只读"
+            )
     if review:
         review_scope_items = [
             str(item) for item in (data.get("review") or {}).get("scope") or []
@@ -4695,8 +6692,16 @@ def packet_text(project: str | Path, task_id: str, *, review: bool = False) -> s
     entry_project = (
         Path(str(entry_base)).expanduser().resolve() if entry_base else project_path
     )
+    if stage_view is not None:
+        entry_patterns = (
+            _stage_scope_paths(pipeline_data or {}, stage_view)
+            if _stage_readonly(stage_view)
+            else _stage_allowed_paths(stage_view)
+        )
+    else:
+        entry_patterns = [str(item) for item in data.get("allowed_paths") or []]
     entry_lines, entry_files, entry_bytes = _entry_index(
-        entry_project, contract, [str(item) for item in data.get("allowed_paths") or []]
+        entry_project, contract, entry_patterns
     )
     if entry_lines:
         lines.append("")
@@ -4767,14 +6772,15 @@ def packet_text(project: str | Path, task_id: str, *, review: bool = False) -> s
     lines.append("## Process paths (explicit)")
     local_handoff = project_path / ".meta-flow" / "handoffs" / f"{task_id}.md"
     local_dev = project_path / ".meta-flow" / "dev-records" / f"{task_id}.md"
-    if review:
+    stage_review_mode = _stage_readonly(stage_view) if stage_view is not None else False
+    if review or stage_review_mode:
         lines.append(f"- review: {bundle / 'review.md'}")
         lines.append(f"- review-handoff: {bundle / 'review-handoff.md'}")
     else:
         lines.append(f"- handoff: {bundle / 'handoff.md'}")
         lines.append(f"- dev-record: {bundle / 'dev-record.md'}")
     lines.append(f"- evidence: {bundle / 'evidence'}/")
-    if not review:
+    if not review and not stage_review_mode:
         lines.append(f"- 本地副本（可选）: {local_handoff}")
         lines.append(f"- 本地副本（可选）: {local_dev}")
     lines.append(
@@ -4784,9 +6790,40 @@ def packet_text(project: str | Path, task_id: str, *, review: bool = False) -> s
     lines.append("")
 
     lines.append("## Allowed paths")
-    for item in data.get("allowed_paths") or []:
-        lines.append(f"- {item}")
+    if stage_view is not None:
+        if stage_review_mode:
+            lines.append("- （review/verify 阶段只读；写路径为空）")
+        else:
+            for item in _stage_allowed_paths(stage_view):
+                lines.append(f"- {item}")
+            if not _stage_allowed_paths(stage_view):
+                lines.append("- （空；本阶段不容许写交付库）")
+    else:
+        for item in data.get("allowed_paths") or []:
+            lines.append(f"- {item}")
     lines.append("")
+    if stage_view is not None:
+        if stage_review_mode:
+            lines.append("## Stage review_scope")
+            scope_items = _stage_scope_paths(pipeline_data or {}, stage_view)
+            for item in scope_items:
+                lines.append(f"- {item}")
+            if not scope_items:
+                lines.append("- （空）")
+            lines.append("")
+        lines.append("## Stage gate（执行门，不是新 acceptance）")
+        gate = (
+            stage_view.get("gate")
+            if isinstance(stage_view.get("gate"), dict)
+            else {}
+        )
+        for item in gate.get("criteria") or []:
+            lines.append(f"- criteria: {item}")
+        for item in gate.get("evidence") or []:
+            lines.append(f"- evidence: {item}")
+        if not gate.get("criteria") and not gate.get("evidence"):
+            lines.append("- （模板未定义 gate；任务 acceptance 为准）")
+        lines.append("")
     lines.append("## Acceptance")
     for item in data.get("acceptance") or []:
         lines.append("```yaml")
@@ -4794,7 +6831,7 @@ def packet_text(project: str | Path, task_id: str, *, review: bool = False) -> s
         lines.append("```")
     lines.append("")
     lines.append("## Handoff")
-    if review:
+    if review or stage_review_mode:
         lines.append(f"- 写入: {bundle / 'review-handoff.md'}（另写 {bundle / 'review.md'}）")
         lines.append(f"- 提交: mf task submit {task_id}")
     else:
@@ -4985,6 +7022,141 @@ def packet_text(project: str | Path, task_id: str, *, review: bool = False) -> s
     return text
 
 
+def _prompt_pipeline(
+    project: str | Path,
+    task_id: str,
+    data: dict[str, Any],
+    pipeline: dict[str, Any],
+    contract: Path,
+    bundle: Path,
+) -> str:
+    """pipeline 任务的阶段感知提示词（单一验收、阶段 gate）。"""
+    version = _task_roadmap_version(contract, data)
+    branch_state = _branch_display(contract, data)
+    status = str(data.get("status") or "")
+    stage = _current_stage(pipeline) or {}
+    stage_id = str(stage.get("id") or "-")
+    stage_kind = str(stage.get("kind") or "-")
+    executor = _stage_executor(stage) if stage else "worker"
+    owner = str(data.get("next_owner") or executor)
+    stages_text = ", ".join(
+        f"{item.get('id')}:{item.get('kind')}/{item.get('status')}"
+        for item in _pipeline_stages(pipeline)
+    )
+    contract_ident = identity.contract_identity(contract) or {}
+    lines = [
+        f"responsible_agent: {owner}",
+        f"task: {task_id}",
+        f"kind: {data.get('kind') or '-'}",
+        f"status: {status}",
+        f"risk: {(data.get('risk') or {}).get('level')}",
+        f"pipeline: {pipeline.get('template') or '-'} "
+        f"current={pipeline.get('current_stage') or '-'}",
+        f"stages: {stages_text}",
+        f"stage: {stage_id} kind={stage_kind} round={stage.get('round')} "
+        f"executor={executor} status={stage.get('status')}",
+        f"roadmap: {data.get('roadmap') or '-'}",
+        f"version: {version}",
+        f"branch: {branch_state['recorded'] or '-'}"
+        + (
+            f"（当前 {branch_state['observed'] or 'detached'}）"
+            if branch_state["observed"] or branch_state["detached"]
+            else ""
+        ),
+        *(
+            [f"branch warning: {branch_state['warning']}"]
+            if branch_state["warning"]
+            else []
+        ),
+        f"next_owner: {data.get('next_owner')}",
+        f"delivery: {data.get('delivery') or '-'}",
+        f"project_id: {contract_ident.get('project_id') or '-'}",
+        f"project_kind: {contract_ident.get('project_kind') or '-'}",
+        f"install_scope: {contract_ident.get('install_scope') or '-'}",
+        f"project_dir: {_task_display_dirs(contract, data)[0] or '-'}",
+        "",
+    ]
+    if status in {"ready", "rejected"}:
+        lines.extend(
+            [
+                f"当前阶段 {stage_id}（{stage_kind}）待启动。",
+                f"先运行：mf task show {task_id} --packet",
+                f"运行 mf task start {task_id} 启动阶段 {stage_id}；成功后用 mf task heartbeat 记录步骤。",
+                "只写当前阶段 allowed_paths；阶段 gate 不是新 acceptance，任务 acceptance 唯一。",
+                "任务链：阶段只按顺序推进；不得跳过前置阶段。",
+            ]
+        )
+    elif status == "rework":
+        lines.extend(
+            [
+                "review/verify 阶段结论 NEEDS_REWORK，目标阶段已回退（round+1）。",
+                f"先读取 {bundle / 'review.md'} 和 {bundle / 'review-handoff.md'}，只整改必须整改项。",
+                f"运行 mf task rework {task_id} 开始阶段 {stage_id}"
+                f"（round={stage.get('round')}；不要用 mf task start）。",
+                f"完成后更新 {bundle / 'dev-record.md'} 和 {bundle / 'handoff.md'}，再 mf task submit。",
+            ]
+        )
+    elif status == "in_progress":
+        if stage_kind in {"review", "verify"}:
+            lines.extend(
+                [
+                    f"当前是 {stage_kind} 阶段（只读）：不得修改实现代码或任务 acceptance；"
+                    "评审者必须与实现者不同 session/owner（已在 start 校验）。",
+                    f"只读任务包、diff、开发记录、交接和阶段 review_scope 内源码；"
+                    f"在 {bundle / 'review.md'} 写评审意见、{bundle / 'review-handoff.md'} 写评审交接。",
+                    "结论只能 PASS / PASS_WITH_RISK / NEEDS_REWORK / BLOCKED；"
+                    "PASS_WITH_RISK 必须写风险与接受人；NEEDS_REWORK 写原因/风险/影响/期望与必须整改项。",
+                    f"完成后 mf task submit {task_id}；由 manager 接受阶段。",
+                ]
+            )
+        elif stage_kind == "final-review":
+            lines.extend(
+                [
+                    "当前是 final-review 阶段（manager）：核对任务 acceptance、P4/REQ/证据/风险。",
+                    f"完成后 mf task submit {task_id}，再 mf task accept {task_id} --verdict PASS。",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    f"当前阶段 {stage_id}（{stage_kind}）：只写阶段 allowed_paths。",
+                    f"先运行：mf task show {task_id} --packet",
+                    f"完成后更新 {bundle / 'dev-record.md'} 和 {bundle / 'handoff.md'}，再 mf task submit。",
+                    "决策分级：D0/D1 不自行决定（写 BLOCKED/交接升级）；D2 技术决策记录结论。",
+                ]
+            )
+    elif status == "submitted":
+        lines.extend(
+            [
+                f"阶段 {stage_id} 已提交，等待 manager 接受。",
+                "先读取 dev-record/handoff/evidence 与 review 结论（若为 review 阶段）。",
+                f"运行 mf task accept {task_id} --verdict PASS|PASS_WITH_RISK|NEEDS_REWORK|BLOCKED。",
+                "PASS/PASS_WITH_RISK：推进下一阶段或完成链（任务 acceptance 唯一）。",
+                "NEEDS_REWORK：阶段 failed，回到最近实现阶段 round+1；第 3 次停止自动循环升级 manager/user。",
+                "阶段 gate 不能替代任务 acceptance；manager 不得事后追加验收项。",
+            ]
+        )
+    elif status == "blocked":
+        lines.extend(
+            [
+                "任务/阶段以 BLOCKED 提交；先读交接与证据，再裁决：",
+                "1) 改卡/扩阶段 allowed_paths 后用 mf task release/rework 恢复；"
+                "2) 开 CHG/BUG/MFP/新卡重排；3) mf task reject 并记录原因。",
+                "不得留空下一责任；评审阶段不自动推进。",
+            ]
+        )
+    elif status == "accepted":
+        lines.append("任务链已验收；规划并创建下一个任务卡。")
+    else:
+        lines.append(f"检查任务状态并决定 accept/release：mf task show {task_id}。")
+    lines.append("")
+    lines.append(
+        f"责任链：每任务后运行 mf task prompt {task_id}，明确 next_owner；"
+        "实现者不得自验收；阶段 gate 不是新 acceptance。"
+    )
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def prompt_text(project: str | Path, task_id: str) -> str:
     _, data = load_task(project, task_id)
     status = str(data.get("status"))
@@ -4997,6 +7169,8 @@ def prompt_text(project: str | Path, task_id: str) -> str:
         review_task_path, review_task = load_task(project, str(review_id))
     contract = resolve_contract(project)
     bundle = _bundle(contract, task_id)
+    if isinstance(data.get("pipeline"), dict):
+        return _prompt_pipeline(project, task_id, data, data["pipeline"], contract, bundle)
     version = _task_roadmap_version(contract, data)
     branch_state = _branch_display(contract, data)
 
@@ -5259,7 +7433,8 @@ def prompt_text(project: str | Path, task_id: str) -> str:
         lines.append(
             f"后台/长任务：用 mf task heartbeat {task_id} --state working --step <当前步骤> "
             "写关键点心跳（start 后、长命令前后、异常、submit 前）；"
-            f"manager 用 mf task watch {task_id} --timeout <秒> 有界监视（默认 notify-only）。"
+            f"manager 用 mf task watch {task_id} --until-terminal --timeout <秒> 监视终态"
+            "（默认 notify-only；非终态退出/超时不等于完成）。"
         )
     lines.append("")
     lines.append(f"责任链：每任务后运行 mf task prompt {task_id}，明确 next_owner；实现者不得自验收。")
@@ -5267,10 +7442,16 @@ def prompt_text(project: str | Path, task_id: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 后台任务监视（R3-P4-T007 / SPEC-R3-PROCESS PROC-R13 / CHG-0016）
+# 后台任务监视（R3-P4-T007 / SPEC-R3-PROCESS PROC-R13 / CHG-0016；
+# R3-P4-T052 / DP-R3-P4-1.3.3 §A 终态、classification、退出码与 --until-terminal）
 #
 # - worker 在关键点写 heartbeat.json（start 后、长命令前后、异常、submit 前）；
-# - manager 用 mf task watch 有界轮询任务状态/heartbeat/claude agents/session JSONL；
+# - manager 用 mf task watch 轮询任务状态/heartbeat/claude agents/session JSONL；
+# - 终态集合/classification/退出码见 DP §A.1–A.2；非终态永不 exit 0；
+# - --until-terminal 显式等待任务终态，--until-stage 等待阶段终态（阶段 submitted
+#   后继续等待 accept/链终态，不提前 done）；
+# - lease.session_id 为权威，heartbeat 只提供新鲜度/step；rework 后 heartbeat 与
+#   lease 不一致按 stale-heartbeat 继续监视，不写 stuck-report、不误报完成；
 # - 默认 notify-only；--stop-on-stuck 才停止匹配的 background agent；
 # - 不做真实 spawn、自动回调，也不解析 TUI/CPU/内存/ML。
 # ---------------------------------------------------------------------------
@@ -5279,16 +7460,30 @@ HEARTBEAT_STATES = ("working", "waiting", "long_tool", "blocked", "error", "done
 HEARTBEAT_FILE = "heartbeat.json"
 WATCH_REPORT_FILE = "watch-report.json"
 STUCK_REPORT_FILE = "stuck-report.md"
+# DP-R3-P4-1.3.3 D1-1：任务终态与非终态集合。
+WATCH_TERMINAL_STATES = ("submitted", "accepted", "blocked", "rejected", "cancelled")
+WATCH_ATTENTION_STATES = frozenset({"blocked", "rejected", "cancelled"})
+WATCH_NONTERMINAL_STATES = ("draft", "ready", "in_progress", "rework")
+WATCH_TASK_STATUSES = WATCH_NONTERMINAL_STATES + WATCH_TERMINAL_STATES
+# DP-R3-P4-1.3.3 D1-2：classification 枚举。
+WATCH_CLASSIFICATIONS = (
+    "terminal",
+    "timeout",
+    "status_changed",
+    "stuck",
+    "stale-heartbeat",
+    "done-without-submit",
+)
 WATCH_EXIT_DONE = 0
-# SPEC-R3-PROCESS/CHG-0016：2=blocked/rework/waiting（需人工处理）；
-# 3=超时仍工作；4=超时卡死；5=done/stopped 未提交；6=legacy。
+# DP-R3-P4-1.3.3 D2-1/D2-2：0=submitted/accepted；2=blocked/rejected/cancelled；
+# 3=非终态/超时/status_changed/stale-heartbeat（rework 默认 3）；
+# 4=stuck；5=done/stopped 未提交；6=无心跳/legacy。
 WATCH_EXIT_ATTENTION = 2
 WATCH_EXIT_WORKING = 3
 WATCH_EXIT_STUCK = 4
 WATCH_EXIT_DONE_WITHOUT_SUBMIT = 5
 WATCH_EXIT_LEGACY = 6
 _CLAUDE_DONE_STATES = {"done", "completed", "stopped", "finished", "exited"}
-_WATCH_IMMEDIATE_CLASSIFICATIONS = {"done", "cancelled", "blocked", "done-without-submit"}
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -5328,7 +7523,9 @@ def heartbeat_task(
         project, resolve_contract(project), action="heartbeat"
     )
     path, data = load_task(project, task_id)
-    _ensure_task_actor(task_id, data)
+    pipeline_for_actor = _pipeline_of(data)
+    if pipeline_for_actor is None:
+        _ensure_task_actor(task_id, data)
     status = str(data.get("status") or "")
     if status != "in_progress":
         raise TaskError(
@@ -5336,6 +7533,24 @@ def heartbeat_task(
             "先运行 mf task start",
             3,
         )
+    if pipeline_for_actor is not None:
+        stage_for_actor = _current_stage(pipeline_for_actor)
+        if stage_for_actor is None or str(stage_for_actor.get("status")) != "in_progress":
+            raise TaskError(
+                f"任务 {task_id} 当前阶段未 in_progress，不能写 heartbeat；"
+                "先运行 mf task start",
+                3,
+            )
+        _stage_actor_allowed(task_id, data, stage_for_actor)
+        identity_errors = _stage_identity_errors(
+            task_id,
+            stage_for_actor,
+            actor=owner or os.environ.get("MF_WORKER_ID"),
+            session_id=roles.current_session_id(session_id),
+            action="写 heartbeat",
+        )
+        if identity_errors:
+            raise TaskError("；".join(identity_errors), 3)
     lease = data.get("lease") if isinstance(data.get("lease"), dict) else {}
     if not lease or _lease_expired(data):
         raise TaskError(
@@ -5356,6 +7571,16 @@ def heartbeat_task(
             3,
         )
     executor = str(data.get("executor_role") or data.get("owner_role") or "worker")
+    stage_fields: dict[str, Any] = {}
+    if pipeline_for_actor is not None:
+        stage_for_heartbeat = _current_stage(pipeline_for_actor)
+        if stage_for_heartbeat is not None:
+            executor = _stage_executor(stage_for_heartbeat)
+            stage_fields = {
+                "stage": stage_for_heartbeat.get("id"),
+                "stage_kind": stage_for_heartbeat.get("kind"),
+                "stage_round": stage_for_heartbeat.get("round"),
+            }
     payload = {
         "task": task_id,
         "session_id": session_value,
@@ -5365,9 +7590,59 @@ def heartbeat_task(
         "note": str(note).strip() if note else None,
         "owner": str(owner or lease.get("owner") or executor),
         "lease_expires_at": lease.get("expires_at"),
+        **stage_fields,
         "at": _now(),
     }
     _write_json_atomic(path.parent / HEARTBEAT_FILE, payload)
+    return payload
+
+
+def _reset_heartbeat_for_rework(
+    contract: Path,
+    data: dict[str, Any],
+    *,
+    bundle: Path,
+    previous_lease: dict[str, Any] | None,
+    new_lease: dict[str, Any],
+) -> dict[str, Any]:
+    """rework 后重置/标记 heartbeat（DP-R3-P4-1.3.3 §A.5）。
+
+    不删除旧内容：保留旧 session 作为占位并写 reset_at/reset_by=rework；
+    watch 以 lease.session_id 为权威，会判 stale-heartbeat 并继续监视，
+    不误报 done-without-submit。写 ledger ``heartbeat.reset``。
+    """
+    previous = _read_json_file(bundle / HEARTBEAT_FILE) or {}
+    previous_lease = previous_lease if isinstance(previous_lease, dict) else {}
+    old_session = (
+        str(
+            previous.get("session_id") or previous_lease.get("session_id") or ""
+        ).strip()
+        or "legacy"
+    )
+    payload = {
+        "task": data.get("id"),
+        "session_id": old_session,
+        "state": "working",
+        "step": "rework 重置：等待新会话写 heartbeat",
+        "last_tool": previous.get("last_tool"),
+        "note": "rework 后 heartbeat 重置；lease.session_id 为权威",
+        "reset_at": _now(),
+        "reset_by": "rework",
+        "reset_from_session_id": old_session,
+        "new_session_id": new_lease.get("session_id"),
+    }
+    _write_json_atomic(bundle / HEARTBEAT_FILE, payload)
+    ledger_append(
+        contract,
+        {
+            "event": "heartbeat.reset",
+            "task": data.get("id"),
+            "reason": "rework",
+            "session_id": old_session,
+            "new_session_id": new_lease.get("session_id"),
+            "at": payload["reset_at"],
+        },
+    )
     return payload
 
 
@@ -5548,65 +7823,300 @@ def _match_agent(
     return max(same_cwd, key=_started)
 
 
-def _watch_classification(
-    task: dict[str, Any],
+def _watch_authority_lease(data: dict[str, Any]) -> dict[str, Any]:
+    """watch 权威 lease：pipeline 任务取当前阶段 lease，否则任务 lease。
+
+    DP-R3-P4-1.3.3 §A.5：lease.session_id 是权威，heartbeat 只提供新鲜度/step。
+    """
+    pipeline = _pipeline_of(data)
+    if pipeline is not None:
+        stage = _current_stage(pipeline)
+        lease = (stage or {}).get("lease")
+        if isinstance(lease, dict) and lease:
+            return dict(lease)
+    lease = data.get("lease")
+    return dict(lease) if isinstance(lease, dict) else {}
+
+
+def _watch_terminal_states(raw: Any) -> set[str]:
+    """解析 --terminal-states（逗号分隔/列表）；默认 DP §A.1 终态集合。"""
+    if raw is None:
+        return set(WATCH_TERMINAL_STATES)
+    if isinstance(raw, str):
+        items = [part.strip() for part in raw.split(",") if part.strip()]
+    else:
+        items = [str(item).strip() for item in raw if str(item).strip()]
+    if not items:
+        raise TaskError("--terminal-states 不能为空")
+    unknown = [item for item in items if item not in WATCH_TASK_STATUSES]
+    if unknown:
+        raise TaskError(
+            "--terminal-states 含未知任务状态: "
+            + ", ".join(unknown)
+            + f"；可选 {'|'.join(WATCH_TASK_STATUSES)}"
+        )
+    return set(items)
+
+
+def _watch_evaluate(
+    data: dict[str, Any],
     *,
     heartbeat: dict[str, Any] | None,
     heartbeat_age: float | None,
     session: dict[str, Any],
     agent: dict[str, Any] | None,
     stale_after: float,
-) -> tuple[str, str]:
-    status = str(task.get("status") or "")
-    if status in {"submitted", "accepted"}:
-        return "done", "任务已提交/验收"
-    if status == "cancelled":
-        return "cancelled", "任务已取消"
-    if status == "blocked":
-        return "blocked", "任务已 BLOCKED 提交，等待 manager 裁决"
-    if status in {"draft", "ready", "rework", "rejected"}:
-        return "waiting", f"任务尚未开始（{status}）"
-    if status != "in_progress":
-        return "waiting", f"任务状态 {status or '-'} 无法判定进展"
+    terminal_states: set[str],
+    until_stage: str | None,
+    until_terminal: bool,
+    legacy_exit_codes: bool,
+    initial: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """按 DP-R3-P4-1.3.3 §A.1–A.5 计算 watch 分类。
+
+    - 终态集合命中 → terminal（submitted/accepted 0；blocked/rejected/cancelled 2）；
+    - ``--until-stage`` 下任务 submitted 只是目标阶段等待 accept 的中间态（T051 R1）；
+      目标阶段已 passed/failed/blocked 时立即返回阶段终态（T053 R1）；
+    - lease.session_id 与 heartbeat.session_id 不一致 → stale-heartbeat，
+      不写 stuck-report、不报 done-without-submit；
+    - heartbeat 过期 → stuck；agent done/stopped 且 lease 会话匹配 → done-without-submit；
+    - 其余非终态 → timeout/status_changed（观察期变化）。
+    """
+    status = str(data.get("status") or "")
+    pipeline = _pipeline_of(data)
+    stage = _current_stage(pipeline) if pipeline is not None else None
+    stage_status = str((stage or {}).get("status") or "")
+    lease = _watch_authority_lease(data)
+    lease_session = str(lease.get("session_id") or "").strip() or None
+    heartbeat_session = str((heartbeat or {}).get("session_id") or "").strip() or None
     agent_state = str((agent or {}).get("state") or (agent or {}).get("status") or "")
-    if agent_state in _CLAUDE_DONE_STATES:
-        return "done-without-submit", f"claude agent 已 {agent_state} 但任务未提交"
-    if heartbeat is None or heartbeat_age is None:
-        session_age = session.get("age_seconds")
-        if session_age is not None and session_age <= stale_after:
-            return "working", "无 heartbeat，但 session JSONL 仍在更新"
-        if agent_state in {"blocked", "idle"}:
-            return "waiting", f"无 heartbeat，agent 状态 {agent_state}"
-        return "legacy", "无 heartbeat（legacy），且无法从 session/agent 判断进展"
-    heartbeat_state = str(heartbeat.get("state") or "")
-    if heartbeat_age > stale_after:
-        return (
-            "stuck",
-            f"heartbeat 已 {int(heartbeat_age)}s 未更新（stale={int(stale_after)}s）",
+    result: dict[str, Any] = {
+        "classification": "timeout",
+        "reason": "",
+        "detail": None,
+        "terminal": False,
+        "terminal_state": None,
+        "stage_terminal": False,
+        "immediate": False,
+        "changed": False,
+    }
+    marker = {
+        "status": status,
+        "heartbeat_session": heartbeat_session,
+        "stage_status": stage_status,
+    }
+    if initial is not None and marker != initial:
+        result["changed"] = True
+
+    # 1) 任务终态（链终态优先）。
+    if status in terminal_states:
+        stage_wait = (
+            until_stage is not None
+            and not until_terminal
+            and status == "submitted"
         )
-    if heartbeat_state in {"blocked", "error"}:
-        return "blocked", f"heartbeat state={heartbeat_state}"
-    if heartbeat_state == "waiting":
-        return "waiting", "heartbeat state=waiting"
+        if not stage_wait:
+            result.update(
+                classification="terminal",
+                terminal=True,
+                terminal_state=status,
+                immediate=True,
+                reason=f"任务已到达终态 {status}",
+            )
+            return result
+        target = _stage_by_id(pipeline, until_stage) if pipeline is not None else None
+        target_status = str((target or {}).get("status") or "")
+        if target_status not in {"passed", "failed", "blocked"}:
+            # T051 R1：--until-stage 下 submitted 不得提前 done；继续等待 accept/链终态。
+            result.update(
+                classification="status_changed",
+                detail="stage-submitted",
+                reason=f"任务已 submitted，继续等待阶段 {until_stage} accept/链终态",
+            )
+            return result
+        # R1（T053）：目标阶段已终态（passed/failed/blocked）时不得空等 accept，
+        # 落到第 2 段返回阶段终态（passed→exit 0，failed/blocked→exit 2）。
+
+    # 2) --until-stage 目标阶段终态（passed/failed/blocked）。
+    if until_stage is not None and pipeline is not None:
+        target = _stage_by_id(pipeline, until_stage)
+        target_status = str((target or {}).get("status") or "")
+        if target_status == "passed":
+            result.update(
+                classification="terminal",
+                stage_terminal=True,
+                immediate=True,
+                reason=f"阶段 {until_stage} 已 passed",
+            )
+            return result
+        if target_status == "failed":
+            result.update(
+                classification="terminal",
+                stage_terminal=True,
+                immediate=True,
+                detail="stage-failed",
+                reason=f"阶段 {until_stage} 已 failed",
+            )
+            return result
+        if target_status == "blocked":
+            result.update(
+                classification="terminal",
+                stage_terminal=True,
+                immediate=True,
+                detail="stage-blocked",
+                reason=f"阶段 {until_stage} 已 blocked",
+            )
+            return result
+
+    # 3) rework：非终态，等待 worker 用 mf task rework 开始。
+    if status == "rework":
+        result.update(
+            classification="status_changed",
+            detail="rework",
+            immediate=True,
+            reason="任务处于 rework（等待 worker 用 mf task rework 开始）",
+        )
+        return result
+
+    # 4) 尚未进入 in_progress（draft/ready 等）。
+    if status != "in_progress":
+        if result["changed"]:
+            result.update(
+                classification="status_changed",
+                reason=f"任务状态变化为 {status}，仍在等待",
+            )
+        else:
+            result.update(
+                classification="timeout",
+                detail="not_started",
+                reason=f"任务尚未进入执行（{status or '-'}）",
+            )
+        return result
+
+    # 5) heartbeat 与 lease 会话不一致：stale-heartbeat（A.5，优先于 stuck/done）。
+    if (
+        heartbeat is not None
+        and heartbeat_session
+        and lease_session
+        and heartbeat_session != lease_session
+    ):
+        result.update(
+            classification="stale-heartbeat",
+            detail="session-mismatch",
+            reason=(
+                f"heartbeat.session_id={heartbeat_session} 与 "
+                f"lease.session_id={lease_session} 不一致；"
+                "继续监视，不写 stuck-report、不报完成"
+            ),
+        )
+        return result
+
+    # 6) agent 会话结束：只有 lease 会话匹配才算 done-without-submit。
+    if agent_state in _CLAUDE_DONE_STATES:
+        agent_session = str(
+            (agent or {}).get("sessionId") or (agent or {}).get("session_id") or ""
+        )
+        matches = not lease_session or agent_session == lease_session
+        if matches:
+            result.update(
+                classification="done-without-submit",
+                detail="agent-done",
+                immediate=True,
+                reason=f"claude agent 已 {agent_state} 但任务未提交",
+            )
+            return result
+
+    # 7) 无 heartbeat：legacy/未写心跳（timeout detail=no_heartbeat，退出码 6）。
+    if heartbeat is None or heartbeat_age is None:
+        result.update(
+            classification="timeout",
+            detail="no_heartbeat",
+            reason="无 heartbeat（legacy/未写心跳），无法判定进展",
+        )
+        return result
+
+    heartbeat_state = str(heartbeat.get("state") or "")
+    # 8) heartbeat 过期 → stuck（写 stuck-report；stop-on-stuck 才停止）。
+    if heartbeat_age > stale_after:
+        result.update(
+            classification="stuck",
+            detail="heartbeat-stale",
+            immediate=True,
+            reason=(
+                f"heartbeat 已 {int(heartbeat_age)}s 未更新"
+                f"（stale={int(stale_after)}s）"
+            ),
+        )
+        return result
     if heartbeat_state == "done":
-        return "done-without-submit", "heartbeat state=done 但任务未提交"
-    if heartbeat_state == "long_tool":
-        return "long_tool", "heartbeat state=long_tool"
-    return "working", f"heartbeat 新鲜（{int(heartbeat_age)}s），state={heartbeat_state or 'working'}"
+        result.update(
+            classification="done-without-submit",
+            detail="heartbeat-done",
+            immediate=True,
+            reason="heartbeat state=done 但任务未提交",
+        )
+        return result
+    if heartbeat_state in {"blocked", "error", "waiting"}:
+        result.update(
+            classification="status_changed",
+            detail=f"heartbeat-{heartbeat_state}",
+            immediate=True,
+            reason=f"heartbeat state={heartbeat_state}（需要人工/等待，非终态）",
+        )
+        return result
+    if result["changed"]:
+        result.update(
+            classification="status_changed",
+            reason="观察期 heartbeat/阶段状态变化（任务仍未终态）",
+        )
+        return result
+    result.update(
+        classification="timeout",
+        detail="waiting",
+        reason=(
+            f"心跳新鲜（{int(heartbeat_age)}s），任务仍在执行"
+            f"（state={heartbeat_state or 'working'}）"
+        ),
+    )
+    return result
 
 
-def _watch_exit_code(classification: str) -> int:
-    return {
-        "done": WATCH_EXIT_DONE,
-        "cancelled": WATCH_EXIT_DONE,
-        "blocked": WATCH_EXIT_ATTENTION,
-        "waiting": WATCH_EXIT_ATTENTION,
-        "working": WATCH_EXIT_WORKING,
-        "long_tool": WATCH_EXIT_WORKING,
-        "stuck": WATCH_EXIT_STUCK,
-        "done-without-submit": WATCH_EXIT_DONE_WITHOUT_SUBMIT,
-        "legacy": WATCH_EXIT_LEGACY,
-    }.get(classification, WATCH_EXIT_LEGACY)
+def _watch_exit_code(
+    classification: str,
+    *,
+    detail: str | None = None,
+    task_status: str | None = None,
+    legacy_exit_codes: bool = False,
+) -> int:
+    """classification → 退出码（DP-R3-P4-1.3.3 §A.2）。
+
+    ``--legacy-exit-codes`` 仅把 rework 映射回 2（一版兼容）；
+    不恢复非终态 exit 0。
+    """
+    if classification == "terminal":
+        if detail in {"stage-failed", "stage-blocked"}:
+            return WATCH_EXIT_ATTENTION
+        if task_status in WATCH_ATTENTION_STATES:
+            return WATCH_EXIT_ATTENTION
+        return WATCH_EXIT_DONE
+    if classification == "stuck":
+        return WATCH_EXIT_STUCK
+    if classification == "done-without-submit":
+        return WATCH_EXIT_DONE_WITHOUT_SUBMIT
+    if classification == "stale-heartbeat":
+        return WATCH_EXIT_WORKING
+    if classification == "status_changed":
+        if legacy_exit_codes and (
+            task_status == "rework" or detail == "rework"
+        ):
+            return WATCH_EXIT_ATTENTION
+        return WATCH_EXIT_WORKING
+    # timeout 及其它非终态：无心跳/legacy 为 6，其余为 3。
+    if detail == "no_heartbeat":
+        return WATCH_EXIT_LEGACY
+    if legacy_exit_codes and task_status == "rework":
+        return WATCH_EXIT_ATTENTION
+    return WATCH_EXIT_WORKING
 
 
 def _terminate_agent_pid(pid: int) -> None:
@@ -5757,45 +8267,103 @@ def watch_task(
     stop_on_stuck: bool = False,
     session_id: str | None = None,
     agents_fetcher: Any = None,
+    until_stage: str | None = None,
+    until_terminal: bool = False,
+    terminal_states: Any = None,
+    legacy_exit_codes: bool = False,
 ) -> dict[str, Any]:
-    """有界轮询任务状态/heartbeat/claude agents/session JSONL。
+    """轮询任务状态/heartbeat/claude agents/session JSONL（DP-R3-P4-1.3.3 §A）。
 
-    退出码：0=submitted/accepted；2=blocked/rework/waiting（需人工）；
-    3=超时仍工作；4=超时卡死；5=agent 结束但任务未提交；6=legacy/无法判定。
+    退出码：0=submitted/accepted；2=blocked/rejected/cancelled（或阶段
+    failed/blocked）；3=非终态/超时/status_changed/stale-heartbeat；
+    4=stuck；5=agent 结束但未提交；6=无心跳/legacy。
+    ``until_terminal`` 等待任务进入终态集合；``until_stage`` 等待指定阶段
+    passed/failed，阶段 submitted 后继续等待 accept/链终态（T051 R1）；
+    ``legacy_exit_codes`` 仅一版兼容 rework=2，不恢复非终态 exit 0。
     """
     contract = resolve_contract(project)
     _task_project_identity_guard(project, contract, action="watch")
     path, data = load_task(project, task_id)
+    target_stage_id = str(until_stage or "").strip() or None
+    if target_stage_id is not None:
+        pipeline_guard = _pipeline_of(data)
+        if pipeline_guard is None:
+            raise TaskError(f"任务 {task_id} 没有 pipeline，不支持 --until-stage")
+        if _stage_by_id(pipeline_guard, target_stage_id) is None:
+            raise TaskError(f"任务 {task_id} 不存在阶段 {target_stage_id}")
+    resolved_terminal = _watch_terminal_states(terminal_states)
     bundle = path.parent
     project_dir = _task_project_path(contract, data)
     timeout_value = max(0, int(timeout))
     stale_after = float(max(0, int(stale)))
     interval_value = max(0, int(interval))
+    wait_mode = bool(until_terminal or target_stage_id)
     deadline = time.monotonic() + timeout_value
+    started_at = time.monotonic()
     history: list[dict[str, Any]] = []
     snapshot: dict[str, Any] = {}
+    initial_marker: dict[str, Any] | None = None
     while True:
         data = _load(path)
         heartbeat = _read_json_file(bundle / HEARTBEAT_FILE)
         heartbeat_age = _age_seconds(heartbeat.get("at")) if heartbeat else None
+        pipeline_view = _pipeline_of(data)
+        lease = _watch_authority_lease(data)
+        lease_session = str(lease.get("session_id") or "").strip() or None
         effective_session = (
             session_id
+            or lease_session
             or (heartbeat or {}).get("session_id")
             or data.get("implemented_session_id")
         )
         session = _session_snapshot(project_dir, effective_session)
-        agents = agents_fetcher() if agents_fetcher is not None else _fetch_claude_agents()
-        agent = _match_agent(agents, session_id=effective_session, project_dir=project_dir)
-        classification, reason = _watch_classification(
+        agents = (
+            agents_fetcher() if agents_fetcher is not None else _fetch_claude_agents()
+        )
+        agent = _match_agent(
+            agents, session_id=effective_session, project_dir=project_dir
+        )
+        stage_snapshot = (
+            _pipeline_stage_snapshot(_current_stage(pipeline_view))
+            if pipeline_view is not None
+            else None
+        )
+        until_stage_status: str | None = None
+        if target_stage_id is not None and pipeline_view is not None:
+            until_stage_view = _stage_by_id(pipeline_view, target_stage_id)
+            until_stage_status = (
+                str((until_stage_view or {}).get("status") or "") or None
+            )
+        evaluation = _watch_evaluate(
             data,
             heartbeat=heartbeat,
             heartbeat_age=heartbeat_age,
             session=session,
             agent=agent,
             stale_after=stale_after,
+            terminal_states=resolved_terminal,
+            until_stage=target_stage_id,
+            until_terminal=bool(until_terminal),
+            legacy_exit_codes=bool(legacy_exit_codes),
+            initial=initial_marker,
         )
-        lease = data.get("lease") if isinstance(data.get("lease"), dict) else {}
+        if initial_marker is None:
+            initial_marker = {
+                "status": str(data.get("status") or ""),
+                "heartbeat_session": (
+                    str((heartbeat or {}).get("session_id") or "").strip() or None
+                ),
+                "stage_status": str((stage_snapshot or {}).get("status") or ""),
+            }
+        classification = str(evaluation["classification"])
         checked_at = _now()
+        lease_valid = False
+        expires = str(lease.get("expires_at") or "")
+        if expires:
+            parsed_expiry = _parse_timestamp(expires)
+            lease_valid = (
+                parsed_expiry is not None and parsed_expiry > datetime.now(UTC)
+            )
         snapshot = {
             "task": task_id,
             "checked_at": checked_at,
@@ -5803,26 +8371,43 @@ def watch_task(
             "stale_seconds": stale_after,
             "interval_seconds": interval_value,
             "stop_on_stuck": bool(stop_on_stuck),
+            "until_terminal": bool(until_terminal),
+            "until_stage": target_stage_id,
+            "terminal_states": sorted(resolved_terminal),
+            "legacy_exit_codes": bool(legacy_exit_codes),
             "task_status": data.get("status"),
+            "status": data.get("status"),
+            "classification": classification,
+            "terminal": bool(evaluation["terminal"]),
+            "terminal_state": evaluation["terminal_state"],
+            "stage_terminal": bool(evaluation["stage_terminal"]),
+            "detail": evaluation["detail"],
             "next_owner": data.get("next_owner"),
+            "stage": stage_snapshot,
+            "until_stage_status": until_stage_status,
             "lease": lease,
-            "lease_valid": bool(lease) and not _lease_expired(data),
+            "lease_valid": lease_valid,
             "heartbeat": heartbeat,
             "heartbeat_age_seconds": heartbeat_age,
             "session": session,
             "agents_available": agents.get("available"),
             "agents_error": agents.get("error"),
             "agent": agent,
-            "classification": classification,
-            "reason": reason,
+            "reason": evaluation["reason"],
+            "elapsed_seconds": int(time.monotonic() - started_at),
+            "stuck_report": None,
             "history": history[-10:],
         }
         history.append(
             {
                 "at": checked_at,
                 "classification": classification,
+                "terminal": bool(evaluation["terminal"]),
+                "detail": evaluation["detail"],
+                "task_status": data.get("status"),
                 "heartbeat_age_seconds": heartbeat_age,
-                "agent_state": (agent or {}).get("state") or (agent or {}).get("status"),
+                "agent_state": (agent or {}).get("state")
+                or (agent or {}).get("status"),
                 "session_age_seconds": session.get("age_seconds"),
             }
         )
@@ -5830,31 +8415,63 @@ def watch_task(
         heartbeat_session = (
             str((heartbeat or {}).get("session_id") or "").strip() or None
         )
-        if classification == "stuck" and stop_on_stuck:
+        if classification == "stale-heartbeat":
+            # A.5：等待模式继续监视；bounded watch 报告 stale 后返回（exit 3）。
+            if not wait_mode:
+                snapshot["exit_code"] = WATCH_EXIT_WORKING
+                _write_watch_reports(bundle, snapshot, stuck=False)
+                return snapshot
+        elif classification == "stuck":
             snapshot["exit_code"] = WATCH_EXIT_STUCK
             # 证据先行：先落盘 stuck-report/watch-report，再执行停止。
             _write_watch_reports(bundle, snapshot, stuck=True)
-            snapshot["stop"] = _stop_background_agent(agent, heartbeat_session)
-            _write_watch_reports(bundle, snapshot, stuck=True)
+            if stop_on_stuck:
+                snapshot["stop"] = _stop_background_agent(
+                    agent, heartbeat_session
+                )
+                _write_watch_reports(bundle, snapshot, stuck=True)
             return snapshot
-        if classification in _WATCH_IMMEDIATE_CLASSIFICATIONS:
-            snapshot["exit_code"] = _watch_exit_code(classification)
+        elif classification in {"terminal", "done-without-submit"}:
+            snapshot["exit_code"] = _watch_exit_code(
+                classification,
+                detail=evaluation["detail"],
+                task_status=str(data.get("status") or ""),
+                legacy_exit_codes=bool(legacy_exit_codes),
+            )
             _write_watch_reports(
                 bundle,
                 snapshot,
-                stuck=classification in {"blocked", "done-without-submit"},
+                stuck=classification == "done-without-submit",
             )
+            return snapshot
+        elif classification == "status_changed" and not wait_mode:
+            snapshot["exit_code"] = _watch_exit_code(
+                classification,
+                detail=evaluation["detail"],
+                task_status=str(data.get("status") or ""),
+                legacy_exit_codes=bool(legacy_exit_codes),
+            )
+            _write_watch_reports(bundle, snapshot, stuck=False)
             return snapshot
         now = time.monotonic()
         if now >= deadline:
             break
-        sleep_for = min(interval_value, max(0.0, deadline - now)) if interval_value else 0
+        sleep_for = (
+            min(interval_value, max(0.0, deadline - now)) if interval_value else 0
+        )
         if sleep_for > 0:
             time.sleep(sleep_for)
     snapshot["timeout"] = True
-    classification = str(snapshot.get("classification") or "")
-    snapshot["exit_code"] = _watch_exit_code(classification)
-    _write_watch_reports(
-        bundle, snapshot, stuck=classification not in {"working", "long_tool"}
+    snapshot["elapsed_seconds"] = int(time.monotonic() - started_at)
+    classification = str(snapshot.get("classification") or "timeout")
+    if classification not in WATCH_CLASSIFICATIONS:
+        classification = "timeout"
+        snapshot["classification"] = classification
+    snapshot["exit_code"] = _watch_exit_code(
+        classification,
+        detail=snapshot.get("detail"),
+        task_status=str(snapshot.get("task_status") or ""),
+        legacy_exit_codes=bool(legacy_exit_codes),
     )
+    _write_watch_reports(bundle, snapshot, stuck=False)
     return snapshot

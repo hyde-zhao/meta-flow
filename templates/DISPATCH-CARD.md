@@ -26,12 +26,31 @@ next_owner: worker         # 提交后的下一责任
 fallback: manual           # manual|rerun|blocked
 check_command: mf task show <task-id> --json
 heartbeat: mf task heartbeat <task-id> --state working --step <步骤>
-watch: mf task watch <task-id> --timeout <秒>   # 默认 notify-only；--stop-on-stuck 可选
+terminal_states: [submitted, blocked, accepted, rejected, cancelled]
+watch_until: terminal      # terminal|stage:<id>|timeout
+watch_incomplete_action: background-watcher  # keep-watching|background-watcher|manager-check|stop-and-report
+watch_command: "mf task watch <task-id> --until-terminal --timeout 3600 --stale 300 --interval 30 --json"
+watch_log: <后台 watcher 日志路径>
+watch_pid: <后台 watcher pid>
 ```
 
 ## 规则
 
-- `submitted` 是唯一完成信号；`done`/`stopped` 只是会话状态，不替代 `mf task submit`。
+- **终态契约（DP-R3-P4-1.3.3 §A.4）**：`terminal_states` 默认
+  `[submitted, blocked, accepted, rejected, cancelled]`；`watch_until=terminal`。
+  `mf task watch --until-terminal` 返回 classification=`terminal`（exit 0/2）才算完成。
+- `submitted`/`accepted` 是终态；`done`/`stopped` 只是会话状态，不替代 `mf task submit`。
+- **不得以短时 working 结束回合**：派发后要么保持 watcher 到终态，要么交接后台
+  watcher 并记录 `watch_command/watch_log/watch_pid`；报告/交接前必须检查
+  `mf task show`/`mf task list` 的任务状态。
+- watch 返回 `timeout`/`status_changed`/`stale-heartbeat`（exit 3）时，按
+  `watch_incomplete_action` 继续/后台/检查，不得声称完成；`stuck`（exit 4）先写
+  `stuck-report.md`，默认 notify-only，`--stop-on-stuck` 才停止且不自动 kill；
+  `done-without-submit`（exit 5）→ BLOCKED/fallback；无心跳/legacy（exit 6）
+  按 `fallback` 处置。
+- watch 以 `lease.session_id` 为权威，heartbeat 只提供新鲜度/step；heartbeat 与 lease
+  不一致（rework 后尤其常见）→ `stale-heartbeat` 继续监视，不写 stuck-report、
+  不误报 done-without-submit。`--legacy-exit-codes` 仅一版兼容 rework=2。
 - 共享 checkout：并行任务可见彼此未提交文件；派发前用 `mf task graph` 检查写域，
   同一交付库并行任务写域必须不重叠（MFP-0011 残余风险由 manager 接受）。
 - `bgIsolation=none` 只关闭宿主 worktree 隔离；后台会话仍受任务/租约、`allowed_paths`

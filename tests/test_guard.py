@@ -311,6 +311,7 @@ def test_guard_review_task_reads_target_bundle_only(env, monkeypatch):
         root,
         "安装器改动",
         risk="high",
+        review_mode="independent",
         delivery="frontend",
         allowed_paths=["src/**"],
         acceptance=_acceptance(),
@@ -333,6 +334,14 @@ def test_guard_review_task_reads_target_bundle_only(env, monkeypatch):
     third.write_text("# third\n", encoding="utf-8")
 
     monkeypatch.setenv("MF_ROLE", "worker")
+    # M1（T050 返工）：旧 single review 任务仍可用 Write/Edit 写自己的评审文件
+    assert guard.pretool_decision(_payload("Write", sub, own)) is None
+    assert (
+        guard.pretool_decision(
+            _payload("Write", sub, _task_bundle(contract, review_id) / "review-handoff.md")
+        )
+        is None
+    )
     assert guard.pretool_decision(_payload("Read", sub, target)) is None
     assert guard.pretool_decision(_payload("Read", sub, own)) is None
     decision = guard.pretool_decision(_payload("Read", sub, third))

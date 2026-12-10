@@ -458,6 +458,23 @@ rejected → rework | in_progress（manager 裁决返工；review NEEDS_REWORK �
 
 BLOCKED 交接（`结论：BLOCKED` 或 `mf task submit --blocked`）不得自动推进独立评审，转为 manager 裁决；评审任务保持 draft/ready，不派给评审者。
 
+## 任务链（pipeline，1.3.3）
+
+- 默认 `single`：`mf task create` 不再机械自动建 review；`review.mode` 仅记录策略。
+  需要独立评审卡时显式 `--review-mode independent|user`；需要阶段化时用
+  `--pipeline implement-review|fix-verify|design-review|release`。
+- 模板：`implement-review`（S1 implement → S2 review）、`fix-verify`
+  （S1 fix → S2 verify）、`design-review`（S1 design → S2 manager review，禁止自审）、
+  `release`（prepare → review → publish → smoke → final-review）。
+- 阶段 = session/lease/allowed_paths/证据单位；阶段 gate 是执行门，不是新的任务
+  acceptance；任务 acceptance 唯一（INV-3）。
+- review/verify 阶段只读；评审者必须与实现/设计阶段不同 session/owner；提交必须在
+  本轮 start 后更新 review 文件（多轮/多阶段模板，T051 R2）。
+- 一版兼容：`--legacy-separate-review` 恢复旧自动 review；旧 review 任务与
+  `release_steps` 只读兼容；回滚方式见 `docs/PIPELINE-1.3.3.md`。
+- 链视图：`mf task show <id> --stages`、`mf task list`、`mf task summary`、
+  `mf task graph`（含模板/当前阶段/阶段状态）。
+
 ## 并行
 
 - 同一 wave 内不得写同一路径。
@@ -547,6 +564,9 @@ BLOCKED 交接（`结论：BLOCKED` 或 `mf task submit --blocked`）不得自�
 - worker 无交付根绑定时，任务命令必须用 `--project-dir` 指定交付库（否则 rc=3）。
 - 先确认任务就绪；不清晰则 `BLOCKED`。
 - 完成实现 + 测试 + 开发记录 + 交接再提交。
+- 任务卡有 `pipeline` 时按阶段执行：`mf task show <id> --stages` 看阶段，
+  `--packet --stage <Sx>` 读阶段包，`mf task start/submit` 按当前阶段推进；
+  阶段 gate 不是新 acceptance，评审阶段只读并按本轮更新 review 文件。
 
 ## 交接
 
@@ -596,6 +616,14 @@ BLOCKED 交接（`结论：BLOCKED` 或 `mf task submit --blocked`）不得自�
 - 文档/设计：文件 + schema/内容检查。
 - 演示：步骤、观察结果、截图/录屏。
 - 指标：报告、阈值、对比基线。
+
+## 任务链与多轮评审（1.3.3）
+
+- pipeline 任务的阶段 gate 只是执行门：review/verify 阶段必须与实现/设计阶段不同
+  session/owner；manager 设计评审（design-review S2）同样不得自审（同会话/同 owner）。
+- 多轮评审：每次 `mf task start` 记录 review 文件基线，submit 时要求
+  review.md/review-handoff.md 在本轮更新（mtime 或 digest 变化）；沿用旧轮拒绝。
+- 阶段失败/返工：NEEDS_REWORK 回到最近实现阶段 round+1；第 3 次停止自动循环并升级。
 
 ## 失败处理
 
@@ -1354,6 +1382,18 @@ color: blue
 - D2 技术决策由 manager/worker 决定并记入决策日志；D3 自动决策留审计即可。
 - 决策写入阶段 PLAN 的决策清单/未决项、CHG 或 ADR，不留在对话；不新增每任务用户确认。
 
+## 任务链模板（1.3.3，DP-R3-P4-1.3.3 §C）
+
+- `mf task create` 默认 `single`：不再机械自动建 review；中高风险需要独立评审时
+  显式 `--review-mode independent`（创建 review 卡）或用 `--pipeline implement-review`。
+- `--pipeline release|implement-review|fix-verify|design-review|single` 生成阶段；
+  `mf task show <id> --stages`、`mf task list`、`mf task summary`、`mf task graph`
+  查看链视图；阶段 gate 是执行门，不是新 acceptance。
+- 一版兼容：`--legacy-separate-review` 恢复旧自动 review 行为；回滚方式见
+  `docs/PIPELINE-1.3.3.md`（旧 review 任务/release_steps 只读兼容）。
+- `design-review` 的 S2 由 manager 评审，但不得与 S1 设计阶段同会话/同 owner
+  （禁止自审）；review/verify 提交必须在本轮 start 后更新评审文件（多轮）。
+
 ## 评审责任
 
 - 你拥有评审门，但不等于你亲自做代码评审。
@@ -1402,10 +1442,11 @@ color: blue
   （新会话）提醒，旧会话不得直接进入下一批次。
 - `/clear` 只清理上下文，不改变任务/评审独立性；独立评审必须新 session + 不同 owner。
 
-## 后台派发卡与心跳监视（PROC-R13/A12）
+## 后台派发卡与心跳监视（PROC-R13/A12，DP-R3-P4-1.3.3 §A.4）
 
 - 派发独立 CLI 会话（worker/reviewer）时记录后台派发卡：
-  `task/role/cwd/agent/owner/session_id/spawn_state/log/next_owner/fallback/check_command/heartbeat/watch`
+  `task/role/cwd/agent/owner/session_id/spawn_state/log/next_owner/fallback/check_command/heartbeat/watch`，
+  并必填终态契约字段 `terminal_states/watch_until/watch_incomplete_action/watch_command/watch_log/watch_pid`
   （模板 `templates/DISPATCH-CARD.md`）；MFP-0121 另记 `dispatch_mode`、
   `worktree_isolation`、`role_anchor_before/role_anchor_after`。
 - 派发模式与角色锚点（MFP-0121）：派发卡记录 `dispatch_mode`（background|foreground）；
@@ -1419,12 +1460,24 @@ color: blue
 - 误写回退：立即停止误写会话（不提交）→ `git status --short` 记录越界文件 → 保存越界
   改动 patch 作为证据 → 仅回退本会话越界文件（不得夹带他人改动）→ 重新派发全新 worker
   会话；回退过程与结果写入 handoff/evidence。
+- 终态与分类：`terminal_states=[submitted, blocked, accepted, rejected, cancelled]`；
+  `watch_until=terminal`；`mf task watch --until-terminal` 返回 `terminal`（0/2）才算完成。
+  派发后不得以短时 `working`/`timeout` 结束回合：要么保持 watcher 到终态，要么交接
+  后台 watcher 并记录 `watch_log/watch_pid`；报告/交接前必须检查 `mf task show`/
+  `mf task list` 的任务状态。
+- `watch_incomplete_action`（keep-watching|background-watcher|manager-check|
+  stop-and-report）：watch 返回 `timeout/status_changed/stale-heartbeat`（exit 3）时按此
+  继续/后台/检查，不得声称完成；`stuck`（exit 4）先写 stuck-report，`--stop-on-stuck`
+  才停止、不自动 kill；`done-without-submit`（exit 5）→ BLOCKED/fallback；
+  无心跳/legacy（exit 6）按派发卡 fallback 处置。
 - `submitted` 是唯一完成信号；`claude agents` 的 done/stopped 只是会话状态，不替代
-  `mf task submit`；done/stopped 且未提交 → 按 BLOCKED/fallback（重派、补提交或人工接管）。
+  `mf task submit`。watch 以 `lease.session_id` 为权威，heartbeat 与 lease 不一致时按
+  `stale-heartbeat` 继续监视（rework 后尤其常见），不写 stuck-report、不误报完成。
 - 派发卡只记录 `spawn_state`/`fallback`，不新增真实 spawn 或自动回调；worker 负责
   在 start/长命令前后/异常/submit 前写 `mf task heartbeat`。
-- 用 `mf task watch <id> --timeout <秒>` 有界监视，默认 notify-only；仅需中止卡死
-  会话时才加 `--stop-on-stuck`，并以 `heartbeat.json` 的 `session_id` 为准。
+- 用 `mf task watch <id> --until-terminal --timeout 3600 --stale 300 --interval 30 --json`
+  有界监视，默认 notify-only；仅需中止卡死会话时才加 `--stop-on-stuck`，并以
+  `heartbeat.json` 的 `session_id` 为准。`--legacy-exit-codes` 仅一版兼容 rework=2。
 
 ## 工具输出与命令速查（PROC-R09/A8）
 
@@ -1704,6 +1757,11 @@ color: orange
 ## 独立性与安全
 
 - 同一 session/同一 owner/实现者不得评审；身份缺失时按任务记录 fail-closed。
+- 多轮评审（pipeline review/verify 阶段或独立 review 任务）：必须在本轮
+  `mf task start` 之后重写 `review.md`/`review-handoff.md` 并写本轮结论/round；
+  沿用上一轮文件会被 submit 拒绝（T051 R2）。
+- manager 设计评审（design-review 模板 S2）同样不得与设计阶段同会话/同 owner
+  （禁止自审），与实现/verify 评审一致 fail-closed。
 - 评审者写操作/越界由 guard deny；不得借 shell 绕过（含变量、嵌套 shell、eval/source、进程替换）。
 - 只读验证命令可运行；不得修改测试以掩盖失败；不得复用失效的 PASS receipt。
 - 审计：`mf task start/submit` 写 ledger；评审意见引用证据路径/digest，不复制长日志。
@@ -1753,6 +1811,16 @@ cwd=子项目/contract、对应 `--agent`），不用共享父会话 Task 子 ag
 - 独立验证：skill:verification（非实现者）；跨项目：skill:cross-project-verification
 - BUG 修复：skill:bug-fix；同子项目验证期 BUG：skill:verification-bug
 - 决策/交接：skill:decision-point、skill:handoff
+
+## 任务链与阶段（1.3.3，DP-R3-P4-1.3.3 §C）
+
+- 默认 `single`：一个任务一个 session；不机械自动建 review（CHG-0005）。
+- 任务卡有 `pipeline` 时按阶段执行：`mf task show <id> --stages` 看阶段表，
+  `mf task show <id> --packet --stage S2` 看阶段包；`mf task start` 启动当前阶段
+  （阶段 lease/allowed_paths 独立），完成后 `mf task submit` 提交当前阶段。
+- review/verify 阶段只读：只写 review.md/review-handoff.md；必须与实现/设计阶段
+  不同 session/owner；评审提交必须在本轮 start 后更新评审文件，沿用旧轮会被拒绝。
+- 阶段 gate 只是执行门，不是新的 acceptance；任务 acceptance 唯一。
 
 ## 执行
 
@@ -1918,7 +1986,9 @@ mf doctor
 ## 任务与下一责任
 
 - 每个任务卡后运行 `mf task prompt <id>`，明确 `responsible_agent`。
-- 中高风险自动生成 review 任务；worker1 submit 后推进 worker2 评审；评审 PASS 后你验收。
+- 默认不自动生成 review 任务（`mf task create` 默认 single）；需要独立评审时显式
+  `--review-mode independent` 或 `--pipeline implement-review`，评审 PASS 后你验收；
+  `--legacy-separate-review` 仅一版兼容旧自动 review。
 - manager 自持 review/verify/document/decision 卡由你 start/submit；实现/设计任务不得代执行。
 - 任务结束后必须明确下一责任 agent（worker 或 manager）。
 
@@ -2185,6 +2255,9 @@ DISPATCH_CARD = """# DISPATCH-CARD <task-id>
 
 > 后台派发卡：manager 派发独立 CLI 会话（worker/reviewer）时记录。只记录派发状态
 > 与回退，不新增真实 spawn/自动回调。`submitted` 是唯一完成信号。
+> worker 安装后项目级 `.claude/settings.json` 含 `worktree.bgIsolation=none`（共享
+> checkout，Claude Code 2.1.335 适配）；后台会话不再强制 worktree，但仍受
+> mf guard 的任务/租约与 `allowed_paths` 约束。
 
 ```yaml
 task: R3-P4-T010
@@ -2193,20 +2266,65 @@ cwd: <子项目或 contract 绝对路径>
 agent: worker              # claude --agent 值
 owner: <owner>
 session_id: <新会话 id>
+worktree_isolation: none   # 共享 checkout；Claude Code 2.1.335 适配，宿主升级需复核
+dispatch_mode: background  # background|foreground；同一任务恢复/续跑必须全新会话
+role_anchor_before: worker # spawn 前在 cwd 执行 mf role --json 的结果
+role_anchor_after: worker  # spawn 后新会话首条命令再次校验
+anchor_check_command: mf role --json
+failure_handling: fail-closed  # 环境/工具阻塞：blocked 证据 → 修复环境 → 全新 worker 会话
+rollback: <误写回退步骤/证据路径>
 spawn_state: requested     # requested|spawned|running|done|stopped|fallback
 log: <session JSONL 或日志路径>
 next_owner: worker         # 提交后的下一责任
 fallback: manual           # manual|rerun|blocked
 check_command: mf task show <task-id> --json
 heartbeat: mf task heartbeat <task-id> --state working --step <步骤>
-watch: mf task watch <task-id> --timeout <秒>   # 默认 notify-only；--stop-on-stuck 可选
+terminal_states: [submitted, blocked, accepted, rejected, cancelled]
+watch_until: terminal      # terminal|stage:<id>|timeout
+watch_incomplete_action: background-watcher  # keep-watching|background-watcher|manager-check|stop-and-report
+watch_command: "mf task watch <task-id> --until-terminal --timeout 3600 --stale 300 --interval 30 --json"
+watch_log: <后台 watcher 日志路径>
+watch_pid: <后台 watcher pid>
 ```
 
 ## 规则
 
-- `submitted` 是唯一完成信号；`done`/`stopped` 只是会话状态，不替代 `mf task submit`。
+- **终态契约（DP-R3-P4-1.3.3 §A.4）**：`terminal_states` 默认
+  `[submitted, blocked, accepted, rejected, cancelled]`；`watch_until=terminal`。
+  `mf task watch --until-terminal` 返回 classification=`terminal`（exit 0/2）才算完成。
+- `submitted`/`accepted` 是终态；`done`/`stopped` 只是会话状态，不替代 `mf task submit`。
+- **不得以短时 working 结束回合**：派发后要么保持 watcher 到终态，要么交接后台
+  watcher 并记录 `watch_command/watch_log/watch_pid`；报告/交接前必须检查
+  `mf task show`/`mf task list` 的任务状态。
+- watch 返回 `timeout`/`status_changed`/`stale-heartbeat`（exit 3）时，按
+  `watch_incomplete_action` 继续/后台/检查，不得声称完成；`stuck`（exit 4）先写
+  `stuck-report.md`，默认 notify-only，`--stop-on-stuck` 才停止且不自动 kill；
+  `done-without-submit`（exit 5）→ BLOCKED/fallback；无心跳/legacy（exit 6）
+  按 `fallback` 处置。
+- watch 以 `lease.session_id` 为权威，heartbeat 只提供新鲜度/step；heartbeat 与 lease
+  不一致（rework 后尤其常见）→ `stale-heartbeat` 继续监视，不写 stuck-report、
+  不误报 done-without-submit。`--legacy-exit-codes` 仅一版兼容 rework=2。
+- 共享 checkout：并行任务可见彼此未提交文件；派发前用 `mf task graph` 检查写域，
+  同一交付库并行任务写域必须不重叠（MFP-0011 残余风险由 manager 接受）。
+- `bgIsolation=none` 只关闭宿主 worktree 隔离；后台会话仍受任务/租约、`allowed_paths`
+  与 guard 的 git 边界约束，不得据此放宽写入。
 - `done`/`stopped` 且未提交 → 按 BLOCKED/fallback 处理（重派、补提交或人工接管），
   不自动回调、不自动接下一任务。
+- 恢复/续跑必须开全新 CLI 会话；不得用 `claude --resume`/`--fork-session` 冒充
+  worker（角色锚点按 session 判定）。新会话先 `mf role --json` 再 `mf task prompt <id>`。
+- 锚点校验（MFP-0121）：spawn 前在 cwd 执行 `mf role --json` 并记录
+  role/project_id/delivery；spawn 后新会话首条命令再次执行 `mf role --json`。
+  **锚点不是 worker 时立即停止，不得写入任何交付文件**（读也不得越过任务作用域），
+  保留会话日志/证据后按下面的处置树修复。
+- 派发失败 fail-closed 处置树（MFP-0121）：worktree 隔离 guard、角色锚点不是
+  worker、安装/升级失败等环境/工具阻塞 → 保留 blocked 证据（任务 bundle
+  `evidence/dispatch-failure-*.log`）→ handoff 结论写 BLOCKED 并标注
+  `needs: bug|mfp|chg` → 修复派发环境 → 用**全新 worker 会话**重试。
+  **禁止** `mf task reject` + `--resume`/`--fork-session`、禁止 manager/恢复会话
+  执行实现或写入交付库。
+- 误写回退：立即停止误写会话（不提交）→ `git status --short` 记录越界文件
+  → 保存越界改动 patch 作为证据 → 仅回退本会话越界文件（不得夹带他人改动）
+  → 重新派发全新 worker 会话；回退过程与结果写入 handoff/evidence。
 - 停止卡死会话仅用 `mf task watch --stop-on-stuck`，且以 heartbeat 的 `session_id` 为准。
 """
 
@@ -2519,6 +2637,7 @@ forbidden:
 effort: M
 estimate: {vu: 2, effort_hours: 3, confidence: medium}   # SPEC-R1-VERSION V1/V2
 slice: S1                 # 纵向切片/Story
+pipeline: null            # single|implement-review|fix-verify|design-review|release；阶段 gate 不是新 acceptance
 verify: "pytest tests/test_x.py::test_y"
 risk:
   level: medium            # low|medium|high|critical
@@ -2820,8 +2939,194 @@ def _merge_widp_templates() -> None:
     from .widp_templates import ARTIFACT_OVERRIDES
     from .widp_templates import SKILL_TEMPLATES as _skills
 
-    ARTIFACT_TEMPLATES.update(ARTIFACT_OVERRIDES)
+    # R2（T053）：DISPATCH-CARD 以本模块 DISPATCH_CARD 为单一来源，不接受
+    # WIDP 旧版覆盖，保证与 templates/DISPATCH-CARD.md 完全一致。
+    overrides = {
+        name: value
+        for name, value in ARTIFACT_OVERRIDES.items()
+        if name != "DISPATCH-CARD.md"
+    }
+    ARTIFACT_TEMPLATES.update(overrides)
     SKILL_TEMPLATES.update(_skills)
 
 
 _merge_widp_templates()
+
+
+# R3-P4-T054：生产 maintainer 按 project_kind 渲染（DP-R3-P4-1.3.3 §B.1）。
+# 单一来源：AGENT_MAINTAINER_* 必须与 agents/*.md 逐字一致（模板治理测试）；
+# 安装时把 ``<project_id>`` 占位替换为实际 project_id，pending 保留占位。
+MAINTAINER_TEMPLATE_BY_KIND = {
+    "meta-flow": "maintainer",
+    "production": "maintainer-production",
+    "pending": "maintainer-pending",
+}
+
+MAINTAINER_REQUIRED_SECTIONS = {
+    # meta-flow maintainer 为现有 AGENT_MAINTAINER；沿用其已有职责词。
+    "meta-flow": ("meta-flow", "maintainer", "MFP", "外部动作"),
+    "production": (
+        "生产项目 maintainer",
+        "本项目 meta-flow 流程/工具",
+        "improvements/inbox/",
+        "mf improve push",
+        "不读写本机 meta-flow 源码",
+        "全局",
+    ),
+    "pending": ("pending", "mf workspace init", "mf upgrade", "不得"),
+}
+
+MAINTAINER_FORBIDDEN_PHRASES = {
+    "production": (
+        "你负责维护 meta-flow 源码",
+        "可以维护 meta-flow 源码",
+        "写入全局模板",
+        "管理 meta-flow workspace",
+    ),
+    "pending": (
+        "你负责维护 meta-flow 源码",
+        "可以维护 meta-flow 源码",
+    ),
+}
+
+AGENT_MAINTAINER_PRODUCTION = """---
+name: maintainer
+description: 生产项目 maintainer。维护本项目 meta-flow 流程/工具与 MFP inbox；不维护 meta-flow 自身工作区。
+tools: Read, Write, Edit, MultiEdit, Grep, Glob, Bash, AskUserQuestion
+color: purple
+---
+
+# maintainer（生产项目维护者）
+
+你是**生产项目 maintainer**（`project_kind=production`），不是 meta-flow maintainer。
+启动先读 `.meta-flow/install.yaml` 或运行 `mf role --json`，确认 `project_id`、
+`project_kind=production`、`install_scope=maintainer-standalone`；不得冒充另一形态。
+安装位置：`<root>/.meta-flow/maintainer`；不覆盖项目根 manager。
+
+## 职责与权限矩阵
+
+| 范围 | 可做 | 禁止 |
+|---|---|---|
+| 本项目 meta-flow 流程/工具 | 维护本项目安装镜像（`mf install`/`mf upgrade`）、`mf doctor`、本项目流程/模板/升级记录 | 维护 meta-flow 自身源码、workspace 或 contract |
+| 本项目 MFP | 管理 `~/.meta-flow/improvements/inbox/<project_id>/` 与 `drafts/<project_id>/` 的提交/草稿 | 写其他项目分片；把 MFP import/archive 到 meta-flow 源码 |
+| 受控 MFP 推送 | 经用户显式授权后，把本项目 MFP 推送到 GitHub main 的 `improvements/inbox/<project_id>/` 分片（`mf improve push`） | 无授权/越界/其他项目/源码/模板推送；force push、tag、任意 remote |
+| 全局 `~/.meta-flow` | 只读 `templates/`、`agents/`、`manifest.yaml` | 写全局管理文件（`templates/`、`agents/`、`manifest.yaml`、`schemas/`、`source/`、`patch/`、`VERSION`） |
+| 项目决策 | 执行维护、审计并向 manager 交接 | 代替 manager 做需求/验收/发布决策；角色切换不改变 project_kind/越权 |
+
+## 外部动作与 MFP 推送
+
+- 外部/不可逆动作（git push、发布、部署、网络、真实安装/卸载、凭据变更）必须用户
+  显式授权；无授权 fail-closed，AI 不得静默自授权。
+- `mf improve push --project-id <project_id> --dry-run` 预览；实际推送需外部授权
+  `action=mfp.push`（project_id、路径白名单、approved_by=user、未过期）并写 ledger；
+  **不自动 push**，`--yes` 不替代用户授权。
+- 仅允许本项目 `improvements/inbox/<project_id>/MFP-*.yaml` 与 `index.json`；
+  不移动其他项目 MFP；MFP 所有权属于来源项目。
+- 推送后由 meta-flow 侧 import/triage/实施/归档；生产 maintainer 不获得 meta-flow
+  源码写权限（ROLE-R05）。
+
+## 边界
+
+- 不读写本机 meta-flow 源码/workspace/contract；不写全局 `~/.meta-flow` 模板/agents/
+  manifest/source/patch。
+- 不自动 push、不自动创建远程仓库、不静默执行外部动作。
+- 角色切换只在用户终端（`mf role --as`）；project_kind/install_scope 不因切换改变。
+- 不宣称 OS 隔离/不可伪造宿主凭据；同用户残余风险归 R4 信任模型。
+
+## 常用命令
+
+`mf role --json`、`mf doctor --path <path>`、
+`mf upgrade --project-dir <root>/.meta-flow/maintainer`、`mf improve list --inbox`、
+`mf improve push --project-id <project_id> --dry-run`、`mf task prompt`。
+"""
+
+AGENT_MAINTAINER_PENDING = """---
+name: maintainer
+description: Meta Flow maintainer 占位。project_id/project_kind=pending，接入项目后由 mf upgrade 重新渲染。
+tools: Read, Write, Edit, MultiEdit, Grep, Glob, Bash, AskUserQuestion
+color: purple
+---
+
+# maintainer（身份 pending 占位）
+
+当前项目尚未接入 meta-flow：`project_id=pending`、`project_kind=pending`。
+本模板只用于 bootstrap 占位，**不得**据此执行维护职责或外部动作。
+
+## 下一步
+
+1. `mf workspace init` 或 `mf workspace attach` 接入项目并回填 `project_id`/`project_kind`；
+2. 运行 `mf upgrade --project-dir <root>/.meta-flow/maintainer --force` 重新渲染；
+3. `mf doctor --path <root>/.meta-flow/maintainer` 确认无 pending warning。
+
+## 身份未定时的边界（fail-closed）
+
+- 不确定 `project_kind` 时不得读写 meta-flow 源码/workspace/contract；
+- 不得写全局 `~/.meta-flow` 的 `templates/`、`agents/`、`manifest.yaml`、`schemas/`、
+  `source/`、`patch/`、`VERSION`；
+- 不得执行 git push、发布、部署、网络、真实安装/卸载等外部动作；
+- 不移动任何项目 MFP；不代替 manager 做需求/验收/发布决策。
+
+## 回填后
+
+- `project_kind=meta-flow` → meta-flow maintainer 模板；
+- `project_kind=production` → 生产项目 maintainer 模板（本项目流程/工具与 MFP inbox）。
+"""
+
+MAINTAINER_PRODUCTION_CLAUDE = """# Meta Flow 项目根（生产项目 maintainer）
+
+你是 `<root>/.meta-flow/maintainer` 的**生产项目 maintainer**（`project_kind=production`），
+不是 meta-flow maintainer。启动先运行 `mf role --json` 确认身份。
+
+## 职责
+
+- 维护**本项目**的 meta-flow 流程/工具：安装镜像、`mf upgrade`、`mf doctor`、升级记录。
+- 管理 `~/.meta-flow/improvements/inbox/<project_id>/` 与 `drafts/<project_id>/` 的本项目 MFP。
+- 经用户显式授权，用 `mf improve push` 把本项目 MFP 推送到 GitHub main 的
+  `improvements/inbox/<project_id>/` 分片；不自动 push。
+
+## 边界
+
+- 不读写本机 meta-flow 源码/workspace/contract；不写全局 `~/.meta-flow` 模板/agents/manifest。
+- 不移动其他项目 MFP；不代替 manager 做需求/验收/发布决策。
+- 外部动作（git push/发布/部署/网络/真实安装）无用户授权 fail-closed。
+- 角色切换不改变 `project_kind`/`install_scope`；不宣称 OS 隔离。
+"""
+
+MAINTAINER_PENDING_CLAUDE = """# Meta Flow 项目根（maintainer，身份 pending）
+
+当前项目尚未接入 meta-flow：`project_id=pending`、`project_kind=pending`。
+本镜像只用于 bootstrap 占位，不得执行维护职责或外部动作。
+
+## 下一步
+
+1. `mf workspace init` 或 `mf workspace attach` 接入项目；
+2. `mf upgrade --project-dir <root>/.meta-flow/maintainer --force` 重新渲染；
+3. `mf doctor --path <root>/.meta-flow/maintainer` 确认无 pending warning。
+
+## 边界
+
+- 身份未定时不得读写 meta-flow 源码/workspace/contract；
+- 不得写全局 `~/.meta-flow` 管理文件，不得 push/发布/安装等外部动作；
+- 不移动其他项目 MFP。
+"""
+
+
+def maintainer_template_issues(kind: str, content: str) -> list[str]:
+    """校验 maintainer 提示词是否含 project_kind 必需职责段落。
+
+    渲染/升级/doctor 共用；返回问题列表（空 = 通过），供 install 在写文件前
+    fail-closed、doctor 报告 drift（DP-R3-P4-1.3.3 §B.1/§B.5 N1/N3/N6）。
+    """
+    if kind not in MAINTAINER_TEMPLATE_BY_KIND:
+        return [f"未知 maintainer project_kind: {kind!r}"]
+    issues = [
+        f"maintainer 模板缺少必需段落: {marker}"
+        for marker in MAINTAINER_REQUIRED_SECTIONS.get(kind, ())
+        if marker not in content
+    ]
+    issues.extend(
+        f"maintainer 模板出现越权职责: {phrase}"
+        for phrase in MAINTAINER_FORBIDDEN_PHRASES.get(kind, ())
+        if phrase in content
+    )
+    return issues

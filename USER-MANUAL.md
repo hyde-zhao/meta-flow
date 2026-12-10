@@ -1,6 +1,6 @@
 # Meta Flow 用户手册
 
-> 适用版本：meta-flow **1.3.2**（V1/R3 1.3.x）。R2 1.2.x、R1 1.1.x 与 R0 1.0.x 为历史版本，仅作迁移参考。
+> 适用版本：meta-flow **1.3.3**（V1/R3 1.3.x）。R2 1.2.x、R1 1.1.x 与 R0 1.0.x 为历史版本，仅作迁移参考。
 > 本手册描述 R3 的 P1–P6 发布列车、角色职责/流程可用性治理与信息流/任务流程；具体参数以 `mf <命令> --help` 为准。
 
 ## 目录
@@ -17,7 +17,7 @@
 
 ### 0.1 版本规则
 
-- 版本公式：`x.y.z = V.R.patch`。当前 **V1/R3 = 1.3.x（工具版本 1.3.2）**；
+- 版本公式：`x.y.z = V.R.patch`。当前 **V1/R3 = 1.3.x（工具版本 1.3.3）**；
   V1/R2 = 1.2.x（已发布，历史）；V1/R1 = 1.1.x（已关闭，历史）；V1/R0 = 1.0.x（已关闭，历史）。
 - 版本单一来源：`pyproject.toml`、源码 `__version__`、`delivery.yaml`、
   `RELEASE-NOTES.md` 与发布清单 `release/RELEASE-<version>.yaml` 必须一致；
@@ -27,7 +27,45 @@
 - 每个 R 的生命周期固定为 P1–P6；P3 首发 `x.y.0`，P4/P5 维护 `x.y.z`，
   P6 关闭。R2+ 不再使用 `flow_profile`。
 
-### 0.2 1.3.2 变化摘要
+### 0.2 1.3.3 变化摘要
+
+1.3.3（V1/R3 P4）主题是**watch 终态、生产 maintainer 与任务链**（REQ-0032；
+用户 D1-3/D1-4 将 pipeline 并入本版本）：
+
+- **watch 终态**：`mf task watch` 输出
+  `classification=terminal|timeout|status_changed|stuck|stale-heartbeat|done-without-submit`；
+  **非终态不再 exit 0**；新增 `--until-terminal`/`--terminal-states`/
+  `--until-stage`。退出码：0 终态 submitted/accepted，2 blocked/rejected/
+  cancelled，3 非终态/超时/status_changed/stale-heartbeat，4 stuck，5
+  done-without-submit，6 无心跳/legacy；`rework` 由 2 改为 3。
+  `--legacy-exit-codes` 仅一版兼容 `rework`。`mf task rework` 重置 heartbeat，
+  watch 以 `lease.session_id` 为权威，旧会话 heartbeat 判 `stale-heartbeat`
+  继续监视，不误报完成。
+- **任务链（pipeline）**：`mf task create --pipeline
+  {implement-review,fix-verify,design-review,release}` 建链；链是验收/用户
+  可见单位，阶段是 session/lease/allowed_paths/证据单位；**默认不再机械创建
+  review 任务**（`--legacy-separate-review` 一版兼容）。旧任务无 `pipeline`
+  等价 `single`，只读兼容；`mf task show --stages`/`--packet --stage <Sx>`、
+  `mf task list` 的 `chain=`、`mf task summary`/`graph` 显示链进度。
+- **生产 maintainer**：`mf install claude --agent maintainer` 与 `mf upgrade`
+  按 `project_kind` 渲染 meta-flow/production/pending 模板；生产模板明确
+  维护本项目 meta-flow 流程/工具、管理
+  `~/.meta-flow/improvements/inbox|drafts/<project_id>/`、不读写本机
+  meta-flow 源码/全局管理文件；`doctor` 检查模板/身份/必需段落。
+- **缺陷修复**：BUG-0031（回归 2 failed）、BUG-0032（生产 maintainer
+  guard 跨项目直写未拒绝）、BUG-0033（回归 25 failed + rework TypeError）；
+  均经非修复者独立复验（verified）。
+- **未交付（不得宣称完成）**：REQ-0032 A5 `mf improve push` 受控 MFP 推送
+  跳过（T057，post-release），推送仍走全局 inbox + meta-flow maintainer
+  归档；MFP-quant-lab-0013 A8/A10/A11（移动登记/消费/对账）defer 1.3.4
+  （T059）。生产 maintainer 模板中的 `mf improve push` 指引在 1.3.3 不可用。
+- **残余风险**（发布门确认）：watch 退出码与默认评审行为变化影响旧脚本/
+  习惯（legacy 开关仅一版）；release 链 dogfood 或 legacy 回退由 manager 在
+  发布记录确认；1.3.2 及更早已接受风险不变。
+- **专题文档**：`docs/UPGRADE-1.3.3.md`、`docs/MAINTAINER-1.3.3.md`、
+  `docs/PIPELINE-1.3.3.md`。
+
+### 0.3 1.3.2 变化摘要
 
 1.3.2（V1/R3 P4）是发布/升级链、派发批次与记录模式治理的补丁发布
 （REQ-0031，方案 M）：
@@ -60,7 +98,7 @@
   `docs/BACKGROUND-WORKER-1.3.2.md`、`docs/RECORD-MODE-1.3.2.md`、
   `docs/DISPATCH-FAILURE-1.3.2.md`。
 
-### 0.3 1.3.1 变化摘要
+### 0.4 1.3.1 变化摘要
 
 1.3.1（V1/R3 P4）主题是**上下文与文档冗余治理**（REQ-0030；SP-06 W1–W3）：
 
@@ -77,7 +115,7 @@
 - **残余风险**（发布门确认）：W4 独立验证 PASS_WITH_RISK，F1/F2 由发布门确认；
   1.3.0 已接受风险（BUG-0026/0019/0020 等）不变。
 
-### 0.4 1.3.0 变化摘要
+### 0.5 1.3.0 变化摘要
 
 1.3.0（V1/R3）是 R3 首发，主题是**角色职责与流程可用性治理**：
 
@@ -96,7 +134,7 @@
 - **残余风险**（发布门确认）：BUG-0026（R4）、BUG-0019/0020（R4）、F5/F7/F9、
   T014 R1–R4；REQ-0014/0022 保留长远目标。
 
-### 0.5 1.2.0 变化摘要
+### 0.6 1.2.0 变化摘要
 
 1.2.0（V1/R2）是 R2 首发，主题是**R 版本发布列车 P1–P6 + 工作项交付管线（WIDP）**：
 
@@ -108,7 +146,7 @@
 - WIDP：WI→RP→DTP→DP/SPM→SP→IT；DP/TASK 模板新增 `spec_packages`/
   `spec_package`/`spec_acceptance` 字段。
 
-### 0.6 1.1.0 变化摘要（历史）
+### 0.7 1.1.0 变化摘要（历史）
 
 1.1.0 不是 1.0.x 的补丁，而是 R1 流程与工具的整体换代：
 
@@ -126,7 +164,7 @@
   submit→inbox→import 有负例回归。
 - **范围调整**：DSH/试点验证移出 R1，不随 1.1.0 交付。
 
-### 0.7 阅读路径
+### 0.8 阅读路径
 
 | 角色 | 建议顺序 |
 |---|---|
@@ -786,7 +824,8 @@ mf work show WP-01
 ### 4.4 任务、评审与返工
 
 ```bash
-# manager 创建任务（必须绑定子项目；中高风险会自动生成 review 任务）
+# manager 创建任务（必须绑定子项目；默认 single，不自动生成 review 任务；
+# 需要独立评审时用 --pipeline implement-review|fix-verify 或 --review-mode independent）
 mf task create --title "实现 X" --risk high --delivery backend \
   --allowed-path "src/**" --acceptance "命令 mf X 成功" \
   --estimate "{vu: 2, effort_hours: 3, confidence: medium}" \
@@ -804,9 +843,10 @@ mf task prompt R1-P1-T001
 mf task create --title "P4 轻量任务" --delivery backend --spec-lite spec-lite.yaml \
   --allowed-path "src/**" --acceptance "测试通过"
 
-# worker 心跳与 manager 后台监控（1.3.1）
+# worker 心跳与 manager 后台监控（1.3.1 引入；1.3.3 终态语义）
 mf task heartbeat R3-P4-T001 --state working --step "实现 X" --last-tool Bash
 mf task watch R3-P4-T001 --timeout 1800 --stale 300 --interval 10
+mf task watch R3-P4-T001 --until-terminal --timeout 3600 --stale 300 --json
 mf task watch R3-P4-T001 --timeout 600 --stale 120 --stop-on-stuck --json
 
 # 独立评审（review 任务，未参与实现）
@@ -852,12 +892,22 @@ mf task accept R1-P1-T001 --verdict PASS
 - 评审包按 `reviews` 目标嵌入被评审任务的摘要/关键 hunk/证据索引；证据缺失显式报错；
   超预算输出 `## Truncation notice`，用 `mf context expand --reason packet_missing`
   只读补读。
-- **心跳与后台监视（1.3.1）**：worker 在 start 后、长命令前后、异常时与 submit 前
-  `mf task heartbeat <task> --state ...`（working 默认/waiting/long_tool/blocked/
-  error/done；仅 in_progress 且 lease 有效可写）；manager 用
-  `mf task watch <task> --timeout/--stale/--interval`，默认 notify-only，
-  `--stop-on-stuck` 只停止 heartbeat.session_id 匹配的 background agent；
-  报告与退出码见 `docs/HEARTBEAT-WATCH-1.3.1.md`。
+- **心跳与后台监视（1.3.1 引入，1.3.3 终态语义）**：worker 在 start 后、长命令
+  前后、异常时与 submit 前 `mf task heartbeat <task> --state ...`（working 默认/
+  waiting/long_tool/blocked/error/done；仅 in_progress 且 lease 有效可写）。
+  manager 用 `mf task watch <task> --timeout/--stale/--interval` 有界轮询，
+  输出 `classification`（terminal/timeout/status_changed/stuck/stale-heartbeat/
+  done-without-submit）；**非终态不 exit 0**。需要等任务真正结束时用
+  `--until-terminal`（终态默认 submitted/blocked/accepted/rejected/cancelled，
+  可用 `--terminal-states` 覆盖）；链任务可用 `--until-stage <Sx>` 等阶段终态。
+  退出码：0 终态 submitted/accepted，2 blocked/rejected/cancelled，3 非终态/
+  超时/status_changed/stale-heartbeat，4 stuck，5 done-without-submit，6 无心跳/
+  legacy；`rework` 为 3，旧脚本可加 `--legacy-exit-codes` 一版把 rework 映射回 2
+  （不恢复非终态 exit 0）。`mf task rework` 重置 heartbeat，watch 以
+  `lease.session_id` 为权威：旧会话 heartbeat 判 stale-heartbeat 继续监视，
+  不误报 done-without-submit。默认 notify-only；`--stop-on-stuck` 只停止
+  heartbeat.session_id 匹配的 background agent；`done/stopped` 会话状态不代替
+  `submitted` 终态。
 
 **状态与流转**：
 
@@ -873,6 +923,8 @@ mf task accept R1-P1-T001 --verdict PASS
 - **发布任务**：每个版本一个 release task（`release_version` 字段）；步骤表写
   `step/executor/next_owner/evidence/gate`，每一步交接前 `next_owner` 必填，
   `mf task prompt` 显示下一责任；发布≠关闭，归档/REPORT/close 归 P6。
+  1.3.3 起可 `--pipeline release` 建发布链（prepare→review→publish→smoke→
+  final-review，阶段共享一个任务 ID 与验收）；legacy `release_steps` 只读兼容。
 - `mf task submit` 只校验本任务变更：并行任务按活动窗口隔离；单任务越界仍拒绝；
   diff.patch 包含未跟踪新增文件；task start 前的未跟踪文件与 gitignored 构建产物
   不阻塞提交（MFP-0030）。
@@ -952,6 +1004,12 @@ mf dev improve update MFP-0001 --status verified --version 1.1.0 --commit <sha>
 
 - 本地 ID：`MFP-<project>-<seq>`；只有 meta-flow maintainer 可归档/同步；
   非 maintainer 归档/同步拒绝（rc=3）。
+- **生产 maintainer（1.3.3）**：安装镜像按 `project_kind=production` 渲染，
+  维护本项目 meta-flow 流程/工具，管理
+  `~/.meta-flow/improvements/inbox|drafts/<project_id>/`；不读写本机 meta-flow
+  源码/全局管理文件，不代替 manager 决策。本项目 MFP 推送仍走“全局 inbox →
+  meta-flow maintainer 导入/归档”；`mf improve push` 受控推送在 1.3.3 未交付
+  （T057 跳过，post-release），不要按模板中该命令执行。
 - **T010/BUG-0001（N14）**：`mf dev improve import`/`update` 对 MFP 内容 id 与
   `source_record` ref 做白名单校验，拒绝 `../`、绝对路径、路径分隔符、空/保留名与
   symlink 目录/目标；inbox/open/closed/records 写入限定在 `improvements/` 内；

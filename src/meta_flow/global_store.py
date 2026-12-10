@@ -15,7 +15,9 @@ import yaml
 from . import __version__, template_sync, templates
 
 DEFAULT_REPO_URL = "git@github.com:hyde-zhao/meta-flow.git"
-TEMPLATE_VERSION = "2026-11-29.1"
+# R3-P4-T054：新增按 project_kind 渲染的 maintainer 变体模板，提升模板版本，
+# 让旧安装的 doctor/升级能识别模板落后（DP-R3-P4-1.3.3 §B.1）。
+TEMPLATE_VERSION = "2026-12-09.1"
 
 
 class GlobalStoreError(Exception):
@@ -89,6 +91,9 @@ def _managed_agent_templates() -> dict[str, str]:
         "manager": templates.AGENT_MANAGER,
         "designer": templates.AGENT_DESIGNER,
         "maintainer": templates.AGENT_MAINTAINER,
+        # R3-P4-T054：按 project_kind 渲染的 maintainer 变体（安装时选择）。
+        "maintainer-production": templates.AGENT_MAINTAINER_PRODUCTION,
+        "maintainer-pending": templates.AGENT_MAINTAINER_PENDING,
         "worker": templates.AGENT_WORKER,
         "reviewer": templates.AGENT_REVIEWER,
     }
@@ -99,6 +104,8 @@ def _managed_claude_templates() -> dict[str, str]:
         "CLAUDE.manager.md": templates.MANAGER_CLAUDE,
         "CLAUDE.designer.md": templates.DESIGNER_CLAUDE,
         "CLAUDE.maintainer.md": templates.MAINTAINER_CLAUDE,
+        "CLAUDE.maintainer-production.md": templates.MAINTAINER_PRODUCTION_CLAUDE,
+        "CLAUDE.maintainer-pending.md": templates.MAINTAINER_PENDING_CLAUDE,
         "CLAUDE.worker.md": templates.WORKER_CLAUDE,
     }
 

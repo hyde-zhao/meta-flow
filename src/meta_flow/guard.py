@@ -273,22 +273,29 @@ def _maintainer_project_isolation_error(
     project_kind: str | None,
     own_project_id: str | None,
 ) -> str | None:
-    """ROLE-R05：生产 maintainer 不得读写 meta-flow 项目文件；meta-flow
-    maintainer 不写生产业务。"""
+    """ROLE-R04/R05：maintainer 不得跨项目直写。
+
+    - 生产 maintainer 只能维护本项目：写其他项目 contract/交付库一律 deny；
+      目标身份缺失/未回填时 fail-closed（不能证明属于本项目就不放行）。
+    - meta-flow maintainer 不写生产项目业务文件（仅 MFP 归档/审计只读）。
+    """
     if role != "maintainer" or path.is_relative_to(_global_home()):
         return None
     target = identity.identity_for_path(path)
     if target is None:
         return None
     target_kind = str(target.get("project_kind") or "")
-    target_pid = str(target.get("project_id") or "")
-    own_pid = str(own_project_id or "")
-    if project_kind == "production" and target_kind == "meta-flow":
-        return (
-            "生产 maintainer 不得读写 meta-flow 项目文件"
-            f"（目标 project_id={target_pid or '-'}）；仅可读全局模板/agent/manifest "
-            "并写自己项目 MFP"
-        )
+    target_pid = str(target.get("project_id") or "").strip()
+    own_pid = str(own_project_id or "").strip()
+    if project_kind == "production":
+        if not target_pid or target_pid == identity.PENDING or target_pid != own_pid:
+            return (
+                "生产 maintainer 只能维护本项目"
+                f"（project_id={own_pid or '-'}）的 contract/交付库；"
+                f"目标 project_id={target_pid or '-'} 属于其他项目/未回填，"
+                "跨项目写入 fail-closed（ROLE-R04/R05）"
+            )
+        return None
     if (
         project_kind == "meta-flow"
         and target_kind == "production"
@@ -308,7 +315,11 @@ def _maintainer_read_isolation_error(
     project_kind: str | None,
     own_project_id: str | None,
 ) -> str | None:
-    """ROLE-R05 读侧：生产 maintainer 不得读 meta-flow 项目文件。"""
+    """ROLE-R04/R05 读侧：生产 maintainer 不得读其他项目文件。
+
+    - meta-flow 项目文件一律拒绝（含源码/workspace/contract）；
+    - 其他项目的 contract/交付库同样拒绝，只允许本项目与全局模板/agent。
+    """
     if role != "maintainer" or path.is_relative_to(_global_home()):
         return None
     if project_kind != "production":
@@ -316,10 +327,20 @@ def _maintainer_read_isolation_error(
     target = identity.identity_for_path(path)
     if target is None:
         return None
-    if str(target.get("project_kind") or "") == "meta-flow":
+    target_kind = str(target.get("project_kind") or "")
+    target_pid = str(target.get("project_id") or "").strip()
+    own_pid = str(own_project_id or "").strip()
+    if target_kind == "meta-flow":
         return (
-            "生产 maintainer 不得读 meta-flow 项目文件"
-            f"（目标 project_id={target.get('project_id') or '-'}）"
+            "生产 maintainer 不得读写 meta-flow 项目文件"
+            f"（目标 project_id={target_pid or '-'}）"
+        )
+    if target_pid and target_pid != own_pid:
+        return (
+            "生产 maintainer 只能读本项目"
+            f"（project_id={own_pid or '-'}）的 contract/交付库；"
+            f"目标 project_id={target_pid} 属于其他项目，跨项目读取 fail-closed"
+            "（ROLE-R04/R05）"
         )
     return None
 
@@ -709,11 +730,14 @@ def _delivery_write_allowed(
                 return True
         return False
     for task in tasks:
-        if _matches(
-            relative,
-            [str(item) for item in task.get("allowed_paths") or []],
-            base=base,
-        ):
+        stage = _task_current_stage(task)
+        if stage is not None:
+            if _stage_readonly(stage):
+                continue
+            patterns = _stage_allowed_paths(stage)
+        else:
+            patterns = [str(item) for item in task.get("allowed_paths") or []]
+        if _matches(relative, patterns, base=base):
             return True
     return False
 
@@ -731,8 +755,16 @@ def _delivery_read_allowed(
     与任务授权一致，review_scope 只来自当前任务（继承目标 allowed_paths）。
     """
     for task in _current_tasks(tasks, session_id):
-        paths = [str(item) for item in task.get("allowed_paths") or []]
-        paths.extend(_review_scope_paths(task, None))
+        stage = _task_current_stage(task)
+        if stage is not None:
+            if _stage_readonly(stage):
+                paths = _stage_scope_paths(task, stage)
+            else:
+                paths = _stage_allowed_paths(stage)
+                paths.extend(_review_scope_paths(task, None))
+        else:
+            paths = [str(item) for item in task.get("allowed_paths") or []]
+            paths.extend(_review_scope_paths(task, None))
         if _matches(relative, paths, base=base):
             return True
     return False
@@ -911,7 +943,8 @@ def _hook_path(payload: dict[str, Any], cwd: Path) -> Path | None:
     if raw is None:
         return None
     path = Path(str(raw)).expanduser()
-    return path if path.is_absolute() else (cwd / path).resolve()
+    # BUG-0032：绝对路径同样 resolve，防止 symlink/../ 绕过跨项目隔离判定。
+    return (path if path.is_absolute() else cwd / path).resolve()
 
 
 def _worker_delivery(root: Path | None) -> str | None:
@@ -937,6 +970,104 @@ def _task_scope_operations(task: dict[str, Any]) -> list[str]:
     scope = task.get("scope")
     scope = scope if isinstance(scope, dict) else {}
     return [str(item) for item in scope.get("operations") or []]
+
+
+# ---------------------------------------------------------------------------
+# 任务链（pipeline）阶段感知（R3-P4-T050）
+# 写入只认当前阶段 allowed_paths；review/verify 阶段只读；阶段并集不放行。
+# ---------------------------------------------------------------------------
+PIPELINE_READONLY_STAGE_KINDS = {"review", "verify", "final-review"}
+
+
+def _task_pipeline(task: dict[str, Any]) -> dict[str, Any] | None:
+    raw = task.get("pipeline")
+    if not isinstance(raw, dict):
+        return None
+    stages = raw.get("stages")
+    if not isinstance(stages, list) or not stages:
+        return None
+    return raw
+
+
+def _task_current_stage(task: dict[str, Any]) -> dict[str, Any] | None:
+    pipeline = _task_pipeline(task)
+    if pipeline is None:
+        return None
+    current = str(pipeline.get("current_stage") or "")
+    stages = [item for item in pipeline.get("stages") or [] if isinstance(item, dict)]
+    for item in stages:
+        if str(item.get("id") or "") == current:
+            return item
+    return stages[0] if stages else None
+
+
+def _stage_readonly(stage: dict[str, Any] | None) -> bool:
+    return str((stage or {}).get("kind") or "") in PIPELINE_READONLY_STAGE_KINDS
+
+
+def _stage_allowed_paths(stage: dict[str, Any] | None) -> list[str]:
+    return [
+        str(item) for item in (stage or {}).get("allowed_paths") or [] if str(item)
+    ]
+
+
+def _stage_scope_paths(task: dict[str, Any], stage: dict[str, Any]) -> list[str]:
+    """review/verify 阶段可读范围：阶段 review_scope + 之前实现阶段 allowed。"""
+    pipeline = _task_pipeline(task)
+    if pipeline is None:
+        return []
+    paths = [str(item) for item in stage.get("review_scope") or [] if str(item)]
+    if _stage_readonly(stage):
+        stages = [
+            item for item in pipeline.get("stages") or [] if isinstance(item, dict)
+        ]
+        for item in stages:
+            if str(item.get("id")) == str(stage.get("id")):
+                break
+            paths.extend(
+                str(one) for one in item.get("allowed_paths") or [] if str(one)
+            )
+    return list(dict.fromkeys(item for item in paths if item))
+
+
+def _stage_identity_session(stage: dict[str, Any] | None) -> str:
+    """阶段身份会话（R3-P4-T050 M2）：review/verify 只认 independence，
+    实现阶段认阶段 lease；缺失返回空串（调用方 fail-closed）。"""
+    if stage is None:
+        return ""
+    if _stage_readonly(stage):
+        independence = stage.get("independence")
+        independence = independence if isinstance(independence, dict) else {}
+        return str(independence.get("session_id") or "").strip()
+    lease = stage.get("lease")
+    lease = lease if isinstance(lease, dict) else {}
+    return str(lease.get("session_id") or "").strip()
+
+
+def _stage_session_match(stage: dict[str, Any] | None, session_id: str | None) -> bool:
+    expected = _stage_identity_session(stage)
+    actual = roles.current_session_id(session_id)
+    return bool(expected) and bool(actual) and expected == actual
+
+
+def _task_process_write(
+    relative: str, task: dict[str, Any], *, session_id: str | None = None
+) -> bool:
+    """阶段流程文件写白名单：review/verify 只写评审文件且必须是该阶段评审会话，
+    实现写 handoff/dev-record；旧任务无 pipeline 时保持原白名单（M1）。"""
+    posix = "/" + relative.replace("\\", "/")
+    if "/tasks/" not in posix:
+        return False
+    in_evidence = "/evidence/" in posix or posix.endswith("/evidence")
+    stage = _task_current_stage(task)
+    if stage is None:
+        return _contract_process_write(relative)
+    name = Path(relative).name
+    if _stage_readonly(stage):
+        if not _stage_session_match(stage, session_id):
+            return False
+        return name in {"review.md", "review-handoff.md"} or in_evidence
+    return name in {"handoff.md", "dev-record.md"} or in_evidence
 
 
 def _current_roadmap(contract: Path) -> str:
@@ -972,15 +1103,26 @@ def _active_tasks(contract: Path, delivery: str | None) -> list[dict[str, Any]]:
 
 
 def _task_session_ids(task: dict[str, Any]) -> list[str]:
-    """任务绑定的会话 id：lease（新任务）、评审独立性、实现提交记录。"""
+    """任务绑定的会话 id：lease（新任务/阶段）、评审独立性、实现提交记录。"""
     ids: list[str] = []
     lease = task.get("lease") if isinstance(task.get("lease"), dict) else {}
     review = task.get("review") if isinstance(task.get("review"), dict) else {}
     independence = (
         review.get("independence") if isinstance(review.get("independence"), dict) else {}
     )
+    stage = _task_current_stage(task)
+    stage_lease = (
+        stage.get("lease") if isinstance((stage or {}).get("lease"), dict) else {}
+    )
+    stage_independence = (
+        stage.get("independence")
+        if isinstance((stage or {}).get("independence"), dict)
+        else {}
+    )
     for value in (
         lease.get("session_id"),
+        stage_lease.get("session_id"),
+        stage_independence.get("session_id"),
         independence.get("session_id"),
         task.get("implemented_session_id"),
     ):
@@ -1184,6 +1326,13 @@ def _review_scope_paths(task: dict[str, Any], contract: Path | None) -> list[str
     - verify 任务默认附加 contract specs、standards、architecture 基线。
     """
     kind = str(task.get("kind") or "")
+    stage = _task_current_stage(task)
+    if stage is not None:
+        if not _stage_readonly(stage):
+            return [
+                str(item) for item in stage.get("review_scope") or [] if str(item)
+            ]
+        return _stage_scope_paths(task, stage)
     scope = _review_scope_values(task)
     if kind == "review":
         target = str(task.get("reviews") or "")
@@ -1214,6 +1363,14 @@ def _review_scope_match(
     R3-P4-T012：只检查当前会话/当前任务；不得用其他评审任务的 scope 放行。
     """
     for task in _current_tasks(tasks, session_id):
+        stage = _task_current_stage(task)
+        if stage is not None:
+            if not _stage_readonly(stage):
+                continue
+            scope = _stage_scope_paths(task, stage)
+            if scope and _matches(relative, scope, base=base):
+                return task
+            continue
         if task.get("kind") not in {"review", "verify"}:
             continue
         scope = _review_scope_paths(task, contract)
@@ -3583,6 +3740,20 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
             "无法安全解析 shell 路径（变量/命令替换/嵌套 shell），保守拒绝"
         )
 
+    # BUG-0032：生产 maintainer 不能借变量/命令替换/eval 隐藏跨项目目标；
+    # 无法静态证明写/读目标属于本项目时 fail-closed。
+    if (
+        deny_reason is None
+        and role == "maintainer"
+        and project_kind == "production"
+        and unsafe
+        and (write_all or read_like or SECOND_EVAL_RE.search(command))
+    ):
+        deny_reason = (
+            "生产 maintainer 无法安全解析 shell 路径（变量/命令替换/嵌套 shell/"
+            "eval/source），保守拒绝；请使用显式路径"
+        )
+
     if deny_reason is None and not paths:
         return None
 
@@ -3723,7 +3894,11 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
                     if write_all:
                         deny_reason = f"返工任务只能只读验证报告: {relative}"
                         continue
-                if write_all and not _contract_process_write(relative):
+                if write_all and not _task_process_write(
+                    relative,
+                    own or {},
+                    session_id=payload.get("session_id"),
+                ):
                     deny_reason = f"worker Bash 只能写任务 bundle 流程文件: {relative}"
                     continue
                 if (
@@ -4054,14 +4229,19 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
                         "提交后不可编辑；review NEEDS_REWORK 后用 mf task rework <id> 开始，"
                         "不要用 mf task start"
                     )
-                allowed = [
-                    "dev-record.md",
-                    "handoff.md",
-                    "review.md",
-                    "review-handoff.md",
-                    "evidence/",
-                ]
-                if not any(f"/{value}" in f"/{relative}" for value in allowed):
+                stage = _task_current_stage(task)
+                if (
+                    stage is not None
+                    and _stage_readonly(stage)
+                    and not _stage_session_match(stage, payload.get("session_id"))
+                ):
+                    return deny(
+                        "评审阶段流程文件只能由该阶段评审会话写入"
+                        "（阶段 independence session 不一致，fail-closed）"
+                    )
+                if not _task_process_write(
+                    relative, task, session_id=payload.get("session_id")
+                ):
                     return deny("worker 不能写契约基线或其他任务")
                 return allow()
             if role == "manager":

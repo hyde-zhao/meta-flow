@@ -664,6 +664,87 @@ def _git_remote_add(path: Path, remote: str | None) -> None:
         raise InstallError(f"git remote add 失败: {result.stderr.strip()}")
 
 
+MAINTAINER_KINDS = ("meta-flow", "production", "pending")
+
+# R3-P4-T054：project_kind → 全局模板名 / 内嵌常量（DP-R3-P4-1.3.3 §B.1）。
+_MAINTAINER_AGENT_ATTRS = {
+    "meta-flow": "AGENT_MAINTAINER",
+    "production": "AGENT_MAINTAINER_PRODUCTION",
+    "pending": "AGENT_MAINTAINER_PENDING",
+}
+_MAINTAINER_CLAUDE_ATTRS = {
+    "meta-flow": "MAINTAINER_CLAUDE",
+    "production": "MAINTAINER_PRODUCTION_CLAUDE",
+    "pending": "MAINTAINER_PENDING_CLAUDE",
+}
+
+
+def _normalize_maintainer_kind(value: Any) -> str:
+    """校验 maintainer project_kind；非法/伪造值 fail-closed（N3）。"""
+    kind = str(value or "").strip()
+    if kind in MAINTAINER_KINDS:
+        return kind
+    raise InstallError(
+        f"maintainer project_kind 非法: {kind!r}；"
+        "仅支持 meta-flow|production|pending（ROLE-R01/R07）"
+    )
+
+
+def _maintainer_template_names(kind: str) -> tuple[str, str]:
+    """返回该 project_kind 的全局 agent/CLAUDE 模板相对路径。"""
+    suffix = "" if kind == "meta-flow" else f"-{kind}"
+    return f"agents/maintainer{suffix}.md", f"CLAUDE.maintainer{suffix}.md"
+
+
+def _render_maintainer_content(content: str, project_id: Any) -> str:
+    """把模板中的 ``<project_id>`` 占位替换为实际项目 id；pending 保留占位。"""
+    value = str(project_id or "").strip()
+    if value and value != identity.PENDING:
+        return content.replace("<project_id>", value)
+    return content
+
+
+def _maintainer_templates(
+    kind: str,
+    project_id: Any,
+    *,
+    plan: dict[str, Any] | None = None,
+    dry_run: bool = False,
+) -> tuple[str, str]:
+    """按 project_kind 选择并校验 maintainer agent/CLAUDE 模板。
+
+    - 模板必需段落/越权职责校验失败时抛 ``InstallError``（写文件前 fail-closed，
+      N1/N3/N6；保留原安装镜像）。
+    - dry-run 时与真实升级使用同一模板选择（MFP-0115）。
+    """
+    agent_name, claude_name = _maintainer_template_names(kind)
+    agent_content = _global_template(
+        agent_name,
+        getattr(templates, _MAINTAINER_AGENT_ATTRS[kind]),
+        plan=plan,
+        dry_run=dry_run,
+    )
+    claude_content = _global_template(
+        claude_name,
+        getattr(templates, _MAINTAINER_CLAUDE_ATTRS[kind]),
+        plan=plan,
+        dry_run=dry_run,
+    )
+    agent_content = _render_maintainer_content(agent_content, project_id)
+    claude_content = _render_maintainer_content(claude_content, project_id)
+    issues = templates.maintainer_template_issues(kind, agent_content)
+    if issues:
+        raise InstallError(
+            "maintainer 模板不符合 project_kind 职责，拒绝安装/升级: "
+            + "；".join(issues)
+        )
+    return agent_content, claude_content
+
+
+def _maintainer_identity_status(kind: str) -> str:
+    return "pending" if kind == identity.PENDING else "complete"
+
+
 def _install_identity_fields(
     *,
     role: str,
@@ -735,13 +816,59 @@ def install_root(
         "reviewer",
     ]
 
+    # R3-P4-T054：standalone maintainer 先确定项目身份，再按 project_kind 渲染
+    # （production/meta-flow/pending 占位），避免把生产项目渲染成 meta-flow 维护者。
+    if is_standalone:
+        from .workspace import find_workspace_root, resolve_contract
+
+        if workspace_root is not None:
+            ws = Path(workspace_root).expanduser().resolve()
+        else:
+            ws = find_workspace_root(project) or project
+        if contract_dir is not None:
+            cd: Path | None = Path(contract_dir).expanduser().resolve()
+        else:
+            try:
+                cd = resolve_contract(ws)
+            except Exception:
+                cd = None
+    else:
+        ws, cd = project, None
+
+    identity_fields = _install_identity_fields(
+        role="maintainer" if is_standalone else "manager",
+        workspace_root=ws,
+        contract_dir=cd,
+        project=project,
+    )
+    maintainer_kind = "meta-flow"
+    maintainer_agent_content: str | None = None
+    maintainer_claude_body: str | None = None
+    maintainer_warnings: list[str] = []
+    if is_standalone:
+        maintainer_kind = _normalize_maintainer_kind(identity_fields["project_kind"])
+        maintainer_agent_content, maintainer_claude_body = _maintainer_templates(
+            maintainer_kind, identity_fields["project_id"]
+        )
+        if maintainer_kind == identity.PENDING:
+            maintainer_warnings.append(
+                "maintainer 安装为 pending 占位：完成 mf workspace init/attach 或 "
+                "mf upgrade 后回填 project_id/project_kind（ROLE-R07）"
+            )
+
     files: list[dict[str, Any]] = []
     for name in agents:
-        content = _global_template(f"agents/{name}.md", getattr(templates, f"AGENT_{name.upper()}"))
+        if name == "maintainer" and is_standalone and maintainer_agent_content is not None:
+            content = maintainer_agent_content
+        else:
+            content = _global_template(
+                f"agents/{name}.md", getattr(templates, f"AGENT_{name.upper()}")
+            )
         files.append(_install_file(project, Path(".claude/agents") / f"{name}.md", content, force))
 
     if is_standalone:
-        manager_body = _global_template("CLAUDE.maintainer.md", templates.MAINTAINER_CLAUDE)
+        assert maintainer_claude_body is not None
+        manager_body = maintainer_claude_body
     else:
         manager_body = _workspace_claude_import(project) or _global_template(
             "CLAUDE.manager.md", templates.MANAGER_CLAUDE
@@ -770,29 +897,6 @@ def install_root(
         project, "maintainer" if is_standalone else "manager", force
     )
 
-    if is_standalone:
-        from .workspace import find_workspace_root, resolve_contract
-
-        if workspace_root is not None:
-            ws = Path(workspace_root).expanduser().resolve()
-        else:
-            ws = find_workspace_root(project) or project
-        if contract_dir is not None:
-            cd: Path | None = Path(contract_dir).expanduser().resolve()
-        else:
-            try:
-                cd = resolve_contract(ws)
-            except Exception:
-                cd = None
-    else:
-        ws, cd = project, None
-
-    identity_fields = _install_identity_fields(
-        role="maintainer" if is_standalone else "manager",
-        workspace_root=ws,
-        contract_dir=cd,
-        project=project,
-    )
     manifest = {
         "schema": INSTALL_SCHEMA,
         "role": "maintainer" if is_standalone else "manager",
@@ -815,6 +919,18 @@ def install_root(
         "readme": {"path": str(README_REL), "created": readme_created},
     }
     if is_standalone:
+        manifest["template"] = templates.MAINTAINER_TEMPLATE_BY_KIND[maintainer_kind]
+        manifest["identity_status"] = _maintainer_identity_status(maintainer_kind)
+        manifest["prompt_digest"] = _digest_text(maintainer_agent_content or "")
+        manifest["maintainer"] = {
+            "project_kind": maintainer_kind,
+            "template": manifest["template"],
+            "identity_status": manifest["identity_status"],
+            "required_sections": list(
+                templates.MAINTAINER_REQUIRED_SECTIONS.get(maintainer_kind, ())
+            ),
+        }
+    if is_standalone:
         # 安装目录位于 <root>/.meta-flow 下，父工作区已忽略安装镜像；
         # 不写 .gitignore，避免在元数据目录内制造额外文件（MFP-0072）。
         manifest["gitignore"] = {
@@ -834,6 +950,8 @@ def install_root(
         "contract": None,
         "gitignore": manifest["gitignore"],
     }
+    if maintainer_warnings:
+        result["warnings"] = maintainer_warnings
     if init_contract:
         from .workspace import workspace_init
 
@@ -1252,14 +1370,60 @@ def upgrade_project(
     role = str(manifest.get("role", "manager"))
     agents = _auxiliary_agents(role, manifest.get("agents"))
 
-    updated: list[str] = []
-    for name in agents:
-        content = _global_template(
-            f"agents/{name}.md",
-            getattr(templates, f"AGENT_{name.upper()}"),
+    # ROLE-R07 / MFP-0111 / R3-P4-T054：upgrade 先推导身份，再按 project_kind
+    # 重新渲染 maintainer 模板（production/meta-flow/pending 占位）；非法 kind
+    # 在写任何文件前 fail-closed（N3/N6）。
+    identity_fields = _install_identity_fields(
+        role=role,
+        workspace_root=manifest.get("workspace_root") or project,
+        contract_dir=manifest.get("contract_dir") or project,
+        project=project,
+    )
+    maintainer_kind: str | None = None
+    maintainer_project_id: str | None = None
+    maintainer_agent_content: str | None = None
+    maintainer_claude_body: str | None = None
+    maintainer_warnings: list[str] = []
+    if role == "maintainer":
+        explicit_kind = str(manifest.get("project_kind") or "").strip()
+        if explicit_kind and explicit_kind != identity.PENDING:
+            maintainer_kind = _normalize_maintainer_kind(explicit_kind)
+        elif identity_fields["project_kind"] != identity.PENDING:
+            maintainer_kind = _normalize_maintainer_kind(identity_fields["project_kind"])
+        else:
+            maintainer_kind = identity.PENDING
+        manifest_project_id = str(manifest.get("project_id") or "").strip()
+        maintainer_project_id = (
+            identity_fields["project_id"]
+            if not manifest_project_id or manifest_project_id == identity.PENDING
+            else manifest_project_id
+        )
+        if maintainer_kind == identity.PENDING:
+            # pending 占位保留 <project_id> 占位，不渲染其他项目 id。
+            maintainer_project_id = identity.PENDING
+        maintainer_agent_content, maintainer_claude_body = _maintainer_templates(
+            maintainer_kind,
+            maintainer_project_id,
             plan=plan,
             dry_run=dry_run,
         )
+        if maintainer_kind == identity.PENDING:
+            maintainer_warnings.append(
+                "maintainer 身份仍为 pending：完成 mf workspace init/attach 或 "
+                "mf upgrade 后回填 project_id/project_kind（ROLE-R07）"
+            )
+
+    updated: list[str] = []
+    for name in agents:
+        if name == "maintainer" and maintainer_agent_content is not None:
+            content = maintainer_agent_content
+        else:
+            content = _global_template(
+                f"agents/{name}.md",
+                getattr(templates, f"AGENT_{name.upper()}"),
+                plan=plan,
+                dry_run=dry_run,
+            )
         info = _install_file(
             project, Path(".claude/agents") / f"{name}.md", content, force, dry_run=dry_run
         )
@@ -1297,14 +1461,10 @@ def upgrade_project(
             dry_run=dry_run,
         )
     elif role == "maintainer":
-        # MFP-0111：maintainer 独立安装目录必须使用 MAINTAINER_CLAUDE，
-        # 不得走 worker 分支渲染。
-        body = _global_template(
-            "CLAUDE.maintainer.md",
-            templates.MAINTAINER_CLAUDE,
-            plan=plan,
-            dry_run=dry_run,
-        )
+        # MFP-0111 / R3-P4-T054：按 project_kind 选择 maintainer CLAUDE 模板，
+        # 不得走 worker 分支或把生产项目渲染成 meta-flow 维护者。
+        assert maintainer_claude_body is not None
+        body = maintainer_claude_body
     else:
         body = _global_template(
             "CLAUDE.worker.md",
@@ -1322,6 +1482,14 @@ def upgrade_project(
         "managed_role": role,
         "digest": _digest_text(body),
     }
+    if role == "maintainer" and maintainer_kind is not None:
+        plan["maintainer"] = {
+            "project_kind": maintainer_kind,
+            "template": templates.MAINTAINER_TEMPLATE_BY_KIND[maintainer_kind],
+            "identity_status": _maintainer_identity_status(maintainer_kind),
+            "prompt_digest": _digest_text(maintainer_agent_content or ""),
+            "warnings": maintainer_warnings,
+        }
     if not dry_run:
         claude_path.write_text(new_claude, encoding="utf-8")
 
@@ -1339,12 +1507,7 @@ def upgrade_project(
     plan["gitignore"] = ensure_gitignore(project, dry_run=dry_run)
 
     # ROLE-R07 / MFP-0111：upgrade 回填 pending/缺失的项目身份（不覆盖显式值）。
-    identity_fields = _install_identity_fields(
-        role=role,
-        workspace_root=manifest.get("workspace_root") or project,
-        contract_dir=manifest.get("contract_dir") or project,
-        project=project,
-    )
+    # identity_fields 已在模板渲染前计算，避免 pending 安装升级时用旧身份渲染。
     if not manifest.get("project_id") or manifest.get(
         "project_id"
     ) == identity.PENDING:
@@ -1386,6 +1549,24 @@ def upgrade_project(
         manifest["tool_version"] = __version__
         manifest["template_version"] = template_version
         manifest["updated_at"] = _now()
+        # R3-P4-T054：回写按 project_kind 渲染的 maintainer 模板/digest/身份状态。
+        if role == "maintainer" and maintainer_kind is not None:
+            manifest["project_kind"] = maintainer_kind
+            if maintainer_project_id and maintainer_project_id != identity.PENDING:
+                manifest["project_id"] = maintainer_project_id
+            manifest["template"] = templates.MAINTAINER_TEMPLATE_BY_KIND[
+                maintainer_kind
+            ]
+            manifest["identity_status"] = _maintainer_identity_status(maintainer_kind)
+            manifest["prompt_digest"] = _digest_text(maintainer_agent_content or "")
+            manifest["maintainer"] = {
+                "project_kind": maintainer_kind,
+                "template": manifest["template"],
+                "identity_status": manifest["identity_status"],
+                "required_sections": list(
+                    templates.MAINTAINER_REQUIRED_SECTIONS.get(maintainer_kind, ())
+                ),
+            }
         # MFP-0111：把实际升级的 agents 清单写回安装记录，并补齐缺失的
         # files 条目（旧记录可能没有 reviewer）。
         manifest["agents"] = agents

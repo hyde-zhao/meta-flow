@@ -15,8 +15,8 @@
 | spec-authoring | designer | 编写 SPEC 并拆规格包（SP） | SPEC、SPM、SP |
 | spec-package-authoring | designer | DP/SPEC 就绪后拆 SP | spec_packages、SP 状态、验收请求 |
 | spec-mapping | designer | DP/SPM 创建/变更/评审 | 映射表、SPEC-MODULE-MATRIX、孤儿报告 |
-| work-package-plan | manager | 设计验收/PG 计划确认后规划 | SP→IT、工作包/决策/验证、后台派发卡、派发失败处置树 |
-| work-package-execution | worker | 执行 IT（P3/P4/P5） | 实现/证据/交接 |
+| work-package-plan | manager | 设计验收/PG 计划确认后规划 | SP→IT、任务链模板（默认 single）、工作包/决策/验证、后台派发卡、派发失败处置树 |
+| work-package-execution | worker | 执行 IT（P3/P4/P5；pipeline 按阶段） | 实现/证据/交接 |
 | self-verification | worker/designer | 提交前自验 L1 | L1 证据 |
 | verification | worker/designer | 独立验证 | 验证结论 |
 | bug-intake | manager | 记录 BUG/MFP、用户要求仅记录/待排期（MFP-0127） | 记录态结论、triage 下一步、回退路径 |

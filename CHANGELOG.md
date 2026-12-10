@@ -1,5 +1,61 @@
 # Changelog
 
+## 1.3.3 — 2026-12-10
+
+R3 P4 维护发布（REQ-0032：watch 终态、生产 maintainer 与任务链；用户 D1-3/D1-4
+将 pipeline 并入本版本）。完整内容见 [RELEASE-NOTES](RELEASE-NOTES.md)。
+
+### Added
+
+- `mf task watch` 终态分类（terminal/timeout/status_changed/stuck/
+  stale-heartbeat/done-without-submit）、非终态不再 exit 0、
+  `--until-terminal`/`--terminal-states`/`--until-stage`；rework 后
+  heartbeat/lease 一致（lease 为权威，旧 heartbeat 判 stale-heartbeat）。
+- 任务链 pipeline 一等对象 + 阶段执行单元：schema/状态机/阶段 lease/
+  allowed_paths/ledger/CLI/guard/packet；`mf task show --stages`、
+  `--packet --stage`、`mf task list` chain 标注、`mf task summary`/`graph`
+  链视图。
+- `mf task create --pipeline {single,implement-review,fix-verify,design-review,
+  release}`；默认不再机械创建 review 任务，`--legacy-separate-review` 一版
+  兼容；多轮评审要求本轮 `review.md`/`review-handoff.md` 已更新。
+- 生产 maintainer 按 `project_kind`（meta-flow/production/pending）渲染
+  模板与职责；`mf upgrade` 重渲染、`doctor` 检查模板/身份/必需段落；
+  `mf role --json` 输出 `identity_status`。
+- `templates/DISPATCH-CARD.md` 与 manager 提示词补 `terminal_states`/
+  `watch_until`/`watch_incomplete_action`/`watch_command`/`watch_log`/
+  `watch_pid`。
+
+### Changed
+
+- watch 退出码：0 终态 submitted/accepted；2 blocked/rejected/cancelled；
+  3 非终态/超时/status_changed/stale-heartbeat；4 stuck；5
+  done-without-submit；6 无心跳/legacy；`rework` 2→3，
+  `--legacy-exit-codes` 仅兼容 rework。
+- 旧任务（无 pipeline）/旧 review 任务/旧 `release_steps` 只读兼容；
+  `single` 为默认。
+
+### Fixed
+
+- BUG-0031（major）：全量回归 2 failed，watch stage 断言与 DISPATCH-CARD
+  文案同步；独立复验通过。
+- BUG-0032（major）：生产 maintainer guard 跨项目直写未被拒绝；补 guard
+  隔离 + `mf role --json identity_status`；独立复验通过。
+- BUG-0033（critical）：全量回归 25 failed（测试/模板未同步 + rework 路径
+  TypeError）；修复后全量 895 passed/0 failed；独立复验通过。
+
+### 未交付（不声称完成）
+
+- REQ-0032 A5 受控 MFP 推送 `mf improve push`：T057 B-push 跳过
+  （post-release），推送仍走全局 inbox + meta-flow maintainer 归档。
+- MFP-quant-lab-0013 A8/A10/A11（移动登记/消费标记/对账）：T059 B-ledger
+  defer 1.3.4。
+
+### Residual risks
+
+- watch 退出码/默认评审行为变化影响旧脚本/习惯（legacy 开关仅一版）；
+  release 链 dogfood 或 legacy 回退由 manager 在发布门记录；1.3.2 及更早已
+  接受风险不变（preflight 非防篡改、MFP-0011、BUG-0026/0019/0020 等）。
+
 ## 1.3.2 — 2026-12-07
 
 R3 P4 维护发布（REQ-0031：1.3.2 方案 M：发布/升级链、派发批次与记录模式治理）。

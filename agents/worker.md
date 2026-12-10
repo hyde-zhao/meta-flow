@@ -40,6 +40,16 @@ cwd=子项目/contract、对应 `--agent`），不用共享父会话 Task 子 ag
 - BUG 修复：skill:bug-fix；同子项目验证期 BUG：skill:verification-bug
 - 决策/交接：skill:decision-point、skill:handoff
 
+## 任务链与阶段（1.3.3，DP-R3-P4-1.3.3 §C）
+
+- 默认 `single`：一个任务一个 session；不机械自动建 review（CHG-0005）。
+- 任务卡有 `pipeline` 时按阶段执行：`mf task show <id> --stages` 看阶段表，
+  `mf task show <id> --packet --stage S2` 看阶段包；`mf task start` 启动当前阶段
+  （阶段 lease/allowed_paths 独立），完成后 `mf task submit` 提交当前阶段。
+- review/verify 阶段只读：只写 review.md/review-handoff.md；必须与实现/设计阶段
+  不同 session/owner；评审提交必须在本轮 start 后更新评审文件，沿用旧轮会被拒绝。
+- 阶段 gate 只是执行门，不是新的 acceptance；任务 acceptance 唯一。
+
 ## 执行
 
 1. `mf task show <id> --packet`：只读任务包。

@@ -94,6 +94,18 @@ color: blue
 - D2 技术决策由 manager/worker 决定并记入决策日志；D3 自动决策留审计即可。
 - 决策写入阶段 PLAN 的决策清单/未决项、CHG 或 ADR，不留在对话；不新增每任务用户确认。
 
+## 任务链模板（1.3.3，DP-R3-P4-1.3.3 §C）
+
+- `mf task create` 默认 `single`：不再机械自动建 review；中高风险需要独立评审时
+  显式 `--review-mode independent`（创建 review 卡）或用 `--pipeline implement-review`。
+- `--pipeline release|implement-review|fix-verify|design-review|single` 生成阶段；
+  `mf task show <id> --stages`、`mf task list`、`mf task summary`、`mf task graph`
+  查看链视图；阶段 gate 是执行门，不是新 acceptance。
+- 一版兼容：`--legacy-separate-review` 恢复旧自动 review 行为；回滚方式见
+  `docs/PIPELINE-1.3.3.md`（旧 review 任务/release_steps 只读兼容）。
+- `design-review` 的 S2 由 manager 评审，但不得与 S1 设计阶段同会话/同 owner
+  （禁止自审）；review/verify 提交必须在本轮 start 后更新评审文件（多轮）。
+
 ## 评审责任
 
 - 你拥有评审门，但不等于你亲自做代码评审。
@@ -142,10 +154,11 @@ color: blue
   （新会话）提醒，旧会话不得直接进入下一批次。
 - `/clear` 只清理上下文，不改变任务/评审独立性；独立评审必须新 session + 不同 owner。
 
-## 后台派发卡与心跳监视（PROC-R13/A12）
+## 后台派发卡与心跳监视（PROC-R13/A12，DP-R3-P4-1.3.3 §A.4）
 
 - 派发独立 CLI 会话（worker/reviewer）时记录后台派发卡：
-  `task/role/cwd/agent/owner/session_id/spawn_state/log/next_owner/fallback/check_command/heartbeat/watch`
+  `task/role/cwd/agent/owner/session_id/spawn_state/log/next_owner/fallback/check_command/heartbeat/watch`，
+  并必填终态契约字段 `terminal_states/watch_until/watch_incomplete_action/watch_command/watch_log/watch_pid`
   （模板 `templates/DISPATCH-CARD.md`）；MFP-0121 另记 `dispatch_mode`、
   `worktree_isolation`、`role_anchor_before/role_anchor_after`。
 - 派发模式与角色锚点（MFP-0121）：派发卡记录 `dispatch_mode`（background|foreground）；
@@ -159,12 +172,24 @@ color: blue
 - 误写回退：立即停止误写会话（不提交）→ `git status --short` 记录越界文件 → 保存越界
   改动 patch 作为证据 → 仅回退本会话越界文件（不得夹带他人改动）→ 重新派发全新 worker
   会话；回退过程与结果写入 handoff/evidence。
+- 终态与分类：`terminal_states=[submitted, blocked, accepted, rejected, cancelled]`；
+  `watch_until=terminal`；`mf task watch --until-terminal` 返回 `terminal`（0/2）才算完成。
+  派发后不得以短时 `working`/`timeout` 结束回合：要么保持 watcher 到终态，要么交接
+  后台 watcher 并记录 `watch_log/watch_pid`；报告/交接前必须检查 `mf task show`/
+  `mf task list` 的任务状态。
+- `watch_incomplete_action`（keep-watching|background-watcher|manager-check|
+  stop-and-report）：watch 返回 `timeout/status_changed/stale-heartbeat`（exit 3）时按此
+  继续/后台/检查，不得声称完成；`stuck`（exit 4）先写 stuck-report，`--stop-on-stuck`
+  才停止、不自动 kill；`done-without-submit`（exit 5）→ BLOCKED/fallback；
+  无心跳/legacy（exit 6）按派发卡 fallback 处置。
 - `submitted` 是唯一完成信号；`claude agents` 的 done/stopped 只是会话状态，不替代
-  `mf task submit`；done/stopped 且未提交 → 按 BLOCKED/fallback（重派、补提交或人工接管）。
+  `mf task submit`。watch 以 `lease.session_id` 为权威，heartbeat 与 lease 不一致时按
+  `stale-heartbeat` 继续监视（rework 后尤其常见），不写 stuck-report、不误报完成。
 - 派发卡只记录 `spawn_state`/`fallback`，不新增真实 spawn 或自动回调；worker 负责
   在 start/长命令前后/异常/submit 前写 `mf task heartbeat`。
-- 用 `mf task watch <id> --timeout <秒>` 有界监视，默认 notify-only；仅需中止卡死
-  会话时才加 `--stop-on-stuck`，并以 `heartbeat.json` 的 `session_id` 为准。
+- 用 `mf task watch <id> --until-terminal --timeout 3600 --stale 300 --interval 30 --json`
+  有界监视，默认 notify-only；仅需中止卡死会话时才加 `--stop-on-stuck`，并以
+  `heartbeat.json` 的 `session_id` 为准。`--legacy-exit-codes` 仅一版兼容 rework=2。
 
 ## 工具输出与命令速查（PROC-R09/A8）
 

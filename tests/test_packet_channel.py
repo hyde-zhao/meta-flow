@@ -227,6 +227,7 @@ def test_document_review_packet_no_diff_guidance(tmp_path, monkeypatch):
         "文档任务",
         kind="document",
         risk="medium",
+        review_mode="independent",
         delivery="frontend",
         acceptance=_acceptance(),
     )
@@ -268,6 +269,7 @@ def test_review_packet_budget_follows_target_effort(tmp_path, monkeypatch):
         "大任务",
         kind="document",
         risk="medium",
+        review_mode="independent",
         delivery="frontend",
         effort="L",
         acceptance=_acceptance(),
@@ -417,6 +419,7 @@ def test_review_packet_inputs_over_budget_does_not_fail(tmp_path, monkeypatch):
         root,
         "大评审",
         risk="high",
+        review_mode="independent",
         delivery="frontend",
         acceptance=_acceptance(),
     )
@@ -443,6 +446,7 @@ def test_review_packet_truncation_notice(tmp_path, monkeypatch):
         root,
         "截断评审",
         risk="high",
+        review_mode="independent",
         delivery="frontend",
         allowed_paths=["tests" + chr(47) + "**"],
         acceptance=_acceptance(),

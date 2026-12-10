@@ -23,7 +23,7 @@ budget: 按 manager 预算
 4. `mf work create --subproject <sub> --requirement ... --spec ... --allowed-path ... --acceptance ...`；每版本只建一个 release task。
 5. 仅在“需要人工决策/必要独立验证”时 `mf work task` 拆分；连续实现用一个任务；IT 写 `spec_package`（P4/P5 轻量 IT 可 null + spec-lite）。
 6. 决策用 `mf work decision`（问题/影响/选项/建议/级别/owner），阻塞工作包。
-7. 默认不按任务生成 review 任务；工作包完成做子项目最终验证，再 `mf work accept`。
+7. 默认 `mf task create` 为 `single` 且不自动建 review；需要独立评审卡时显式 `--review-mode independent`，需要阶段化时用 `--pipeline implement-review|fix-verify|design-review|release`（阶段 gate 不是新 acceptance，链视图 `mf task show <id> --stages`/`summary`/`graph`）；`--legacy-separate-review` 仅一版兼容。工作包完成做子项目最终验证，再 `mf work accept`。
 8. 必要独立验证场景：安全/角色/guard/权限、跨子项目接口/E2E、用户可见/UAT、高风险不可逆、manager/designer 判定必要。
 9. 派发独立 CLI 会话时写后台派发卡（`templates/DISPATCH-CARD.md`），记录 `dispatch_mode`（background|foreground）、spawn 前后 `mf role --json` 角色锚点、spawn_state/fallback；`submitted` 是唯一完成信号，done/stopped 未提交 → BLOCKED/fallback；用 `mf task watch` 默认 notify-only 有界监视。派发失败按下方处置树执行。
 
@@ -43,6 +43,7 @@ budget: 按 manager 预算
 ## 门禁
 
 - 工作包必须有 DP/SPEC/SP 引用、allowed_paths、预算、验收；未 accepted SP 不得派发 IT。
+- 默认不机械建 review；高风险/必要独立评审显式 `--review-mode independent` 或用 `--pipeline implement-review`；`design-review` 的 manager 评审不得与设计阶段同会话（禁止自审）。
 - 记录态 BUG 不进入实施规划；修复任务 `--fixes` 只接受 triage ∈ {scheduled, implementing}，pending/deferred/rejected 先 triage。
 - 设计未验收/PG 未确认不得建实现工作包；空阶段不得建任务。
 - P2 冻结 SPM 后新增/变更 SP 需 CHG 重新基线。

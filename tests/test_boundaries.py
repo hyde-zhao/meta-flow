@@ -109,7 +109,12 @@ def test_high_risk_cannot_downgrade_review(env):
 def test_critical_requires_user_acceptance_and_review_verdict(env):
     root, contract = env
     result = create_task(
-        root, "关键改动", risk="critical", allowed_paths=["src/**"], acceptance=_acceptance()
+        root,
+        "关键改动",
+        risk="critical",
+        review_mode="user",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
     )
     task_id, review_id = result["task"], result["review_task"]
     assert review_id is not None

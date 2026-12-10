@@ -550,3 +550,155 @@ def test_record_mode_index_bug_intake_and_worker_fix_skills():
     front = intake.split("---\n", 2)[1]
     assert "roles: [manager]" in front
     assert "仅记录不建任务" in intake
+
+
+def test_watch_contract_fields_in_dispatch_card_and_manager_prompt():
+    """R3-P4-T052 A3：DISPATCH-CARD/manager 提示词含终态契约字段且双份一致。"""
+    watch_fields = (
+        "terminal_states",
+        "watch_until",
+        "watch_incomplete_action",
+        "watch_command",
+        "watch_log",
+        "watch_pid",
+        "--until-terminal",
+        "--legacy-exit-codes",
+        "stale-heartbeat",
+    )
+    card = (REPO / "templates" / "DISPATCH-CARD.md").read_text(encoding="utf-8")
+    for field in watch_fields:
+        assert field in card, f"DISPATCH-CARD 缺少 {field}"
+    assert "submitted, blocked, accepted, rejected, cancelled" in card
+    assert "不得以短时 working 结束回合" in card
+    assert "watch_incomplete_action" in card
+    # R2（T053）：内嵌常量必须与模板文件完全一致，防双份漂移。
+    assert templates.ARTIFACT_TEMPLATES["DISPATCH-CARD.md"] == card
+
+    manager = (REPO / "agents" / "manager.md").read_text(encoding="utf-8")
+    for field in watch_fields:
+        assert field in manager, f"manager 提示词缺少 {field}"
+    assert "不得以短时 `working`/`timeout` 结束回合" in manager
+    assert manager == templates.AGENT_MANAGER
+
+
+def test_maintainer_templates_by_project_kind_are_embedded_and_synced():
+    """R3-P4-T054 A2：maintainer 变体内嵌副本与 agents/*.md 逐字一致。"""
+    production = (REPO / "agents" / "maintainer-production.md").read_text(
+        encoding="utf-8"
+    )
+    pending = (REPO / "agents" / "maintainer-pending.md").read_text(
+        encoding="utf-8"
+    )
+    assert production == templates.AGENT_MAINTAINER_PRODUCTION
+    assert pending == templates.AGENT_MAINTAINER_PENDING
+    assert templates.MAINTAINER_TEMPLATE_BY_KIND == {
+        "meta-flow": "maintainer",
+        "production": "maintainer-production",
+        "pending": "maintainer-pending",
+    }
+    # production 必需职责/禁止越权；pending 占位
+    assert templates.maintainer_template_issues("production", production) == []
+    assert templates.maintainer_template_issues("pending", pending) == []
+    bad = "# bad\n\n你负责维护 meta-flow 源码与全局模板。\n"
+    assert templates.maintainer_template_issues("production", bad)
+    assert templates.maintainer_template_issues("bogus", production)
+    # meta-flow 现有模板保持通过
+    assert (
+        templates.maintainer_template_issues(
+            "meta-flow",
+            (REPO / "agents" / "maintainer.md").read_text(encoding="utf-8"),
+        )
+        == []
+    )
+
+
+def test_bootstrap_syncs_maintainer_variant_templates(mf_env):
+    """R3-P4-T054 A2：bootstrap 同步 maintainer 变体（agent 与 CLAUDE）。"""
+    home = mf_env["home"]
+    assert (home / "agents" / "maintainer.md").read_text(
+        encoding="utf-8"
+    ) == templates.AGENT_MAINTAINER
+    assert (home / "agents" / "maintainer-production.md").read_text(
+        encoding="utf-8"
+    ) == templates.AGENT_MAINTAINER_PRODUCTION
+    assert (home / "agents" / "maintainer-pending.md").read_text(
+        encoding="utf-8"
+    ) == templates.AGENT_MAINTAINER_PENDING
+    assert (home / "templates" / "CLAUDE.maintainer.md").read_text(
+        encoding="utf-8"
+    ) == templates.MAINTAINER_CLAUDE
+    assert (home / "templates" / "CLAUDE.maintainer-production.md").read_text(
+        encoding="utf-8"
+    ) == templates.MAINTAINER_PRODUCTION_CLAUDE
+    assert (home / "templates" / "CLAUDE.maintainer-pending.md").read_text(
+        encoding="utf-8"
+    ) == templates.MAINTAINER_PENDING_CLAUDE
+
+
+def test_pipeline_templates_docs_and_embedded_copies_synced():
+    """R3-P4-T056 A2：任务链模板/技能/文档/标准同步，内嵌副本双份一致。"""
+    doc = (REPO / "docs" / "PIPELINE-1.3.3.md").read_text(encoding="utf-8")
+    for marker in (
+        "默认 `single`",
+        "implement-review",
+        "fix-verify",
+        "design-review",
+        "release",
+        "--legacy-separate-review",
+        "回滚",
+        "禁止自审",
+        "本轮更新",
+    ):
+        assert marker in doc, f"docs/PIPELINE-1.3.3.md 缺少 {marker}"
+
+    card = _standard("TASK-CARD.md")
+    assert "任务链（pipeline，1.3.3）" in card
+    assert "阶段 gate 是执行门" in card
+    assert "--legacy-separate-review" in card
+    assert "本轮 start 后更新 review 文件" in card
+
+    task_template = (REPO / "templates" / "TASK.yaml").read_text(encoding="utf-8")
+    assert "pipeline:" in task_template
+    assert templates.ARTIFACT_TEMPLATES["TASK.yaml"] == task_template
+
+    for name, markers in (
+        ("worker.md", ("## 任务链与阶段（1.3.3", "--stages", "沿用旧轮会被拒绝")),
+        (
+            "manager.md",
+            ("## 任务链模板（1.3.3", "--legacy-separate-review", "禁止自审"),
+        ),
+        ("reviewer.md", ("多轮评审", "T051 R2", "禁止自审")),
+    ):
+        text = (REPO / "agents" / name).read_text(encoding="utf-8")
+        for marker in markers:
+            assert marker in text, f"agents/{name} 缺少 {marker}"
+
+    plan_skill = (REPO / "templates" / "skills" / "work-package-plan.md").read_text(
+        encoding="utf-8"
+    )
+    assert "--pipeline implement-review" in plan_skill
+    assert "--legacy-separate-review" in plan_skill
+    assert templates.SKILL_TEMPLATES["work-package-plan.md"] == plan_skill
+
+    execution_skill = (
+        REPO / "templates" / "skills" / "work-package-execution.md"
+    ).read_text(encoding="utf-8")
+    assert "--stages" in execution_skill and "--stage <Sx>" in execution_skill
+    assert "review/verify 阶段只读" in execution_skill
+    assert templates.SKILL_TEMPLATES["work-package-execution.md"] == execution_skill
+
+    index = (REPO / "templates" / "skills" / "INDEX.md").read_text(encoding="utf-8")
+    assert "任务链模板（默认 single）" in index
+    assert templates.SKILL_TEMPLATES["INDEX.md"] == index
+
+
+def test_task_create_default_and_legacy_switch_documented():
+    """R3-P4-T056 A1：manager 提示词说明默认 single 与一版兼容开关。"""
+    manager = templates.AGENT_MANAGER
+    assert "默认 `single`" in manager
+    assert "--legacy-separate-review" in manager
+    worker = templates.AGENT_WORKER
+    assert "## 任务链与阶段（1.3.3" in worker
+    assert "阶段 gate 只是执行门" in worker
+    reviewer = templates.AGENT_REVIEWER
+    assert "T051 R2" in reviewer and "禁止自审" in reviewer

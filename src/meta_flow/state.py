@@ -296,6 +296,81 @@ def review_needs_rework(
     )
 
 
+def _task_pipeline(task: dict[str, Any]) -> dict[str, Any] | None:
+    """pipeline 可选；非法结构返回 None（由 task.validate 报错，state 不崩）。"""
+    raw = task.get("pipeline")
+    if not isinstance(raw, dict):
+        return None
+    stages = raw.get("stages")
+    if not isinstance(stages, list) or not stages:
+        return None
+    return raw
+
+
+def _task_current_stage(task: dict[str, Any]) -> dict[str, Any] | None:
+    pipeline = _task_pipeline(task)
+    if pipeline is None:
+        return None
+    current = str(pipeline.get("current_stage") or "")
+    stages = [item for item in pipeline.get("stages") or [] if isinstance(item, dict)]
+    for item in stages:
+        if str(item.get("id") or "") == current:
+            return item
+    return stages[0] if stages else None
+
+
+def _pipeline_stage_issues(task: dict[str, Any]) -> list[str]:
+    """阶段顺序/current_stage 一致性（reconcile 用；不 import task）。"""
+    pipeline = _task_pipeline(task)
+    if pipeline is None:
+        return []
+    stages = [item for item in pipeline.get("stages") or [] if isinstance(item, dict)]
+    ids = [str(item.get("id") or "") for item in stages]
+    issues: list[str] = []
+    if not ids or any(not item for item in ids):
+        return ["pipeline.stages 缺少 id"]
+    current = str(pipeline.get("current_stage") or "")
+    if current not in ids:
+        issues.append(f"pipeline.current_stage={current!r} 不在 stages 中")
+        return issues
+    index = ids.index(current)
+    for pos, item in enumerate(stages):
+        status = str(item.get("status") or "")
+        if pos < index and status not in {"passed", "skipped"}:
+            issues.append(f"阶段 {ids[pos]} 在 current 之前但 status={status}")
+        if pos > index and status in {"in_progress", "submitted"}:
+            issues.append(f"阶段 {ids[pos]} 在 current 之后但 status={status}")
+    active = [
+        item
+        for item in stages
+        if str(item.get("status") or "") in {"in_progress", "submitted"}
+    ]
+    if len(active) > 1:
+        issues.append("pipeline 多个 in_progress/submitted 阶段")
+    return issues
+
+
+def _last_stage_events(
+    contract: Path, limit: int = 400
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """ledger 中每个 (task, stage) 的最近 stage.* 事件。"""
+    events: dict[tuple[str, str], dict[str, Any]] = {}
+    for line in tail_lines(contract / "state" / "ledger.ndjson", limit):
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        if not str(data.get("event") or "").startswith("stage."):
+            continue
+        task_id = data.get("task")
+        stage_id = data.get("stage")
+        if task_id and stage_id:
+            events[(str(task_id), str(stage_id))] = data
+    return events
+
+
 def task_summary(contract: Path) -> dict[str, Any]:
     counts: dict[str, int] = {}
     active: list[str] = []
@@ -318,12 +393,14 @@ def task_summary(contract: Path) -> dict[str, Any]:
         if status in {"in_progress"}:
             active.append(task_id)
             lease = data.get("lease") or {}
+            stage = _task_current_stage(data)
             leases.append(
                 {
                     "task": task_id,
                     "owner": lease.get("owner"),
                     "wave": data.get("wave") or "W1",
                     "expires_at": lease.get("expires_at"),
+                    "stage": (stage or {}).get("id"),
                 }
             )
         if status == "submitted":
@@ -360,6 +437,15 @@ def task_summary(contract: Path) -> dict[str, Any]:
     for task_id, data in all_tasks.items():
         status = str(data.get("status") or "")
         if status not in {"rework", "rejected"}:
+            continue
+        pipeline = _task_pipeline(data)
+        if pipeline is not None:
+            stage = _task_current_stage(data)
+            stage_status = str((stage or {}).get("status") or "")
+            if status == "rework" and stage_status in {"failed", "ready"}:
+                rework.append(task_id)
+            elif status == "rework":
+                stale_rework.append(task_id)
             continue
         review_id = data.get("reviewed_by_task")
         review_data = all_tasks.get(str(review_id)) if review_id else None
@@ -561,6 +647,7 @@ def reconcile(contract: Path) -> list[str]:
     issues: list[str] = []
     summary = task_summary(contract)
     tasks = _load_tasks(contract)
+    stage_events = _last_stage_events(contract)
     if raw.get("counts") != summary["counts"]:
         issues.append(
             f"state counts={raw.get('counts')} 与任务卡 counts={summary['counts']} 不一致"
@@ -595,10 +682,39 @@ def reconcile(contract: Path) -> list[str]:
             data.get("executor_role") or data.get("owner_role") or "worker"
         )
         lease = data.get("lease") or {}
+        for message in _pipeline_stage_issues(data):
+            issues.append(f"任务 {task_id} pipeline 阶段不一致: {message}")
+        pipeline = _task_pipeline(data)
+        if pipeline is not None:
+            stage = _task_current_stage(data)
+            if stage is not None:
+                stage_event = stage_events.get((task_id, str(stage.get("id"))))
+                target = str((stage_event or {}).get("to") or "")
+                actual = str(stage.get("status") or "")
+                if target and actual and target != actual:
+                    issues.append(
+                        f"任务 {task_id} 阶段 {stage.get('id')} ledger 最近事件 "
+                        f"to={target} 与 TASK.yaml status={actual} 不一致"
+                    )
+        pipeline_stage = _task_current_stage(data) if pipeline is not None else None
+        stage_executor = str(
+            (pipeline_stage or {}).get("executor_role")
+            or (pipeline_stage or {}).get("owner_role")
+            or executor
+        )
         if status == "in_progress":
-            if not isinstance(lease, dict) or not lease.get("expires_at"):
+            # M3：pipeline 阶段间 in_progress（当前阶段 ready/planned、任务
+            # lease 为空）是合法状态；accept PASS 推进下一阶段后不应误报。
+            inter_stage = (
+                pipeline is not None
+                and str((pipeline_stage or {}).get("status") or "")
+                in {"ready", "planned"}
+            )
+            if not inter_stage and (
+                not isinstance(lease, dict) or not lease.get("expires_at")
+            ):
                 issues.append(f"任务 {task_id} in_progress 但缺少 lease")
-            if next_owner != executor:
+            if next_owner != stage_executor:
                 issues.append(f"任务 {task_id} in_progress 但 next_owner={next_owner}")
         elif lease:
             issues.append(f"任务 {task_id} status={status} 但仍有 lease")
@@ -619,9 +735,9 @@ def reconcile(contract: Path) -> list[str]:
                 )
         if status == "draft" and next_owner != "manager":
             issues.append(f"任务 {task_id} draft 但 next_owner={next_owner}（应为 manager）")
-        if status in {"ready", "in_progress", "rework", "rejected"} and next_owner != executor:
+        if status in {"ready", "in_progress", "rework", "rejected"} and next_owner != stage_executor:
             issues.append(
-                f"任务 {task_id} status={status} 但 next_owner={next_owner}（应为 {executor}）"
+                f"任务 {task_id} status={status} 但 next_owner={next_owner}（应为 {stage_executor}）"
             )
 
     expected_digest = _source_digest(contract, raw)
@@ -660,6 +776,29 @@ def rebuild(contract: Path) -> dict[str, Any]:
                 {
                     "event": "task.reconcile",
                     "task": task_id,
+                    "from": target,
+                    "to": status,
+                    "reason": "以 TASK.yaml 为准重建 state",
+                },
+            )
+    stage_events = _last_stage_events(contract)
+    for task_id, data in tasks.items():
+        pipeline = _task_pipeline(data)
+        if pipeline is None:
+            continue
+        stage = _task_current_stage(data)
+        if stage is None:
+            continue
+        event = stage_events.get((task_id, str(stage.get("id"))))
+        target = str((event or {}).get("to") or "")
+        status = str(stage.get("status") or "")
+        if target and status and target != status:
+            ledger_append(
+                contract,
+                {
+                    "event": "stage.reconcile",
+                    "task": task_id,
+                    "stage": stage.get("id"),
                     "from": target,
                     "to": status,
                     "reason": "以 TASK.yaml 为准重建 state",

@@ -982,6 +982,7 @@ def _cmd_role(args: argparse.Namespace) -> int:
                 "project_id": info.get("project_id"),
                 "project_kind": info.get("project_kind"),
                 "install_scope": info.get("install_scope"),
+                "identity_status": info.get("identity_status"),
                 "delivery": info.get("delivery"),
                 "identity_source": info.get("identity_source"),
                 "warnings": info.get("warnings") or [],
@@ -997,10 +998,12 @@ def _cmd_role(args: argparse.Namespace) -> int:
         if root:
             print(f"路径: {root}")
         print(
-            "项目: project_id={pid} kind={kind} scope={scope}{delivery}".format(
+            "项目: project_id={pid} kind={kind} scope={scope} "
+            "identity={identity}{delivery}".format(
                 pid=info.get("project_id") or "-",
                 kind=info.get("project_kind") or "-",
                 scope=info.get("install_scope") or "-",
+                identity=info.get("identity_status") or "-",
                 delivery=(
                     f" delivery={info.get('delivery')}" if info.get("delivery") else ""
                 ),
@@ -1366,6 +1369,8 @@ def _cmd_task_create(args: argparse.Namespace) -> int:
         slice=getattr(args, "slice", None),
         verify=getattr(args, "verify", None),
         release_version=getattr(args, "release_version", None),
+        pipeline=getattr(args, "pipeline", None),
+        legacy_separate_review=bool(getattr(args, "legacy_separate_review", False)),
     )
     print(f"任务: {result['task']} ({result['status']}, risk={result['risk']})")
     for warning in result.get("warnings") or []:
@@ -1404,13 +1409,21 @@ def _cmd_task_list(args: argparse.Namespace) -> int:
         print("没有任务")
         return 0
     for item in items:
+        pipeline = item.get("pipeline") if isinstance(item.get("pipeline"), dict) else None
+        chain = ""
+        if pipeline is not None:
+            chain = (
+                f" chain={pipeline.get('template') or '-'}:"
+                f"{pipeline.get('current_stage') or '-'}"
+            )
         print(
-            "{id} {status} {kind} risk={risk} next={next_owner} {title}".format(
+            "{id} {status} {kind} risk={risk} next={next_owner}{chain} {title}".format(
                 id=item.get("id"),
                 status=item.get("status"),
                 kind=item.get("kind"),
                 risk=(item.get("risk") or {}).get("level"),
                 next_owner=item.get("next_owner"),
+                chain=chain,
                 title=item.get("title"),
             )
         )
@@ -1421,8 +1434,54 @@ def _cmd_task_show(args: argparse.Namespace) -> int:
     _worker_task_scope(args)
     path, data = load_task(args.project_dir, args.task_id)
     _ensure_worker_scope(args, data)
+    if getattr(args, "stages", False):
+        pipeline = (
+            data.get("pipeline") if isinstance(data.get("pipeline"), dict) else None
+        )
+        if pipeline is None:
+            print("（single：无 pipeline 阶段）")
+            return 0
+        print(
+            f"pipeline: {pipeline.get('template') or '-'} "
+            f"current={pipeline.get('current_stage') or '-'}"
+        )
+        current = str(pipeline.get("current_stage") or "")
+        for item in pipeline.get("stages") or []:
+            if not isinstance(item, dict):
+                continue
+            marker = "*" if str(item.get("id")) == current else " "
+            print(
+                "{marker} {id} {kind} status={status} round={round} executor={executor}".format(
+                    marker=marker,
+                    id=item.get("id"),
+                    kind=item.get("kind"),
+                    status=item.get("status"),
+                    round=item.get("round"),
+                    executor=item.get("executor_role") or item.get("owner_role"),
+                )
+            )
+            gate = item.get("gate") if isinstance(item.get("gate"), dict) else {}
+            for criteria in gate.get("criteria") or []:
+                print(f"      gate: {criteria}")
+            for evidence in gate.get("evidence") or []:
+                print(f"      evidence: {evidence}")
+        rounds = pipeline.get("rounds") or []
+        if rounds:
+            print(
+                "rounds: "
+                + ", ".join(
+                    f"{item.get('stage')}#{item.get('round')}={item.get('verdict')}"
+                    for item in rounds
+                    if isinstance(item, dict)
+                )
+            )
+        return 0
     if args.packet:
-        print(packet_text(args.project_dir, args.task_id))
+        print(
+            packet_text(
+                args.project_dir, args.task_id, stage=getattr(args, "stage", None)
+            )
+        )
         return 0
     if args.review_packet:
         print(packet_text(args.project_dir, args.task_id, review=True))
@@ -1497,20 +1556,37 @@ def _cmd_task_watch(args: argparse.Namespace) -> int:
         interval=args.interval,
         stop_on_stuck=args.stop_on_stuck,
         session_id=args.session_id,
+        until_stage=getattr(args, "until_stage", None),
+        until_terminal=getattr(args, "until_terminal", False),
+        terminal_states=getattr(args, "terminal_states", None),
+        legacy_exit_codes=getattr(args, "legacy_exit_codes", False),
     )
     if args.json:
         _print_json(data)
     else:
         print(
             f"{data['task']} watch: status={data.get('task_status')} "
-            f"classification={data.get('classification')} exit={data.get('exit_code')}"
+            f"classification={data.get('classification')} "
+            f"terminal={str(bool(data.get('terminal'))).lower()} "
+            f"terminal_state={data.get('terminal_state') or '-'} "
+            f"exit={data.get('exit_code')}"
         )
+        if data.get("detail"):
+            print(f"detail: {data['detail']}")
+        stage = data.get("stage") or {}
+        if stage:
+            print(
+                f"stage: {stage.get('id')} kind={stage.get('kind')} "
+                f"status={stage.get('status')} verdict={stage.get('verdict') or '-'}"
+            )
         print(f"原因: {data.get('reason')}")
         heartbeat_age = data.get("heartbeat_age_seconds")
         session = data.get("session") or {}
         agent = data.get("agent") or {}
         print(
             f"heartbeat: age={heartbeat_age}s state={(data.get('heartbeat') or {}).get('state')} "
+            f"session_id={(data.get('heartbeat') or {}).get('session_id')} "
+            f"lease_session={(data.get('lease') or {}).get('session_id')} "
             f"session_jsonl={session.get('path') or '-'} "
             f"agent={(agent.get('state') or agent.get('status')) or '-'}"
         )
@@ -1675,6 +1751,20 @@ def _cmd_task_graph(args: argparse.Namespace) -> int:
                 risk=node.get("risk"),
             )
         )
+        pipeline = node.get("pipeline") or {}
+        if pipeline:
+            stages_text = ", ".join(
+                f"{item.get('id')}:{item.get('kind')}/{item.get('status')}"
+                for item in pipeline.get("stages") or []
+                if isinstance(item, dict)
+            )
+            print(
+                "  pipeline: {template} current={current} stages={stages}".format(
+                    template=pipeline.get("template") or "-",
+                    current=pipeline.get("current_stage") or "-",
+                    stages=stages_text or "-",
+                )
+            )
     for edge in data["edges"]:
         print(f"  {edge['from']} -> {edge['to']} ({edge['type']})")
     if data.get("cycles"):
@@ -1747,6 +1837,21 @@ def _cmd_task_summary(args: argparse.Namespace) -> int:
     print(f"待验收: {', '.join(data['submitted_tasks']) or '-'}")
     print(f"BLOCKED: {', '.join(data.get('blocked_tasks') or []) or '-'}")
     print(f"就绪: {', '.join(data['ready_tasks']) or '-'}")
+    for pipeline in data.get("pipelines") or []:
+        stages_text = ", ".join(
+            f"{item.get('id')}:{item.get('kind')}/{item.get('status')}"
+            for item in pipeline.get("stages") or []
+            if isinstance(item, dict)
+        )
+        print(
+            "任务链: {id} [{status}] {template} current={current} stages={stages}".format(
+                id=pipeline.get("id"),
+                status=pipeline.get("status"),
+                template=pipeline.get("template") or "-",
+                current=pipeline.get("current_stage") or "-",
+                stages=stages_text or "-",
+            )
+        )
     print(f"blocker/critical BUG: {data['open_bugs']}")
     if data["next"]:
         print("下一批:")
@@ -3817,6 +3922,18 @@ def build_parser() -> argparse.ArgumentParser:
         "（spec_package: null 时使用；scope、interfaces、acceptance、dependencies）",
     )
     task_create.add_argument("--evidence", action="append", help="证据路径（机器字段）")
+    task_create.add_argument(
+        "--pipeline",
+        choices=["single", "implement-review", "fix-verify", "design-review", "release"],
+        help="任务链模板（默认 single）：implement-review/fix-verify/design-review/release；"
+        "阶段结构由模板生成，阶段 gate 不是新 acceptance（R3-P4-T056）",
+    )
+    task_create.add_argument(
+        "--legacy-separate-review",
+        action="store_true",
+        help="一版兼容：恢复旧行为（中高风险按默认 review mode 自动创建独立 review 任务）；"
+        "默认不机械建 review（回滚见 docs/PIPELINE-1.3.3.md）",
+    )
     task_create.add_argument("--no-review", action="store_true", help="不自动创建 review 任务")
     task_create.set_defaults(func=_cmd_task_create)
 
@@ -3835,6 +3952,12 @@ def build_parser() -> argparse.ArgumentParser:
     task_packet = task_show.add_mutually_exclusive_group()
     task_packet.add_argument("--packet", action="store_true")
     task_packet.add_argument("--review-packet", action="store_true")
+    task_show.add_argument(
+        "--stage", help="阶段 packet：指定阶段 id（如 S2；配合 --packet）"
+    )
+    task_show.add_argument(
+        "--stages", action="store_true", help="显示任务链阶段表（pipeline）"
+    )
     task_show.add_argument("--json", action="store_true")
     task_show.set_defaults(func=_cmd_task_show)
 
@@ -3882,6 +4005,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     task_watch.add_argument("--interval", type=int, default=10, help="轮询间隔秒数（默认 10）")
     task_watch.add_argument("--session-id", help="显式指定被监视会话 id")
+    task_watch.add_argument(
+        "--until-stage",
+        help="等待指定阶段终态（passed/failed）；阶段 submitted 后继续等待 accept/链终态",
+    )
+    task_watch.add_argument(
+        "--until-terminal",
+        action="store_true",
+        help="等待任务进入终态集合；非终态不 exit 0",
+    )
+    task_watch.add_argument(
+        "--terminal-states",
+        help="逗号分隔的终态集合（默认 submitted,blocked,accepted,rejected,cancelled）",
+    )
+    task_watch.add_argument(
+        "--legacy-exit-codes",
+        action="store_true",
+        help="一版兼容：仅把 rework 映射回 exit 2（不恢复非终态 exit 0）",
+    )
     task_watch.add_argument(
         "--stop-on-stuck",
         action="store_true",

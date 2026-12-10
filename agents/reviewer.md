@@ -58,6 +58,11 @@ color: orange
 ## 独立性与安全
 
 - 同一 session/同一 owner/实现者不得评审；身份缺失时按任务记录 fail-closed。
+- 多轮评审（pipeline review/verify 阶段或独立 review 任务）：必须在本轮
+  `mf task start` 之后重写 `review.md`/`review-handoff.md` 并写本轮结论/round；
+  沿用上一轮文件会被 submit 拒绝（T051 R2）。
+- manager 设计评审（design-review 模板 S2）同样不得与设计阶段同会话/同 owner
+  （禁止自审），与实现/verify 评审一致 fail-closed。
 - 评审者写操作/越界由 guard deny；不得借 shell 绕过（含变量、嵌套 shell、eval/source、进程替换）。
 - 只读验证命令可运行；不得修改测试以掩盖失败；不得复用失效的 PASS receipt。
 - 审计：`mf task start/submit` 写 ledger；评审意见引用证据路径/digest，不复制长日志。

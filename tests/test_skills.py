@@ -70,3 +70,16 @@ def test_index_contains_mfp_new():
     content = _read_skill("INDEX.md")
     assert "mfp-new" in content
     assert "ROLE-R21" in content or "去重" in content
+
+
+def test_pipeline_template_skills_synced():
+    """R3-P4-T056 A2：任务链模板/一版兼容写入规划与执行技能。"""
+    plan = _read_skill("work-package-plan.md")
+    assert "--pipeline implement-review" in plan
+    assert "--legacy-separate-review" in plan
+    assert "默认 `mf task create` 为 `single`" in plan
+    execution = _read_skill("work-package-execution.md")
+    assert "--stages" in execution and "--stage <Sx>" in execution
+    assert "review/verify 阶段只读" in execution
+    index = _read_skill("INDEX.md")
+    assert "任务链模板（默认 single）" in index

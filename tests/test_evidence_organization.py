@@ -105,6 +105,7 @@ def test_review_packet_uses_summary_stat_hunk_and_evidence_index(task_env):
         root,
         "评审瘦身",
         risk="high",
+        review_mode="independent",
         allowed_paths=["tests" + chr(47) + "**"],
         acceptance=_acceptance(),
     )
