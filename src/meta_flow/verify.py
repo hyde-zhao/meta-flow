@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import subprocess
 import tomllib
@@ -43,13 +44,57 @@ def _load_yaml(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _vr_paths(contract: Path) -> list[Path]:
+def _active_vr_paths(contract: Path) -> list[Path]:
     return sorted((contract / "verification").glob("VR-*.yaml"))
 
 
+def _archive_vr_paths(contract: Path) -> list[Path]:
+    """归档验证记录（只读）：`archive/*/verification/VR-*.yaml`。"""
+    return sorted((contract / "archive").glob("*/verification/VR-*.yaml"))
+
+
+def _vr_paths(contract: Path) -> list[Path]:
+    """活动验证记录；list/show 默认口径（归档用 include_archive 只读查询）。"""
+    return _active_vr_paths(contract)
+
+
+def _vr_scan_paths(contract: Path) -> list[Path]:
+    """VR ID 分配扫描范围：活动 + 归档，归档后 ID 不复用（DP §3.3A）。"""
+    return sorted({*_active_vr_paths(contract), *_archive_vr_paths(contract)})
+
+
+def _vr_seq(contract: Path) -> int:
+    """可选 `state/VR-SEQ` 单调序列；缺失/非法按 0 处理（不阻断历史数据）。"""
+    path = contract / "state" / "VR-SEQ"
+    try:
+        value = int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return 0
+    return max(value, 0)
+
+
 def _next_vr(contract: Path) -> str:
-    numbers = [int(path.stem[3:]) for path in _vr_paths(contract) if path.stem[3:].isdigit()]
+    numbers = [
+        int(path.stem[3:])
+        for path in _vr_scan_paths(contract)
+        if path.stem[3:].isdigit()
+    ]
+    numbers.append(_vr_seq(contract))
     return f"VR-{max(numbers, default=0) + 1:04d}"
+
+
+def _write_vr_atomic(path: Path, content: str) -> None:
+    """临时文件 + rename 原子写入：失败不产生半文件、原文件 bytes 不变。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def record_verification(
@@ -155,8 +200,9 @@ def record_verification(
     if evidence_warnings:
         item["warnings"] = evidence_warnings
     path = contract / "verification" / f"{vr_id}.yaml"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump(item, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    _write_vr_atomic(
+        path, yaml.safe_dump(item, sort_keys=False, allow_unicode=True)
+    )
     for bug_id in bugs or []:
         try:
             current = bug.show_bug(project, bug_id)
@@ -181,10 +227,12 @@ def list_verifications(
     layer: str | None = None,
     result: str | None = None,
     roadmap: str | None = None,
+    include_archive: bool = False,
 ) -> list[dict[str, Any]]:
     contract = resolve_contract(project)
+    paths = _vr_scan_paths(contract) if include_archive else _vr_paths(contract)
     items = []
-    for path in _vr_paths(contract):
+    for path in paths:
         data = _load_yaml(path)
         if layer and data.get("layer") != layer:
             continue
@@ -197,10 +245,146 @@ def list_verifications(
 
 
 def show_verification(project: str | Path, vr_id: str) -> dict[str, Any]:
-    for item in list_verifications(project):
+    """活动 + 归档只读查询；归档 VR 仍可 show（DP §3.3A）。"""
+    for item in list_verifications(project, include_archive=True):
         if item.get("id") == vr_id:
             return item
     raise VerifyError(f"验证记录不存在: {vr_id}")
+
+
+def migrate_archive(
+    project: str | Path,
+    vr_id: str,
+    *,
+    mapping: dict[str, str] | None = None,
+    apply: bool = False,
+    reason: str | None = None,
+    actor: str | None = None,
+) -> dict[str, Any]:
+    """显式迁移归档 VR legacy layer（DP §3.3C / V5）。
+
+    - 只处理 `archive/*/verification/VR-*.yaml`；活动 VR 必须使用当前 schema；
+    - 默认 dry-run，不写文件；`--apply` 需显式 `mapping`（legacy layer 映射）、
+      `reason`，写 `VR-*.yaml.bak` 备份与 `verify.archive.migrated` ledger；
+    - 已迁移/当前 layer 的记录为 no-op；未知 legacy layer 无映射时拒绝（fail-closed）。
+    """
+    contract = resolve_contract(project)
+    vr_id = str(vr_id or "").strip()
+    if re.fullmatch(r"VR-\d{4}", vr_id) is None:
+        raise VerifyError(f"VR ID 非法: {vr_id}")
+    target: Path | None = None
+    record: dict[str, Any] = {}
+    for path in _archive_vr_paths(contract):
+        data = _load_yaml(path)
+        if str(data.get("id") or path.stem) == vr_id:
+            target = path
+            record = data
+            break
+    if target is None:
+        active = next(
+            (path for path in _active_vr_paths(contract) if path.stem == vr_id),
+            None,
+        )
+        if active is not None:
+            raise VerifyError(
+                f"{vr_id} 是活动验证记录（verification/）：活动 VR 必须使用当前 schema，"
+                "不能 migrate-archive"
+            )
+        raise VerifyError(
+            f"归档验证记录不存在: {vr_id}（只迁移 archive/*/verification/）"
+        )
+    layer = str(record.get("layer") or "")
+    mapping = {str(key): str(value) for key, value in (mapping or {}).items()}
+    if layer in LAYERS:
+        return {
+            "vr": vr_id,
+            "path": str(target),
+            "layer": layer,
+            "current": True,
+            "changed": False,
+            "apply": bool(apply),
+            "plan": [],
+            "backup": None,
+        }
+    to_layer = mapping.get(layer)
+    if to_layer is None:
+        raise VerifyError(
+            f"{vr_id} layer={layer or '缺失'} 不是当前枚举 {'|'.join(LAYERS)}；"
+            f"需显式 --mapping {layer or '<legacy>'}=<implementation|design|requirement>"
+            "（未知 legacy layer 无映射时拒绝）"
+        )
+    if to_layer not in LAYERS:
+        raise VerifyError(
+            f"迁移目标 layer 非法: {to_layer}（允许 {'|'.join(LAYERS)}）"
+        )
+    plan = {
+        "vr": vr_id,
+        "path": str(target),
+        "from": layer,
+        "to": to_layer,
+    }
+    if not apply:
+        return {
+            "vr": vr_id,
+            "path": str(target),
+            "layer": layer,
+            "current": False,
+            "changed": False,
+            "apply": False,
+            "plan": [plan],
+            "backup": None,
+        }
+    reason_text = str(reason or "").strip()
+    if not reason_text:
+        raise VerifyError(
+            "--apply 必须提供 --reason（写入 verify.archive.migrated ledger）"
+        )
+    backup = target.with_name(target.name + ".bak")
+    if backup.exists():
+        raise VerifyError(
+            f"备份已存在，拒绝覆盖: {backup}（先人工核对/移走旧备份后重试）"
+        )
+    original_bytes = target.read_bytes()
+    updated = dict(record)
+    updated["layer"] = to_layer
+    legacy = updated.get("archived_legacy")
+    legacy = dict(legacy) if isinstance(legacy, dict) else {}
+    legacy.update(
+        {
+            "layer": layer,
+            "warning": True,
+            "migrated_at": _now(),
+            "reason": reason_text,
+        }
+    )
+    updated["archived_legacy"] = legacy
+    backup.write_bytes(original_bytes)
+    _write_vr_atomic(
+        target, yaml.safe_dump(updated, sort_keys=False, allow_unicode=True)
+    )
+    ledger_append(
+        contract,
+        {
+            "event": "verify.archive.migrated",
+            "vr": vr_id,
+            "path": str(target),
+            "from_layer": layer,
+            "to_layer": to_layer,
+            "backup": str(backup),
+            "reason": reason_text,
+            "actor": actor,
+        },
+    )
+    return {
+        "vr": vr_id,
+        "path": str(target),
+        "layer": to_layer,
+        "current": True,
+        "changed": True,
+        "apply": True,
+        "plan": [plan],
+        "backup": str(backup),
+    }
 
 
 _FRAGMENTED_EVIDENCE_LIMIT = 8

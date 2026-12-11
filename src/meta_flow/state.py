@@ -433,30 +433,39 @@ def task_summary(contract: Path) -> dict[str, Any]:
                 detail["review_verdict"] = (
                     str(review_data.get("review_verdict") or "") or None
                 )
-    # R3：与 task._review_task_needs_rework 统一口径，不信任目标卡历史 verdict
+    # R3：与 task._review_task_needs_rework 统一口径，不信任目标卡历史 verdict。
+    # R3-P4-T074（DP-R3-P4-1.3.5 §3.2 A）：rework 队列只取可执行事实——
+    # 仅 status=rework 进入 rework_tasks；rejected 在 review 仍 NEEDS_REWORK 时
+    # 需 manager 显式裁决，不得进入 rework_tasks/stale_rework_tasks/next_action；
+    # review 已不在 NEEDS_REWORK 的旧 rejected 卡（残留 verdict）保留 start 恢复提示。
     for task_id, data in all_tasks.items():
         status = str(data.get("status") or "")
         if status not in {"rework", "rejected"}:
             continue
         pipeline = _task_pipeline(data)
         if pipeline is not None:
+            if status != "rework":
+                continue
             stage = _task_current_stage(data)
             stage_status = str((stage or {}).get("status") or "")
-            if status == "rework" and stage_status in {"failed", "ready"}:
+            if stage_status in {"failed", "ready"}:
                 rework.append(task_id)
-            elif status == "rework":
+            else:
                 stale_rework.append(task_id)
             continue
         review_id = data.get("reviewed_by_task")
         review_data = all_tasks.get(str(review_id)) if review_id else None
         review_bundle = task_paths.get(str(review_id)) if review_id else None
-        if review_needs_rework(review_data, review_bundle):
-            rework.append(task_id)
-        elif (
-            status == "rework"
-            or data.get("review_verdict")
-            or isinstance(data.get("rework"), dict)
-        ):
+        residual = bool(data.get("review_verdict")) or isinstance(
+            data.get("rework"), dict
+        )
+        if status == "rework":
+            if review_needs_rework(review_data, review_bundle):
+                rework.append(task_id)
+            else:
+                stale_rework.append(task_id)
+        elif residual and not review_needs_rework(review_data, review_bundle):
+            # 旧 rejected 卡：review 已重置/不再 NEEDS_REWORK；start 清理陈旧 verdict。
             stale_rework.append(task_id)
     return {
         "counts": counts,
@@ -648,6 +657,39 @@ def reconcile(contract: Path) -> list[str]:
     summary = task_summary(contract)
     tasks = _load_tasks(contract)
     stage_events = _last_stage_events(contract)
+    # DP-R3-P4-1.3.5 §3.2 A：rework_tasks/next_action 只由 TASK.yaml 派生；
+    # current.json 是快照，漂移时必须报告期望/实际与修复建议（S6）。
+    expected_rework = [str(item) for item in summary.get("rework_tasks") or []]
+    listed_rework = [str(item) for item in raw.get("rework_tasks") or []]
+    if listed_rework != expected_rework:
+        issues.append(
+            "投影不一致: state rework_tasks "
+            f"期望={expected_rework} 实际={listed_rework}；修复: mf state rebuild"
+        )
+    expected_stale = [str(item) for item in summary.get("stale_rework_tasks") or []]
+    listed_stale = [str(item) for item in raw.get("stale_rework_tasks") or []]
+    if listed_stale != expected_stale:
+        issues.append(
+            "投影不一致: state stale_rework_tasks "
+            f"期望={expected_stale} 实际={listed_stale}；修复: mf state rebuild"
+        )
+    next_action = raw.get("next_action")
+    if isinstance(next_action, dict):
+        action_type = str(next_action.get("type") or "")
+        action_task = str(next_action.get("task") or "")
+        if action_type == "execute_rework" and (
+            not expected_rework or action_task != expected_rework[0]
+        ):
+            expected_task = expected_rework[0] if expected_rework else "（无 rework_tasks）"
+            issues.append(
+                "投影不一致: state next_action execute_rework "
+                f"期望={expected_task} 实际={action_task or '-'}；修复: mf state rebuild"
+            )
+        elif action_type == "recover_rework" and action_task not in expected_stale:
+            issues.append(
+                "投影不一致: state next_action recover_rework "
+                f"期望∈{expected_stale} 实际={action_task or '-'}；修复: mf state rebuild"
+            )
     if raw.get("counts") != summary["counts"]:
         issues.append(
             f"state counts={raw.get('counts')} 与任务卡 counts={summary['counts']} 不一致"

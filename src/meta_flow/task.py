@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -2414,6 +2415,218 @@ def _review_identity(owner: str | None = None, session_id: str | None = None) ->
     }
 
 
+def _resolve_contract_input(
+    contract: Path, ref: str | Path | None
+) -> tuple[str, Path] | None:
+    """把任务 inputs 引用解析为 contract 内的相对路径/文件（只读继承）。
+
+    只接受显式的 contract 相对路径或 ``standards/<ref>.md``；不做模糊搜索，
+    避免 review/verify 读取链借 inputs 扩展到无关文档。
+    """
+    text = str(ref or "").strip()
+    if not text or text.startswith(("http://", "https://")):
+        return None
+    contract_root = contract.resolve()
+    candidate = Path(text).expanduser()
+    candidates = (
+        [candidate]
+        if candidate.is_absolute()
+        else [
+            contract / candidate,
+            contract / "standards" / f"{text}.md",
+        ]
+    )
+    for item in candidates:
+        try:
+            resolved = item.resolve()
+        except OSError:
+            continue
+        if not resolved.is_relative_to(contract_root) or not resolved.is_file():
+            continue
+        return resolved.relative_to(contract_root).as_posix(), resolved
+    return None
+
+
+def _contract_input_records(
+    contract: Path, data: dict[str, Any], *, source_prefix: str
+) -> list[dict[str, Any]]:
+    """任务 inputs 中可解析的契约库输入（review_inputs 索引）。"""
+    records: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    inputs = data.get("inputs")
+    inputs = inputs if isinstance(inputs, dict) else {}
+    for category, refs in inputs.items():
+        values = refs if isinstance(refs, list) else [refs]
+        for ref in values:
+            resolved = _resolve_contract_input(contract, ref)
+            if resolved is None:
+                continue
+            relative, path = resolved
+            if relative in seen:
+                continue
+            seen.add(relative)
+            records.append(
+                {
+                    "path": relative,
+                    "source": f"{source_prefix}.{category}" if source_prefix else str(category),
+                    "mode": "read-only",
+                    "bytes": path.stat().st_size,
+                    "digest": _content_hash(path),
+                }
+            )
+    return records
+
+
+def _record_paths(records: Any) -> list[str]:
+    paths: list[str] = []
+    for item in records or []:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("path") or "").strip()
+        if text:
+            paths.append(text)
+    return paths
+
+
+def _review_input_records(
+    contract: Path, target: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """review 任务读取继承：目标 inputs + review_scope + allowed_paths（只读）。
+
+    返回记录用于 review-packet 索引；guard/context 读取 review.scope 白名单。
+    """
+    records = _contract_input_records(
+        contract, target, source_prefix="target.inputs"
+    )
+    seen = {str(item.get("path") or "") for item in records}
+    target_review = target.get("review")
+    target_review = target_review if isinstance(target_review, dict) else {}
+    target_scope = target_review.get("scope")
+    target_scope = target_scope if isinstance(target_scope, list) else []
+    for pattern in target_scope:
+        text = str(pattern or "").strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        records.append(
+            {
+                "path": text,
+                "source": "target.review.scope",
+                "mode": "read-only",
+            }
+        )
+    for pattern in target.get("allowed_paths") or []:
+        text = str(pattern or "").strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        records.append(
+            {
+                "path": text,
+                "source": "target.allowed_paths",
+                "mode": "read-only",
+            }
+        )
+    return records
+
+
+def verify_scope_records(
+    contract: Path, data: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """verify 任务可读取/执行的被验证对象（verify_scope 索引）。
+
+    来源：``verifies`` 指向任务的 allowed_paths + 任务 verify/acceptance 命令
+    显式引用的路径；写仍只允许 evidence/** 与任务 allowed_paths。
+    """
+    records: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def add(text: Any, source: str) -> None:
+        value = str(text or "").strip()
+        if not value or value in seen:
+            return
+        seen.add(value)
+        record: dict[str, Any] = {
+            "path": value,
+            "source": source,
+            "mode": "read-only",
+        }
+        resolved = _resolve_contract_input(contract, value)
+        if resolved is not None:
+            relative, path = resolved
+            record["path"] = relative
+            record["bytes"] = path.stat().st_size
+            record["digest"] = _content_hash(path)
+        records.append(record)
+
+    for target_id in data.get("verifies") or []:
+        target = _find_task_data(contract, str(target_id))
+        if target is None:
+            continue
+        for pattern in target.get("allowed_paths") or []:
+            add(pattern, f"target.{target_id}.allowed_paths")
+    command_refs: list[str] = []
+    if data.get("verify"):
+        command_refs.append(str(data["verify"]))
+    for item in data.get("acceptance") or []:
+        if isinstance(item, dict) and item.get("command"):
+            command_refs.append(str(item["command"]))
+    for ref in command_refs:
+        for token in _path_tokens(ref):
+            add(token, "acceptance.command")
+    return records
+
+
+def verify_scope_paths(contract: Path, data: dict[str, Any]) -> list[str]:
+    return list(dict.fromkeys(_record_paths(verify_scope_records(contract, data))))
+
+
+def _verify_independence_errors(
+    contract: Path,
+    data: dict[str, Any],
+    *,
+    owner: str | None = None,
+    session_id: str | None = None,
+) -> list[str]:
+    """verify 任务不得由被验证对象的实现者执行（按 session/owner）。"""
+    identity = _review_identity(owner, session_id)
+    errors: list[str] = []
+    session = str(identity.get("session_id") or "").strip()
+    actor = str(identity.get("owner") or "").strip()
+    for target_id in data.get("verifies") or []:
+        target = _find_task_data(contract, str(target_id))
+        if target is None:
+            continue
+        implemented_by = str(target.get("implemented_by") or "").strip()
+        implemented_session = str(target.get("implemented_session_id") or "").strip()
+        if not implemented_by and not implemented_session:
+            # R8 返工：verify 目标缺实现者身份时不得静默放行（legacy 也需
+            # manager 在任务卡补录实现者/会话后再验证）。
+            errors.append(
+                f"被验证任务 {target_id} 缺少实现者身份"
+                "（implemented_by/implemented_session_id 缺失）；验证拒绝"
+                "（fail-closed）：由 manager 在任务卡补录实现者后重试，"
+                "不得静默放行 legacy 目标"
+            )
+            continue
+        if actor and implemented_by and actor == implemented_by:
+            errors.append(
+                f"验证者 {actor} 是实现者 {target_id}，不能自验证"
+            )
+        if implemented_session:
+            if not session:
+                errors.append(
+                    f"被验证任务 {target_id} 记录了实现会话，但验证者缺少 session_id"
+                    "（fail-closed）：请在独立会话运行"
+                )
+            elif session == implemented_session:
+                errors.append(
+                    f"验证者与实现者 {target_id} 是同一会话（/clear 不改变 session_id），"
+                    "不算独立"
+                )
+    return errors
+
+
 def _review_independence_errors(
     target: dict[str, Any],
     *,
@@ -2425,6 +2638,11 @@ def _review_independence_errors(
     errors: list[str] = []
     implemented_by = str(target.get("implemented_by") or "").strip()
     implemented_session = str(target.get("implemented_session_id") or "").strip()
+    if not implemented_by and not implemented_session:
+        errors.append(
+            "被评审任务缺少实现者身份（implemented_session_id/implemented_by 缺失）；"
+            "评审拒绝（fail-closed）：先由实现阶段提交并记录实现者"
+        )
     if implemented_by and identity["owner"] == implemented_by:
         errors.append(f"评审者 {identity['owner']} 是实现者，不能自评审")
     if implemented_session:
@@ -2559,6 +2777,23 @@ def _start_pipeline_stage(
         identity = _stage_identity(data, stage)
         stage["independence"] = identity
         stage["reviewer_owner"] = identity["owner"]
+        # R3-P4-T075/F4：review/verify 阶段只读继承任务 inputs/被验证对象；
+        # 只读路径进 review_scope，写路径仍为空（guard 对只读阶段只认 scope）。
+        inherited_records = _contract_input_records(
+            contract, data, source_prefix="task.inputs"
+        )
+        if str(stage.get("kind") or "") == "verify":
+            inherited_records.extend(verify_scope_records(contract, data))
+        if inherited_records:
+            scope_items = [str(item) for item in stage.get("review_scope") or []]
+            seen_scope = set(scope_items)
+            for record in inherited_records:
+                value = str(record.get("path") or "").strip()
+                if value and value not in seen_scope:
+                    seen_scope.add(value)
+                    scope_items.append(value)
+            stage["review_scope"] = scope_items
+            stage["review_inputs"] = inherited_records
         # T051 R2：记录本轮 review 文件基线，submit 时校验本轮已更新。
         stage["review_baseline"] = _review_files_baseline(path.parent)
     data["status"] = "in_progress"
@@ -3174,6 +3409,12 @@ def _rework_pipeline_stage(
     if pipeline_errors:
         raise TaskError("pipeline 校验失败，拒绝 rework: " + "；".join(pipeline_errors))
     status = str(data.get("status") or "")
+    if status == "rejected":
+        raise TaskError(
+            f"任务 {task_id} 状态 rejected：worker 不得自行 rework；"
+            "pipeline 任务由 manager 在阶段流程内裁决（mf task start/accept/release）",
+            3,
+        )
     if status != "rework":
         raise TaskError(
             f"任务 {task_id} 当前状态 {status} 不能 rework；"
@@ -3552,6 +3793,7 @@ def start_task(
             )
             if independence_errors:
                 raise TaskError("；".join(independence_errors))
+        contract = resolve_contract(project)
         review = data.get("review") if isinstance(data.get("review"), dict) else {}
         current_scope = review.get("scope")
         if isinstance(current_scope, str):
@@ -3560,7 +3802,12 @@ def start_task(
         inherited.extend(
             str(item) for item in target.get("allowed_paths") or []
         )
+        # F4/0129：评审读取继承目标 must_read（inputs）与 review_scope，只读；
+        # 写入仍为空（review 任务 allowed_paths 为空，submit 只校验评审文件）。
+        input_records = _review_input_records(contract, target)
+        inherited.extend(_record_paths(input_records))
         review["scope"] = list(dict.fromkeys(item for item in inherited if item))
+        review["inputs"] = input_records
         review["scope_inherited_from"] = str(data.get("reviews") or "")
         identity = _review_identity(owner)
         review["independence"] = {
@@ -3577,6 +3824,28 @@ def start_task(
         if expected == "manager":
             # 设计评审由 manager 执行；记录 manager 身份供审计
             data["reviewed_by"] = identity["owner"] or "manager"
+    if data.get("kind") == "verify":
+        # F4/本地 0005：verify 任务只读继承被验证对象（verifies）与验收命令
+        # 引用路径；写仍只允许 evidence/** 与任务 allowed_paths。
+        contract = resolve_contract(project)
+        verify_records = verify_scope_records(contract, data)
+        data["verify_scope"] = verify_records
+        review = data.get("review") if isinstance(data.get("review"), dict) else {}
+        scope_items = review.get("scope")
+        if isinstance(scope_items, str):
+            scope_items = [scope_items]
+        merged = list(scope_items or [])
+        merged.extend(_record_paths(verify_records))
+        review["scope"] = list(dict.fromkeys(item for item in merged if item))
+        data["review"] = review
+        independence_errors = _verify_independence_errors(
+            contract,
+            data,
+            owner=owner,
+            session_id=os.environ.get("CLAUDE_CODE_SESSION_ID"),
+        )
+        if independence_errors:
+            raise TaskError("；".join(independence_errors), 3)
     contract = resolve_contract(project)
     _check_dependencies(contract, data)
     _check_wave_conflicts(contract, data)
@@ -3626,24 +3895,327 @@ def start_task(
     return data
 
 
+CHECK_TOOL_PROGRAMS = {"pytest", "ruff", "py.test", "pytest.exe"}
+CHECK_SHELL_META_RE = re.compile(r"&&|\|\||[;|<>]|`|\$\(|\n|\r|&>")
+CHECK_LOG_TAIL_BYTES = 20000
+
+
+def _check_command_parts(command: Any) -> list[str]:
+    if isinstance(command, str):
+        text = command.strip()
+        return shlex.split(text) if text else []
+    return [str(item) for item in command or [] if str(item)]
+
+
+def _check_program_allowed(parts: list[str]) -> bool:
+    if not parts:
+        return False
+    program = Path(parts[0]).name
+    if program in CHECK_TOOL_PROGRAMS:
+        return True
+    if program == "uv" and len(parts) >= 3 and parts[1] == "run":
+        remaining = [Path(item).name for item in parts[2:] if not item.startswith("-")]
+        if remaining and remaining[0] in CHECK_TOOL_PROGRAMS:
+            return True
+        if remaining and remaining[0] == "python":
+            return "-m" in parts and any(
+                Path(item).name in CHECK_TOOL_PROGRAMS for item in parts
+            )
+    if re.fullmatch(r"python[0-9.]*", program) and "-m" in parts:
+        index = parts.index("-m")
+        if index + 1 < len(parts) and Path(parts[index + 1]).name in CHECK_TOOL_PROGRAMS:
+            return True
+    return False
+
+
+def _acceptance_command_values(data: dict[str, Any]) -> list[str]:
+    values: list[str] = []
+    if data.get("verify"):
+        values.append(str(data["verify"]))
+    for item in data.get("acceptance") or []:
+        if isinstance(item, dict) and item.get("command"):
+            values.append(str(item["command"]))
+    return values
+
+
+def _check_acceptance_match(parts: list[str], data: dict[str, Any]) -> bool:
+    command = " ".join(parts).strip()
+    for raw in _acceptance_command_values(data):
+        try:
+            normalized = " ".join(shlex.split(str(raw))).strip()
+        except ValueError:
+            normalized = str(raw).strip()
+        if normalized and command == normalized:
+            return True
+    return False
+
+
+def _check_scope_paths(
+    contract: Path, data: dict[str, Any], pipeline: dict[str, Any] | None
+) -> list[str]:
+    scope: list[str] = []
+    if pipeline is not None:
+        stage = _current_stage(pipeline)
+        if stage is not None:
+            scope.extend(_stage_scope_paths(pipeline, stage))
+    scope.extend(verify_scope_paths(contract, data))
+    scope.extend(
+        _record_paths(_contract_input_records(contract, data, source_prefix="task.inputs"))
+    )
+    return list(dict.fromkeys(item for item in scope if item))
+
+
+def _check_command_path_tokens(parts: list[str], cwd: Path) -> list[str]:
+    tokens: list[str] = []
+    for item in parts[1:]:
+        if item.startswith("-") or item in {"uv", "run", "python", "pytest", "ruff"}:
+            continue
+        token = item.split("::", 1)[0]
+        if not token or token.startswith(("http://", "https://")):
+            continue
+        candidate = Path(cwd, token)
+        if (
+            "/" in token
+            or token.startswith(".")
+            or _REQUIRED_FILE_EXT_RE.search(token)
+            or candidate.exists()
+        ):
+            tokens.append(token)
+    return tokens
+
+
+def _check_path_in_scope(token: str, scope: list[str], cwd: Path) -> bool:
+    if _matches(token, scope, base=cwd):
+        return True
+    cleaned = token.replace("\\", "/").rstrip("/")
+    for pattern in scope:
+        raw = str(pattern).replace("\\", "/").strip().rstrip("/")
+        if raw.endswith("/**"):
+            raw = raw[:-3]
+        if raw and (raw == cleaned or raw.startswith(cleaned + "/")):
+            return True
+    return False
+
+
+def _append_read_log(contract: Path, record: dict[str, Any]) -> None:
+    """受控执行命令审计（READ-LOG，和 guard/context 同一文件）。"""
+    try:
+        path = contract / "state" / "READ-LOG.ndjson"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"ts": _now(), **record}
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    except OSError:
+        return
+
+
+def check_task(
+    project: str | Path,
+    task_id: str,
+    command: Any,
+    *,
+    owner: str | None = None,
+) -> dict[str, Any]:
+    """``mf task check``：verify 任务/阶段的受控执行通道（D2-8）。
+
+    - 只接受 kind=verify（或当前 pipeline 阶段 kind=verify）的 in_progress 任务；
+    - 命令必须是任务 acceptance/verify 命令，或 pytest/ruff/uv run 验证命令；
+    - 非 exact acceptance 命令的路径参数必须落在 verify_scope 内；
+    - 不经过 shell（拒绝操作符/重定向/替换），执行后写 evidence + READ-LOG；
+    - 写边界不变：本命令只写任务 bundle evidence。
+    """
+    path, data = load_task(project, task_id)
+    contract = resolve_contract(project)
+    pipeline = _pipeline_of(data)
+    scope: list[str]
+    if pipeline is not None:
+        stage = _current_stage(pipeline)
+        if stage is None or str(stage.get("kind") or "") != "verify":
+            raise TaskError(
+                "mf task check 只用于 pipeline verify 阶段；当前阶段不是 verify", 3
+            )
+        if (
+            str(data.get("status")) != "in_progress"
+            or str(stage.get("status")) != "in_progress"
+        ):
+            raise TaskError(
+                f"任务/阶段未 in_progress（{data.get('status')}/"
+                f"{stage.get('status')}）；先 mf task start",
+                3,
+            )
+        _stage_actor_allowed(task_id, data, stage)
+        identity_errors = _stage_identity_errors(
+            task_id,
+            stage,
+            actor=owner or os.environ.get("MF_WORKER_ID"),
+            session_id=roles.current_session_id(),
+            action="执行 task check",
+        )
+        if identity_errors:
+            raise TaskError("；".join(identity_errors), 3)
+        scope = _check_scope_paths(contract, data, pipeline)
+    else:
+        if str(data.get("kind") or "") != "verify":
+            raise TaskError("mf task check 只用于 verify 任务或 verify 阶段", 3)
+        _ensure_task_actor(task_id, data)
+        if str(data.get("status")) != "in_progress":
+            raise TaskError(
+                f"任务 {task_id} 当前状态 {data.get('status')} 不能执行 check；先 mf task start",
+                3,
+            )
+        if _lease_expired(data):
+            raise TaskError(f"任务 {task_id} lease 已失效；先 mf task start", 3)
+        lease = data.get("lease") if isinstance(data.get("lease"), dict) else {}
+        lease_session = str(lease.get("session_id") or "").strip()
+        current_session = roles.current_session_id()
+        if lease_session:
+            if not current_session:
+                raise TaskError("缺少当前 session_id（fail-closed）", 3)
+            if current_session != lease_session:
+                raise TaskError(
+                    f"任务 {task_id} 由会话 {lease_session} 启动；"
+                    f"当前会话 {current_session} 不得代执行 check",
+                    3,
+                )
+        scope = _check_scope_paths(contract, data, None)
+
+    parts = _check_command_parts(command)
+    if not parts:
+        raise TaskError("check 命令为空；用法: mf task check <id> -- <command>", 3)
+    if any(CHECK_SHELL_META_RE.search(item) for item in parts):
+        raise TaskError(
+            "check 命令不接受 shell 操作符/重定向/命令替换（不做任意 shell 透传）", 3
+        )
+    acceptance_match = _check_acceptance_match(parts, data)
+    if not acceptance_match and not _check_program_allowed(parts):
+        raise TaskError(
+            "check 只允许任务 acceptance/verify 命令或 pytest/ruff/uv run 验证命令；"
+            "越界命令拒绝（fail-closed）",
+            3,
+        )
+    cwd = _task_project_path(contract, data)
+    if not cwd.is_dir():
+        raise TaskError(f"验证工作目录不存在: {cwd}", 3)
+    if not acceptance_match:
+        for token in _check_command_path_tokens(parts, cwd):
+            if not _check_path_in_scope(token, scope, cwd):
+                raise TaskError(
+                    f"check 路径不在 verify_scope 内: {token}；"
+                    "先由 manager 补 verify_scope/任务 allowed_paths",
+                    3,
+                )
+    evidence_dir = path.parent / "evidence"
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    log_path = evidence_dir / f"check-{stamp}.log"
+    try:
+        result = subprocess.run(
+            parts,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise TaskError(f"check 命令无法执行: {exc}", 3) from exc
+    body = (
+        "$ " + " ".join(parts) + f"\nexit={result.returncode}\n"
+        "--- stdout ---\n" + (result.stdout or "") + "\n"
+        "--- stderr ---\n" + (result.stderr or "") + "\n"
+    )
+    raw = body.encode("utf-8")
+    if len(raw) > CHECK_LOG_TAIL_BYTES:
+        body = "...（日志截断，保留尾部）\n" + raw[-CHECK_LOG_TAIL_BYTES:].decode(
+            "utf-8", "ignore"
+        )
+    log_path.write_text(body, encoding="utf-8")
+    summary = (result.stdout or result.stderr or "").strip().splitlines()
+    summary_text = "\n".join(summary[-5:])[:1000]
+    actor = _actor_role()
+    _append_read_log(
+        contract,
+        {
+            "event": "task.check",
+            "actor": actor,
+            "role": actor,
+            "task": task_id,
+            "tool": "mf task check",
+            "decision": "allow" if result.returncode == 0 else "fail",
+            "command": " ".join(parts)[:500],
+            "exit_code": result.returncode,
+            "path": str(log_path),
+            "scope": scope[:20],
+        },
+    )
+    ledger_append(
+        contract,
+        {
+            "event": "task.check",
+            "task": task_id,
+            "command": " ".join(parts)[:500],
+            "exit_code": result.returncode,
+            "evidence": str(log_path),
+        },
+    )
+    return {
+        "task": task_id,
+        "command": " ".join(parts),
+        "exit_code": result.returncode,
+        "evidence": str(log_path),
+        "summary": summary_text,
+        "acceptance_match": acceptance_match,
+        "scope": scope,
+    }
+
+
 def rework_task(
     project: str | Path,
     task_id: str,
     *,
     owner: str | None = None,
     note: str | None = None,
+    manager_decision: bool = False,
+    reason: str | None = None,
 ) -> dict[str, Any]:
-    """开始 review NEEDS_REWORK 的返工（MFP-0015 E3）。
+    """开始 review NEEDS_REWORK 的返工（MFP-0015 E3；R3-P4-T074）。
 
-    仅允许从 review NEEDS_REWORK 触发；记录 review id、整改项、allowed_paths 与
-    lease。worker 不得直接从 submitted 编辑/开始。
+    默认仅允许 status=rework（review NEEDS_REWORK 已自动回流）；rejected
+    对 worker fail-closed，需 manager 用 ``--manager-decision --reason``
+    显式裁决恢复（DP-R3-P4-1.3.5 §3.2 B）。worker 不得直接从 submitted 编辑/开始。
     """
     path, data = load_task(project, task_id)
+    status = str(data.get("status") or "")
+    role = _actor_role()
+    if manager_decision:
+        if role not in {"manager", "maintainer"}:
+            raise TaskError(
+                f"--manager-decision 只允许 manager 使用（当前 {role}）；"
+                "worker 只能对 status=rework 的任务执行 mf task rework",
+                3,
+            )
+        if not str(reason or "").strip():
+            raise TaskError(
+                "--manager-decision 必须提供 --reason（写入 task.rework.override ledger）",
+                3,
+            )
+        if status != "rejected":
+            raise TaskError(
+                f"任务 {task_id} 当前状态 {status}；"
+                "--manager-decision 仅用于 rejected → rework 恢复",
+                3,
+            )
     if _pipeline_of(data) is not None:
+        if manager_decision:
+            raise TaskError(
+                f"任务 {task_id} 是 pipeline 任务；rejected 恢复不支持 "
+                "--manager-decision，请在阶段流程内由 manager 处理",
+                3,
+            )
         return _rework_pipeline_stage(
             project, task_id, path, data, owner=owner, note=note
         )
-    _ensure_task_actor(task_id, data)
+    if not manager_decision:
+        _ensure_task_actor(task_id, data)
     _task_project_identity_guard(project, resolve_contract(project), action="rework")
     status = str(data.get("status"))
     if status == "submitted":
@@ -3665,6 +4237,16 @@ def rework_task(
             f"{review_task.get('review_verdict')}，不是 NEEDS_REWORK；"
             "请用 mf task start（会清理陈旧 verdict）或等待 review 裁决"
         )
+    if status == "rejected" and not manager_decision:
+        # DP-R3-P4-1.3.5 §3.2 B：review NEEDS_REWORK 的 rejected 任务只能由
+        # manager 显式裁决恢复；worker 不得自行开始。
+        raise TaskError(
+            f"任务 {task_id} 状态 rejected：worker 不得自行 rework；"
+            "需 manager 显式裁决后恢复（mf task rework "
+            f"{task_id} --manager-decision --reason <原因>），"
+            "或由 manager 另开 CHG/BUG/MFP/新卡",
+            3,
+        )
     contract = resolve_contract(project)
     _check_dependencies(contract, data)
     _check_wave_conflicts(contract, data)
@@ -3677,6 +4259,16 @@ def rework_task(
         exclude,
     )
     scope = _read_rework_scope(review_path.parent)
+    if manager_decision and (
+        scope.get("scope") != "in-scope" or not scope.get("items")
+    ):
+        # DP-R3-P4-1.3.5 §3.2 B.2：manager 恢复复用 review 范围门；
+        # 范围外事项由 manager 另开 CHG/BUG/MFP/新卡，不在此恢复。
+        raise TaskError(
+            "manager 恢复 rejected 需 review-handoff 声明 rework_scope: in-scope "
+            "并列出必须整改项；范围外事项另开 CHG/BUG/MFP/新卡",
+            3,
+        )
     summary, summary_missing = _read_rework_summary(review_path.parent)
     existing = data.get("rework") if isinstance(data.get("rework"), dict) else {}
     lease = _new_lease(
@@ -3714,6 +4306,13 @@ def rework_task(
         "notify": ["manager"],
         "note": note or existing.get("note"),
     }
+    if manager_decision:
+        # 记录 manager 显式裁决（不改写历史 review；review 真值保持只读）。
+        data["rework"]["override"] = {
+            "by": role,
+            "reason": str(reason).strip(),
+            "at": _now(),
+        }
     data["status"] = "in_progress"
     data["next_owner"] = str(
         data.get("executor_role") or data.get("owner_role") or "worker"
@@ -3721,6 +4320,20 @@ def rework_task(
     data["started_at"] = _now()
     data["lease"] = lease
     _save(path, data)
+    if manager_decision:
+        ledger_append(
+            contract,
+            {
+                "event": "task.rework.override",
+                "task": task_id,
+                "review_task": str(review_id),
+                "actor": role,
+                "reason": str(reason).strip(),
+                "at": _now(),
+                "from": "rejected",
+                "to": "rework",
+            },
+        )
     ledger_append(
         contract,
         {
@@ -6658,8 +7271,9 @@ def packet_text(
     )
     if review:
         lines.append(
-            "- review_scope 内任意大小文件可 Read 或 `mf context expand --reason packet_missing` "
-            "只读补读（写 READ-LOG）；review_scope 外仍拒绝"
+            "- review_inputs/review_scope 内任意大小文件可 Read 或 "
+            "`mf context expand --reason packet_missing` 只读补读（写 READ-LOG）；"
+            "review_scope 外仍拒绝"
         )
     lines.append(
         "- process_files: handoff.md / dev-record.md / evidence/ 由任务 bundle 白名单授权，"
@@ -6824,6 +7438,33 @@ def packet_text(
         if not gate.get("criteria") and not gate.get("evidence"):
             lines.append("- （模板未定义 gate；任务 acceptance 为准）")
         lines.append("")
+    stage_verify = stage_view is not None and str(stage_view.get("kind") or "") == "verify"
+    if str(data.get("kind") or "") == "verify" or stage_verify:
+        verify_entries = (
+            data.get("verify_scope")
+            if isinstance(data.get("verify_scope"), list)
+            else None
+        )
+        if not verify_entries:
+            verify_entries = verify_scope_records(contract, data)
+        verify_paths = _record_paths(verify_entries)
+        if stage_verify:
+            verify_paths = list(
+                dict.fromkeys(
+                    verify_paths
+                    + _stage_scope_paths(pipeline_data or {}, stage_view)
+                )
+            )
+        lines.append("## Verify scope（只读/受控执行）")
+        for item in verify_paths:
+            lines.append(f"- {item}")
+        if not verify_paths:
+            lines.append("- （空；先由 manager 声明 verifies/allowed_paths）")
+        lines.append(
+            f"- 执行通道: mf task check {task_id} -- <任务 acceptance/verify 命令>；"
+            "路径须在 verify_scope 内，越界拒绝；写仍限 evidence/** 与 allowed_paths"
+        )
+        lines.append("")
     lines.append("## Acceptance")
     for item in data.get("acceptance") or []:
         lines.append("```yaml")
@@ -6907,6 +7548,40 @@ def packet_text(
             ).strip()
         )
         lines.append(fence)
+        lines.append("")
+        review_records = (
+            (data.get("review") or {}).get("inputs")
+            if isinstance(data.get("review"), dict)
+            else None
+        )
+        if not isinstance(review_records, list) or not review_records:
+            review_records = _review_input_records(contract, target_data or {})
+        lines.append("## Review inputs (index)")
+        lines.append(
+            f"- TASK.yaml: {(review_bundle / 'TASK.yaml').as_posix()} "
+            f"({(review_bundle / 'TASK.yaml').stat().st_size}B, read-only)"
+            if (review_bundle / "TASK.yaml").is_file()
+            else "- TASK.yaml: (missing)"
+        )
+        for record in review_records:
+            if not isinstance(record, dict):
+                continue
+            path_text = str(record.get("path") or "").strip()
+            if not path_text:
+                continue
+            extra = ""
+            if record.get("bytes") is not None:
+                extra += f", {record.get('bytes')}B"
+            if record.get("digest"):
+                extra += f", {record.get('digest')}"
+            lines.append(
+                f"- {record.get('source') or 'read-only'}: {path_text}"
+                f"（只读{extra}；正文用 expand 分段，不在评审包内联）"
+            )
+        lines.append(
+            f"- budget: files={max_files}, bytes={max_bytes}；"
+            "超预算用 mf context expand --start/--end/--max-bytes 分段并写 READ-LOG"
+        )
         lines.append("")
         lines.append("## Evidence summary (sha256)")
         for name in (
@@ -7287,14 +7962,30 @@ def prompt_text(project: str | Path, task_id: str) -> str:
                 [
                     "先读取 review.md 和 review-handoff.md，只整改必须整改项。",
                     (
-                        f"review 结论 NEEDS_REWORK 已回流返工；运行 mf task rework {task_id} 开始"
-                        "（记录 review id、整改项、allowed_paths 与 lease；不要用 mf task start）。"
+                        "review 结论 NEEDS_REWORK，但任务状态为 rejected：worker 不得自行 "
+                        "rework；manager 确认整改项在原范围内后运行 "
+                        f"mf task rework {task_id} --manager-decision --reason <原因> 恢复，"
+                        "范围外事项由 manager 另开 CHG/BUG/MFP/新卡。"
                         if needs_rework
                         else f"编辑前先运行：mf task start {task_id}（取得 lease；无交付根绑定时加 --project-dir <交付库>）。"
                     ),
                     "提交后不可继续编辑；再次返工需评审/验收结论明确后重新开始。",
                     f"完成后更新 {bundle / 'dev-record.md'} 和 {bundle / 'handoff.md'}，再 mf task submit。",
                     "等待复审和 manager 验收。",
+                ]
+            )
+        elif kind == "verify":
+            lines.extend(
+                [
+                    f"你是独立验证者（非实现者）；先运行：mf task show {task_id} --packet",
+                    "只读被验证对象与 verify_scope 内源码/测试；写仍限 evidence/** 与 "
+                    "任务 allowed_paths，不得改实现代码或验收标准。",
+                    f"受控执行验证：mf task check {task_id} -- <任务 acceptance/verify 命令>；"
+                    "越界命令/路径拒绝（fail-closed），不要用任意 shell 透传。",
+                    "直接 pytest/ruff/uv run 参数按读处理，但路径必须在 verify_scope 内；"
+                    "执行结果写 evidence 并在 dev-record/handoff 记录命令、退出码与摘要。",
+                    f"完成后更新 {bundle / 'dev-record.md'} 和 {bundle / 'handoff.md'}，"
+                    "再 mf task submit。",
                 ]
             )
         else:

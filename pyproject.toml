@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "meta-flow"
-version = "1.3.3"
+version = "1.3.5"
 description = "Meta Flow — AI project operating system with spec-driven delivery"
 readme = "README.md"
 license = "MIT"
@@ -39,6 +39,9 @@ dev = ["pytest>=8", "ruff>=0.6"]
 [tool.ruff]
 target-version = "py311"
 line-length = 100
+# 交付仓根 evidence/ 为本地验证脚本/日志（canonical 证据在任务 bundle evidence/）；
+# 不参与源码 lint，避免 `uv run ruff check` 受本地临时验证脚本影响。
+extend-exclude = ["evidence"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "W"]

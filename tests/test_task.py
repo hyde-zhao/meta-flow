@@ -12,6 +12,7 @@ from meta_flow.install import install_root
 from meta_flow.task import (
     TaskError,
     accept_task,
+    check_task,
     create_task,
     list_tasks,
     load_task,
@@ -339,7 +340,7 @@ def test_needs_rework_high_risk_auto_reopens_for_worker(task_env, risk):
     assert started["rework"]["decision"] == "auto"
 
 
-def test_needs_rework_out_of_scope_blocked_until_manager_rejects(task_env):
+def test_needs_rework_out_of_scope_blocked_until_manager_rejects(task_env, monkeypatch):
     root = task_env["root"]
     contract = task_env["contract"]
     result = create_task(
@@ -374,12 +375,17 @@ def test_needs_rework_out_of_scope_blocked_until_manager_rejects(task_env):
     assert review["status"] == "accepted"
     assert review["review_verdict"] == "NEEDS_REWORK"
 
+    # R3-P4-T074（DP-R3-P4-1.3.5 §3.2 B）：worker 对 rejected fail-closed。
+    with pytest.raises(TaskError, match="manager 显式裁决"):
+        rework_task(root, task_id)
+    # manager 显式通道也受 review 范围门约束：out-of-scope 不得恢复。
+    monkeypatch.setenv("MF_ROLE", "manager")
+    with pytest.raises(TaskError, match="in-scope|范围外"):
+        rework_task(root, task_id, manager_decision=True, reason="确认整改项后返工")
+
     prompt = prompt_text(root, task_id)
     assert "responsible_agent: worker" in prompt
-    assert f"mf task rework {task_id}" in prompt
-    started = rework_task(root, task_id)
-    assert started["status"] == "in_progress"
-    assert started["rework"]["decision"] == "manager"
+    assert "--manager-decision" in prompt
 
 
 @pytest.mark.parametrize("scope", ["disputed", "out-of-scope"])
@@ -611,7 +617,7 @@ def test_rework_command_requires_needs_rework_verdict(task_env):
     submit_task(root, "R1-P1-T001")
     reject_task(root, "R1-P1-T001", "普通验收不通过")
 
-    with pytest.raises(TaskError, match="NEEDS_REWORK|review 任务"):
+    with pytest.raises(TaskError, match="review 任务|mf task start"):
         rework_task(root, "R1-P1-T001")
     # 旧路径兼容：无 review NEEDS_REWORK 的 rejected 任务仍用 mf task start
     started = start_task(root, "R1-P1-T001")
@@ -732,7 +738,7 @@ def test_rework_resubmit_then_manager_reject_does_not_deadlock(task_env):
     assert started["status"] == "in_progress"
 
 
-def test_rework_accepts_submitted_review_needs_rework(task_env):
+def test_rework_accepts_submitted_review_needs_rework(task_env, monkeypatch):
     root = task_env["root"]
     contract = task_env["contract"]
     result = create_task(
@@ -761,15 +767,28 @@ def test_rework_accepts_submitted_review_needs_rework(task_env):
     from meta_flow import state
 
     current = state.refresh_current(contract)
-    assert task_id in current["rework_tasks"]
-    assert current["next_action"]["type"] == "execute_rework"
+    # R3-P4-T074：rejected 需 manager 显式裁决，不进入投影/next_action。
+    assert task_id not in current["rework_tasks"]
+    assert task_id not in current["stale_rework_tasks"]
+    assert current["next_action"].get("task") != task_id
+    with pytest.raises(TaskError, match="manager 显式裁决"):
+        rework_task(root, task_id)
 
-    started = rework_task(root, task_id)
+    monkeypatch.setenv("MF_ROLE", "manager")
+    started = rework_task(
+        root,
+        task_id,
+        manager_decision=True,
+        reason="review 已提交 NEEDS_REWORK，manager 裁决返工",
+    )
     assert started["status"] == "in_progress"
     assert started["rework"]["review_status"] == "submitted"
+    assert started["rework"]["override"]["by"] == "manager"
 
 
-def test_accept_review_while_rework_in_progress_preserves_lease_and_metadata(task_env):
+def test_accept_review_while_rework_in_progress_preserves_lease_and_metadata(
+    task_env, monkeypatch
+):
     root = task_env["root"]
     contract = task_env["contract"]
     result = create_task(
@@ -788,7 +807,15 @@ def test_accept_review_while_rework_in_progress_preserves_lease_and_metadata(tas
     _write_review_files(contract, review_id, "NEEDS_REWORK", scope="in-scope", requires="none")
     submit_task(root, review_id)
     reject_task(root, task_id, "manager 先退回返工")
-    rework_task(root, task_id)
+    # R3-P4-T074：rejected 由 manager 显式裁决恢复（review NEEDS_REWORK + in-scope）。
+    monkeypatch.setenv("MF_ROLE", "manager")
+    rework_task(
+        root,
+        task_id,
+        manager_decision=True,
+        reason="确认整改项在原范围内，恢复返工",
+    )
+    monkeypatch.setenv("MF_ROLE", "worker")
 
     _, before = load_task(root, task_id)
     lease_before = dict(before["lease"])
@@ -916,6 +943,92 @@ def test_legacy_rejected_stale_verdict_recovers_with_start(task_env):
         event.get("event") == "task.rework.stale" and event.get("task") == task_id
         for event in events
     )
+
+
+def test_review_independence_missing_identity_fail_closed(task_env):
+    """A4/N6：评审目标缺 implemented_by/implemented_session_id 时 fail-closed。"""
+    root = task_env["root"]
+    contract = task_env["contract"]
+    result = create_task(
+        root,
+        "身份缺失",
+        risk="high",
+        legacy_separate_review=True,
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    task_id, review_id = result["task"], result["review_task"]
+    start_task(root, task_id)
+    _write_worker_files(contract, task_id)
+    submit_task(root, task_id)
+
+    target_yaml = (
+        contract
+        / "roadmap" / "R1" / "phases" / "P1" / "tasks" / f"T{task_id[-3:]}"
+        / "TASK.yaml"
+    )
+    target = yaml.safe_load(target_yaml.read_text(encoding="utf-8"))
+    target.pop("implemented_by", None)
+    target.pop("implemented_session_id", None)
+    target_yaml.write_text(
+        yaml.safe_dump(target, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    with pytest.raises(TaskError, match="实现者身份"):
+        start_task(root, review_id)
+
+
+def test_review_independence_same_session_denied_different_allowed(
+    task_env, monkeypatch
+):
+    """A4/N6：任务级评审同 session 拒绝；不同 session 允许。"""
+    from meta_flow import roles
+
+    root = task_env["root"]
+    contract = task_env["contract"]
+    monkeypatch.setattr(
+        roles, "current_session_id", lambda *args, **kwargs: "impl-session"
+    )
+    result = create_task(
+        root,
+        "会话独立性",
+        risk="medium",
+        legacy_separate_review=True,
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    task_id, review_id = result["task"], result["review_task"]
+    start_task(root, task_id)
+    _write_worker_files(contract, task_id)
+    submit_task(root, task_id)
+
+    with pytest.raises(TaskError, match="同一会话"):
+        start_task(root, review_id)
+
+    monkeypatch.setattr(
+        roles, "current_session_id", lambda *args, **kwargs: "review-session"
+    )
+    started = start_task(root, review_id)
+    assert started["status"] == "in_progress"
+    _, review = load_task(root, review_id)
+    assert review["review"]["independence"]["session_id"] == "review-session"
+    assert review["review"]["independence"]["implemented_session_id"] == "impl-session"
+
+
+def test_verify_task_check_rejects_non_verify_and_scope_escape(task_env):
+    """A2/N8：mf task check 只用于 verify 任务；越界/未知命令拒绝。"""
+    from meta_flow.task import check_task
+
+    root = task_env["root"]
+    create_task(
+        root,
+        "实现任务",
+        risk="low",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    start_task(root, "R1-P1-T001")
+    with pytest.raises(TaskError, match="verify"):
+        check_task(root, "R1-P1-T001", ["pytest", "-q", "src/test_x.py"])
 
 
 def test_packet_and_list(task_env):
@@ -1904,3 +2017,216 @@ def test_chain_views_show_pipeline(task_env, monkeypatch, capsys):
     assert "pipeline: implement-review" in stages_out
     assert "* S1 implement status=ready" in stages_out
     assert "gate: 实现与自验 L1 完成" in stages_out
+
+
+def test_rejected_rework_worker_denied_manager_override_records_ledger(
+    task_env, monkeypatch
+):
+    """S4/S5：worker 对 rejected 拒绝；manager --manager-decision 恢复并写 ledger。"""
+    from meta_flow import state
+
+    root = task_env["root"]
+    contract = task_env["contract"]
+    result = create_task(
+        root,
+        "rejected 显式裁决",
+        risk="medium",
+        legacy_separate_review=True,
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    task_id, review_id = result["task"], result["review_task"]
+    start_task(root, task_id)
+    _write_worker_files(contract, task_id)
+    submit_task(root, task_id)
+    start_task(root, review_id)
+    _write_review_files(
+        contract, review_id, "NEEDS_REWORK", scope="in-scope", requires="none"
+    )
+    submit_task(root, review_id)
+    accept_task(root, review_id, verdict="NEEDS_REWORK")
+    reject_task(root, task_id, "manager 退回确认整改项")
+    _, task = load_task(root, task_id)
+    assert task["status"] == "rejected"
+
+    review_bundle = (
+        contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / f"T{review_id[-3:]}"
+    )
+    review_before = (review_bundle / "review-handoff.md").read_bytes()
+
+    # S4：worker 明确拒绝，状态不变。
+    with pytest.raises(TaskError, match="manager 显式裁决"):
+        rework_task(root, task_id)
+    _, task = load_task(root, task_id)
+    assert task["status"] == "rejected"
+
+    # --manager-decision 非 manager 角色拒绝。
+    with pytest.raises(TaskError, match="只允许 manager"):
+        rework_task(root, task_id, manager_decision=True, reason="越权恢复")
+
+    # S5：manager 显式裁决 rejected → rework；lease/heartbeat 与 rework 摘要写入。
+    monkeypatch.setenv("MF_ROLE", "manager")
+    started = rework_task(
+        root,
+        task_id,
+        manager_decision=True,
+        reason="确认整改项在原范围内，恢复返工",
+    )
+    assert started["status"] == "in_progress"
+    assert started["next_owner"] == "worker"
+    assert started["lease"]["owner"] == "worker"
+    assert started["rework"]["review_task"] == review_id
+    assert started["rework"]["override"]["by"] == "manager"
+    assert started["rework"]["override"]["reason"] == "确认整改项在原范围内，恢复返工"
+    # 不改写历史 review（review.md/review-handoff.md bytes 不变）。
+    assert (review_bundle / "review-handoff.md").read_bytes() == review_before
+
+    events = [
+        json.loads(line)
+        for line in (contract / "state" / "ledger.ndjson")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    override = [item for item in events if item.get("event") == "task.rework.override"]
+    assert override
+    assert override[-1]["task"] == task_id
+    assert override[-1]["review_task"] == review_id
+    assert override[-1]["actor"] == "manager"
+    assert override[-1]["reason"] == "确认整改项在原范围内，恢复返工"
+    assert override[-1]["from"] == "rejected"
+    assert override[-1]["to"] == "rework"
+    assert any(
+        item.get("event") == "task.rework"
+        and item.get("task") == task_id
+        and item.get("from") == "rejected"
+        and item.get("to") == "in_progress"
+        for item in events
+    )
+    summary = state.task_summary(contract)
+    assert task_id not in summary["rework_tasks"]
+
+
+def test_pipeline_review_stage_inherits_inputs_and_scope(task_env, monkeypatch):
+    """A1：pipeline review 阶段继承任务 inputs 到 review_scope/review_inputs，
+    只读（写路径为空）。"""
+    from meta_flow import roles
+
+    root, contract = task_env["root"], task_env["contract"]
+    (contract / "specs").mkdir(parents=True, exist_ok=True)
+    spec = contract / "specs" / "DP-PROBE-PIPE.md"
+    spec.write_text("x\n", encoding="utf-8")
+    monkeypatch.setattr(
+        roles, "current_session_id", lambda *args, **kwargs: "impl-session"
+    )
+    create_task(
+        root,
+        "链式评审继承",
+        risk="medium",
+        pipeline="implement-review",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+        inputs={"specs": ["specs/DP-PROBE-PIPE.md"]},
+    )
+    task_id = "R1-P1-T001"
+    start_task(root, task_id)
+    _write_worker_files(contract, task_id)
+    submit_task(root, task_id)
+    accept_task(root, task_id, verdict="PASS")
+
+    monkeypatch.setattr(
+        roles, "current_session_id", lambda *args, **kwargs: "review-session"
+    )
+    start_task(root, task_id)
+    _, task = load_task(root, task_id)
+    stage = task["pipeline"]["stages"][1]
+    assert stage["id"] == "S2" and stage["kind"] == "review"
+    assert "specs/DP-PROBE-PIPE.md" in stage["review_scope"]
+    assert any(
+        record.get("path") == "specs/DP-PROBE-PIPE.md"
+        and record.get("mode") == "read-only"
+        for record in stage["review_inputs"]
+    )
+    # 只读阶段不获得写路径。
+    assert stage["allowed_paths"] == []
+
+
+def test_task_check_rejects_shell_operators_and_redirects(task_env):
+    """A2/N8：mf task check 不做 shell 透传（操作符/重定向/替换拒绝）。"""
+    root = task_env["root"]
+    command = "pytest -q tests/test_probe.py"
+    result = create_task(
+        root,
+        "受控执行",
+        kind="verify",
+        risk="medium",
+        allowed_paths=["evidence/**", "tests/**"],
+        acceptance=[{"id": "A1", "method": "automated", "command": command}],
+        verify=command,
+    )
+    verify_id = result["task"]
+    start_task(root, verify_id)
+
+    for bad in (
+        ["pytest", "-q", "tests/test_probe.py", "&&", "rm", "-rf", "src"],
+        "pytest -q tests/test_probe.py > out.log",
+        "pytest -q tests/test_probe.py | cat",
+        "pytest -q $(cat tests/test_probe.py)",
+    ):
+        with pytest.raises(TaskError, match="shell 操作符|透传"):
+            check_task(root, verify_id, bad)
+
+
+def test_verify_target_missing_identity_fail_closed(task_env):
+    """A4/R8：verify 目标缺 implemented_by/session 时不得静默放行。"""
+    root, contract = task_env["root"], task_env["contract"]
+    command = "pytest -q tests/test_probe.py"
+    result = create_task(
+        root,
+        "被测实现",
+        risk="low",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    target_id = result["task"]
+    start_task(root, target_id)
+    _write_worker_files(contract, target_id)
+    submit_task(root, target_id)
+    accept_task(root, target_id, verdict="PASS")
+
+    target_yaml = (
+        contract
+        / "roadmap" / "R1" / "phases" / "P1" / "tasks" / f"T{target_id[-3:]}"
+        / "TASK.yaml"
+    )
+    target = yaml.safe_load(target_yaml.read_text(encoding="utf-8"))
+    target.pop("implemented_by", None)
+    target.pop("implemented_session_id", None)
+    target_yaml.write_text(
+        yaml.safe_dump(target, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+
+    verify_result = create_task(
+        root,
+        "身份缺失验证",
+        kind="verify",
+        risk="medium",
+        allowed_paths=["evidence/**", "tests/**"],
+        acceptance=[{"id": "A1", "method": "automated", "command": command}],
+        verify=command,
+        depends_on=[target_id],
+    )
+    verify_id = verify_result["task"]
+    verify_yaml = (
+        contract
+        / "roadmap" / "R1" / "phases" / "P1" / "tasks" / f"T{verify_id[-3:]}"
+        / "TASK.yaml"
+    )
+    verify_data = yaml.safe_load(verify_yaml.read_text(encoding="utf-8"))
+    verify_data["verifies"] = [target_id]
+    verify_yaml.write_text(
+        yaml.safe_dump(verify_data, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+    with pytest.raises(TaskError, match="实现者身份"):
+        start_task(root, verify_id)

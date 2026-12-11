@@ -377,6 +377,66 @@ def _validate_confirmation(confirmed_by: str | None, note: str | None) -> tuple[
     return confirmer, text
 
 
+def _viewer_identity_check(
+    data: dict[str, Any],
+    viewer: str,
+    viewer_session: str | None,
+    *,
+    action: str,
+) -> dict[str, Any]:
+    """verification flow viewer 独立性（D2-9）：先比 fix_session，再比身份。
+
+    - fix_session 存在而 viewer_session 缺失 → 拒绝（R7 返工：不得用
+      env -u/改名静默绕过；viewer 会话须来自宿主、--viewer-session 或锚点）；
+    - fix_session 与 viewer_session 相同 → 拒绝（同会话自验/自关）；
+    - 同名但 session 不同 → 允许，返回 cross_session=True（调用方写 ledger）；
+    - fix_session 缺失时，同名且无 session 证明 → fail-closed 拒绝；
+    - 不同名且无 fix_session → 允许（仍受同子项目/角色门约束）。
+    """
+    bug_id = str(data.get("id") or "")
+    fix_owner = str(data.get("fix_owner") or "").strip()
+    fix_session = str(data.get("fix_session") or "").strip()
+    viewer_text = str(viewer or "").strip()
+    session_text = str(viewer_session or "").strip()
+    if not fix_owner:
+        raise BugError(
+            f"verification BUG {bug_id} 缺少 fix_owner，不能{action}；先 mf bug fix --by", 3
+        )
+    if fix_session and not session_text:
+        raise BugError(
+            f"BUG {bug_id} 记录了修复会话 fix_session={fix_session}，"
+            f"但 viewer 缺少 session_id，不能{action}（fail-closed）："
+            "请在宿主会话运行，或显式提供 --viewer-session（锚点兜底需写 ledger）；"
+            "不得用 env -u/变量覆盖移除会话标识",
+            3,
+        )
+    if fix_session and session_text:
+        if session_text == fix_session:
+            raise BugError(
+                f"同一会话不能{action} verification BUG（fix_session="
+                f"{fix_session}）；请由另一会话/worker 复验",
+                3,
+            )
+        return {
+            "cross_session": viewer_text == fix_owner,
+            "fix_owner": fix_owner,
+            "fix_session": fix_session,
+            "viewer_session": session_text,
+        }
+    if viewer_text == fix_owner:
+        raise BugError(
+            f"无法证明 viewer 与修复者 {fix_owner} 不同会话（fix_session/session_id 缺失）；"
+            f"verification BUG 不得同名无会话{action}（fail-closed）",
+            3,
+        )
+    return {
+        "cross_session": False,
+        "fix_owner": fix_owner,
+        "fix_session": fix_session or None,
+        "viewer_session": session_text or None,
+    }
+
+
 def add_bug(
     project: str | Path,
     title: str,
@@ -671,6 +731,7 @@ def verify_bug(
     evidence: list[str] | None = None,
     subproject: str | None = None,
     viewer_session: str | None = None,
+    viewer_session_source: str | None = None,
 ) -> dict[str, Any]:
     """独立验证：external → pending_user_close；verification → verified。
 
@@ -686,18 +747,24 @@ def verify_bug(
     if not viewer:
         raise BugError("验证必须提供验证者 --by", 3)
     if flow == "verification":
-        fix_owner = str(data.get("fix_owner") or "").strip()
-        if not fix_owner:
-            raise BugError(
-                f"verification BUG {bug_id} 缺少 fix_owner，不能验证；先 mf bug fix --by", 3
+        identity = _viewer_identity_check(
+            data, viewer, viewer_session, action="复验"
+        )
+        if identity.get("cross_session"):
+            ledger_append(
+                contract,
+                {
+                    "event": "bug.verify.cross_session",
+                    "bug": bug_id,
+                    "action": "verify",
+                    "fix_owner": identity.get("fix_owner"),
+                    "fix_session": identity.get("fix_session"),
+                    "viewer": viewer,
+                    "viewer_session": identity.get("viewer_session"),
+                    "viewer_session_source": viewer_session_source,
+                },
             )
-        if viewer == fix_owner:
-            raise BugError("verification BUG 不得由修复者本人复验（自验自关）", 3)
-        fix_session = str(data.get("fix_session") or "").strip()
-        if fix_session and viewer_session and str(viewer_session) == fix_session:
-            raise BugError(
-                "同一会话不能自验 verification BUG；请由另一会话/worker 复验", 3
-            )
+        data["fix_session"] = identity.get("fix_session")
         if subproject and data.get("subproject") and str(data["subproject"]) != subproject:
             raise BugError(
                 f"verification BUG 只能由同子项目 viewer 验证: {data.get('subproject')}", 3
@@ -711,7 +778,19 @@ def verify_bug(
         data.setdefault("verification_evidence", []).extend(evidence)
     _save(path, data)
     refresh_current(contract)
-    ledger_append(contract, {"event": "bug.verified", "bug": bug_id, "by": viewer, "flow": flow})
+    ledger_append(
+        contract,
+        {
+            "event": "bug.verified",
+            "bug": bug_id,
+            "by": viewer,
+            "flow": flow,
+            "fix_owner": data.get("fix_owner"),
+            "fix_session": data.get("fix_session"),
+            "viewer_session": data.get("verify_session"),
+            "viewer_session_source": viewer_session_source,
+        },
+    )
     return data
 
 
@@ -755,6 +834,7 @@ def close_bug(
     evidence: list[str] | None = None,
     subproject: str | None = None,
     viewer_session: str | None = None,
+    viewer_session_source: str | None = None,
 ) -> dict[str, Any]:
     """关闭 BUG（两层门禁）。
 
@@ -778,17 +858,22 @@ def close_bug(
             raise BugError(f"verification BUG {bug_id} 当前状态 {status} 不能关闭；先 verified", 3)
         if not viewer:
             raise BugError("verification BUG 关闭必须提供 viewer --by", 3)
-        fix_owner = str(data.get("fix_owner") or "").strip()
-        if not fix_owner:
-            raise BugError(
-                f"verification BUG {bug_id} 缺少 fix_owner，不能关闭；先 mf bug fix --by", 3
-            )
-        if viewer == fix_owner:
-            raise BugError("verification BUG 不得由修复者本人关闭（自验自关）", 3)
-        fix_session = str(data.get("fix_session") or "").strip()
-        if fix_session and viewer_session and str(viewer_session) == fix_session:
-            raise BugError(
-                "同一会话不能关闭 verification BUG（自验自关）；请由另一会话/worker 复验", 3
+        identity = _viewer_identity_check(
+            data, viewer, viewer_session, action="关闭"
+        )
+        if identity.get("cross_session"):
+            ledger_append(
+                contract,
+                {
+                    "event": "bug.verify.cross_session",
+                    "bug": bug_id,
+                    "action": "close",
+                    "fix_owner": identity.get("fix_owner"),
+                    "fix_session": identity.get("fix_session"),
+                    "viewer": viewer,
+                    "viewer_session": identity.get("viewer_session"),
+                    "viewer_session_source": viewer_session_source,
+                },
             )
         if subproject and data.get("subproject") and str(data["subproject"]) != subproject:
             raise BugError(
@@ -837,6 +922,10 @@ def close_bug(
             "flow": flow,
             "closure_type": data.get("closure_type"),
             "confirmed_by": (confirmation or {}).get("confirmed_by"),
+            "fix_owner": data.get("fix_owner"),
+            "fix_session": data.get("fix_session"),
+            "viewer_session": data.get("close_session"),
+            "viewer_session_source": viewer_session_source,
         },
     )
     return data

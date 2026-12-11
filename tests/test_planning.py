@@ -15,6 +15,7 @@ from meta_flow.task import (
     accept_task,
     create_task,
     graph,
+    load_task,
     next_tasks,
     plan_tasks,
     reject_task,
@@ -434,7 +435,7 @@ def test_rework_resubmit_state_resets_review_stage(project_env):
     assert task_id not in current["rework_tasks"]
 
 
-def test_state_rework_flags_follow_review_current_state(project_env):
+def test_state_rework_flags_follow_review_current_state(project_env, monkeypatch):
     root, contract = project_env
     result = create_task(
         root,
@@ -454,31 +455,21 @@ def test_state_rework_flags_follow_review_current_state(project_env):
     _write_review(contract, review_id, "NEEDS_REWORK", "in-scope", "none")
     submit_task(root, review_id)
 
-    # review submitted NEEDS_REWORK + manager 先 reject：可返工任务应被识别
+    # U8：review NEEDS_REWORK 但 manager 先 reject 的任务不进 rework/stale 队列，
+    # next_action 也不得指向该任务（rejected 需 manager 显式裁决）
     reject_task(root, task_id, "manager 先退回")
     current = state.refresh_current(contract)
-    assert task_id in current["rework_tasks"]
-    assert current["next_action"]["type"] == "execute_rework"
-    assert current["next_action"]["task"] == task_id
+    assert task_id not in current["rework_tasks"]
+    assert task_id not in current["stale_rework_tasks"]
+    assert current["next_action"]["task"] != task_id
 
-    # review 被重置 ready 后旧 verdict 失效：state 指向 start 恢复而非 execute_rework
-    review_yaml = (
-        contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / f"T{review_id[-3:]}"
-        / "TASK.yaml"
-    )
-    review_data = yaml.safe_load(review_yaml.read_text(encoding="utf-8"))
-    review_data["status"] = "ready"
-    review_data["review_verdict"] = None
-    review_yaml.write_text(
-        yaml.safe_dump(review_data, sort_keys=False, allow_unicode=True),
-        encoding="utf-8",
-    )
+    # U8：manager 显式裁决（manager_decision=True + reason）可恢复 rejected 返工
+    monkeypatch.setenv("MF_ROLE", "manager")
+    rework_task(root, task_id, manager_decision=True, reason="manager 显式裁决返工")
+    _, recovered = load_task(root, task_id)
+    assert recovered["status"] == "in_progress"
     current = state.refresh_current(contract)
     assert task_id not in current["rework_tasks"]
-    assert task_id in current["stale_rework_tasks"]
-    assert current["next_action"]["type"] == "recover_rework"
-    assert current["next_action"]["task"] == task_id
-    assert "mf task start" in current["next_action"]["text"]
 
 
 def test_context_expand_requires_reason(project_env):

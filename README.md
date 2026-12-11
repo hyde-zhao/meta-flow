@@ -4,7 +4,7 @@
 
 ## 状态
 
-**v1.3.3 / R3 1.3.x（P4：watch 终态、生产 maintainer 与任务链）**。当前已实现安装/升级、工作区、MFP、P1–P6 发布列车、WIDP、角色/守卫/状态/发布可用性治理、后台任务心跳/监视与质量/控制闭环：
+**v1.3.5 / R3 1.3.x（P4：MFP 生命周期、state 投影、归档 VR 与评审读取链）**。当前已实现安装/升级、工作区、MFP、P1–P6 发布列车、WIDP、角色/守卫/状态/发布可用性治理、后台任务心跳/监视与质量/控制闭环：
 
 ```text
 mf bootstrap
@@ -19,6 +19,7 @@ mf task create/list/show/validate/start/submit/accept/reject/prompt
 mf task create --pipeline single|implement-review|fix-verify|design-review|release  # 任务链（1.3.3）
 mf task show <id> --stages               # 链接/阶段视图（1.3.3）
 mf task heartbeat/watch                  # 心跳与有界监视；watch 支持 --until-terminal/--until-stage（1.3.3）
+mf task check <id> -- <验收命令>          # verify 受控执行通道（1.3.5）
 mf task graph/plan/next/release/summary
 mf task withdraw                         # 提交后自撤回（下游未处理）
 mf task review dispatch <review-id> ...  # 自动 reviewer（spawn-requested/fallback）
@@ -26,6 +27,7 @@ mf bug add/list/show --packet/update/close
 mf bug triage <id> --decision fix|defer|reject --target <v/R> --reason <text>  # 记录/排期/实施三态（1.3.2）
 mf knowledge add/list/show/render
 mf verify record/list/show/index
+mf verify migrate-archive <VR-ID>        # 归档 VR legacy 显式迁移（1.3.5，默认 dry-run）
 mf release freeze/check/list/show
 mf release preflight [--reset]           # 发布/升级固定清单与失败记录恢复（1.3.2）
 mf context show/expand/log/policy        # expand 支持 --start/--end/--max-bytes 分段
@@ -39,29 +41,28 @@ mf role --as <role> --reason <text>   # 仅用户终端
 mf hook pretool / mf hook session-start
 ```
 
-1.3.3 聚焦 R3 P4 维护范围（REQ-0032：watch 终态、生产 maintainer 与任务链）：
-`mf task watch` 终态分类/退出码与 `--until-terminal`/`--until-stage`（非终态
-不再 exit 0，rework 后 heartbeat/lease 一致）；任务链 pipeline 与阶段执行
-（release/implement-review/fix-verify/design-review 模板，默认不再机械建
-review）；生产 maintainer 按 `project_kind` 渲染与职责边界；修复
-BUG-0031/0032/0033。**未交付**：REQ-0032 A5 `mf improve push` 受控 MFP 推送
-（T057 跳过，post-release；推送仍走全局 inbox + meta-flow maintainer 归档）、
-MFP-quant-lab-0013 A8/A10/A11（T059 defer 1.3.4）。
-1.3.2 为 R3 P4 发布/升级链、派发批次与记录模式治理（REQ-0031：preflight/
-production 版本源、模板刷新与迁移、授权 tag push、后台共享 checkout、
-BUG triage 三态、派发失败收口、任务卡 `--from`；历史）。1.3.1 为 R3 P4
-上下文与文档冗余治理（REQ-0030：心跳/监视、spec_lite、packet 瘦身、读取
-策略、输出压缩、文档治理；历史）。1.3.0 为 R3 首发（REQ-0029：角色职责/
-项目身份/任务派发、guard 误伤与 shell 路径、提交/状态/rework、install/upgrade
-与发布门禁、MFP 粒度规则；SP-01..05；历史）。
-1.3.3 非目标：R4 安全硬化（branch guard/外部动作绕过）、成本治理
-（MFP-0116/0117/0120）、REQ-0014/0022、BUG.yaml 文档口径。发布门残余风险
-（用户确认）：REQ-0032 A5 未完成（post-release）、0013 A8/A10/A11 defer
-1.3.4、watch 退出码/默认评审行为变化（legacy 开关仅一版）、release 链
-dogfood 或 legacy 回退由 manager 记录；1.3.2 及更早已接受风险不变
-（preflight 记录非防篡改（R4 签名）、MFP-0011 并行快照（P5）、宿主
-`worktree.bgIsolation` 语义、1.3.1 W4 PASS_WITH_RISK/F1/F2、BUG-0026（F4）、
-BUG-0019/0020、F5/F7/F9、T014 R1–R4）。R2 1.2.x（1.2.0 首发 P1–P6/WIDP；
+1.3.5 聚焦 R3 P4 维护范围（REQ-0030/0031/0032；跳过 1.3.4，用户 2026-12-10
+决定）：MFP 生命周期（生产 new/submit 路径与 ID、导入冲突/重编号、消费去重、
+移动登记、cleanup/reconcile）、state 投影（rejected 不进入 rework/next_action）、
+归档 VR legacy warning 与 doctor P1–P6、评审/验证读取链与 guard 读/写分类
+（CHG-0034 最小门卫）、maintainer-standalone 入口/文档（MFP-0133）；生产
+`project_id` 改为按注册身份解析（BUG-0036，T087/T088 V1b 复验）。
+**已知问题/未交付**：T057 B-push 与 MFP-quant-lab-0023 延后（生产 MFP 仍走
+全局 inbox + meta-flow maintainer 归档）；归档 VR legacy warning（可用
+`mf verify migrate-archive` 显式迁移）；R16 `+` 前缀 shell 选项残余
+（wontfix → R4/1.3.6，接受人 user+manager，`BUG-0034` 跟踪）；BUG-0035
+（open，major，既有观察）launcher chdir（`env -C`/`sudo -D`）不更新读 base；
+1.3.5 独立验证 V1 首轮 NEEDS_REWORK 已由 T087/T088 修复并以 V1b PASS
+（UAT 最终门由发布门确认）。
+1.3.3 为 R3 P4 watch 终态、生产 maintainer 与任务链（REQ-0032；历史），
+1.3.2 为发布/升级链、派发批次与记录模式治理（REQ-0031；历史）。1.3.1 为
+上下文与文档冗余治理（REQ-0030；历史）。1.3.0 为 R3 首发（SP-01..05；历史）。
+1.3.5 非目标：T057 B-push/quant 0023、R4 安全硬化（branch guard/外部动作
+绕过）、成本治理（MFP-0116/0117/0120）、release 工具化。发布门残余风险
+（用户确认）：R16 残余、CHG-0034 门卫只防自家子 agent 误操作/不防第三方/
+不追求完备性、1.3.3 及更早已接受风险不变（preflight 记录非防篡改（R4 签名）、
+MFP-0011 并行快照（P5）、宿主 `worktree.bgIsolation` 语义、1.3.1 W4
+PASS_WITH_RISK、BUG-0026/0019/0020 等）。R2 1.2.x（1.2.0 首发 P1–P6/WIDP；
 1.2.1–1.2.3 热修复与增量）、R1 1.1.x 与 R0 1.0.x 历史见
 [RELEASE-NOTES](RELEASE-NOTES.md)。
 
@@ -71,11 +72,12 @@ BUG-0019/0020、F5/F7/F9、T014 R1–R4）。R2 1.2.x（1.2.0 首发 P1–P6/WID
 
 ```bash
 UV_NO_CACHE=1 uv tool install --force git+ssh://git@github.com/hyde-zhao/meta-flow@main
-mf --version        # 应为 1.3.3
+mf --version        # 应为 1.3.5
 mf bootstrap
 ```
 
-> 1.3.3 为 R3 P4 维护发布；发布后可用 `@v1.3.3` 安装。1.3.2 为 R3 P4 维护发布
+> 1.3.5 为 R3 P4 维护发布；发布后可用 `@v1.3.5` 安装。1.3.4 已跳过（用户
+> 2026-12-10 决定）。1.3.3 为 R3 P4 维护发布（历史），1.3.2 为 R3 P4 维护发布
 > （历史），1.3.1 为 R3 P4 维护发布（历史），1.3.0 为 R3 首发（历史）。同版本号源码迭代必须带
 > `UV_NO_CACHE=1` 或 `--reinstall`（MFP-0029）。
 
@@ -93,9 +95,27 @@ mf bootstrap
 ```bash
 cd <项目根>
 mf install claude                       # 只装 manager
-mf install claude --agent maintainer    # 装 maintainer + manager
+mf install claude --agent maintainer    # 追加 maintainer agent；项目根默认 agent 仍为 manager
 mf install designer --project-dir <contract>   # 在契约库装 designer（设计区）
 ```
+
+maintainer 有两种安装方案（1.3.5 起 CLI 会明确提示）：
+
+```bash
+# A. 已接入项目根：追加 maintainer agent（manager/reviewer 同时安装；根默认 agent 仍为 manager）
+mf install claude --agent maintainer
+
+# B. standalone：独立 maintainer 目录（推荐用于 maintainer 会话；不覆盖根 manager）
+mf install claude --agent maintainer \
+  --project-dir <root>/.meta-flow/maintainer \
+  --workspace-root <root> --contract-dir <root>/<项目名>-contract --force
+```
+
+选择条件：项目根仍由 manager 管理、只需 maintainer 提示词/脚本可用 → A；需要
+maintainer 角色会话并与 manager 隔离 → B。未接入项目执行 A 会自动落位
+`<root>/.meta-flow/maintainer`（ROLE-R07，pending 身份）；完成
+`mf workspace init/attach` 后 `mf upgrade` 回填身份。`mf role` 预期与迁移见
+[docs/USER-MANUAL-1.3.5-UPDATES.md](docs/USER-MANUAL-1.3.5-UPDATES.md) §1。
 
 写入：
 
@@ -105,9 +125,11 @@ mf install designer --project-dir <contract>   # 在契约库装 designer（设�
 ├── README.md
 ├── .claude/
 │   ├── agents/manager.md
-│   ├── agents/maintainer.md   # 可选
+│   ├── agents/maintainer.md   # 可选：方案 A（根默认 agent 仍为 manager）
 │   └── settings.json          # {"agent":"manager","hooks":{...}}
-└── .meta-flow/install.yaml
+└── .meta-flow/
+    ├── install.yaml
+    └── maintainer/            # 可选：方案 B standalone maintainer 安装
 
 <项目名>-contract/
 ├── .claude/agents/designer.md
@@ -149,6 +171,14 @@ manager 的评审/变更流程。安装状态记录在工作区根 `.meta-flow/t
   `mf upgrade --dry-run` 对 install/全局 manifest 版本不一致给出 warning 或非零判定；
   `mf install claude --agent maintainer --project-dir <root>` 支持未接入项目的
   maintainer bootstrap（安装到 `<root>/.meta-flow/maintainer`）。
+
+1.3.5 安装/升级行为：`mf install claude --agent maintainer` 在已接入项目根只追加
+maintainer agent，并明确提示“项目根默认 agent 仍为 manager”与 standalone 命令；
+独立 maintainer 会话使用 `<root>/.meta-flow/maintainer`
+（`install_scope=maintainer-standalone`，不覆盖根 manager）；未接入项目保持自动落位，
+`mf workspace init/attach` 后由 `mf upgrade` 回填身份。1.3.5 无数据迁移；旧 MFP
+drafts/inbox 与归档 VR 只读兼容。详见
+[docs/USER-MANUAL-1.3.5-UPDATES.md](docs/USER-MANUAL-1.3.5-UPDATES.md)。
 
 1.3.3 安装/升级行为：`mf install claude --agent maintainer` 与 `mf upgrade`
 按 `project_kind` 渲染 maintainer 模板（`meta-flow`/`production`/`pending`；
@@ -291,6 +321,18 @@ SessionStart hook 会按宿主会话目录写角色锚点；用户终端可用
   `.impl-wt` 路径 fail-closed；review 任务 start 继承目标 allowed_paths 到
   `review.scope`；review-packet 超预算输出 `## Truncation notice`（详见
   `docs/READ-POLICY-1.3.1.md`）。
+- 读取/写入分类（1.3.5）：写目标只来自重定向与已知写命令的目标参数；已知读参数、
+  pytest/ruff/uv 验收命令与 allowed_paths 内 >64KB 的 `mf context expand` 放行
+  （READ-LOG/命令证据）；解释器 heredoc、`python -c`、sed/awk 等无法证明形态
+  fail-closed。CHG-0034 口径：本门卫只防 meta-flow 自家子 agent 误操作/角色混淆，
+  **不防第三方攻击、不追求 shell 语义完备性**；R16 `+` 前缀 shell 选项为已接受
+  残余（wontfix → R4/1.3.6，接受人 user+manager，`BUG-0034` 跟踪）。详见
+  `docs/GUARD-READ-WRITE-1.3.5.md`。
+- review/verify 读取链（1.3.5）：review 任务继承被评审目标的 must_read/inputs 到只读
+  `review.inputs`（READ-LOG、预算内 `mf context expand`）；`--review-packet` 只给
+  索引；verify 任务可经 `mf task check <id> -- <验收命令>` 受控执行（无 shell 透传，
+  写 evidence/READ-LOG/ledger）；bug verify/close 先比 `fix_session` 再比唯一 viewer
+  identity，同 session 拒绝。
 
 `--force` 只影响 CLI 技术校验；hook 对直接 Read/Write 的边界仍然生效。`mf uninstall` 会移除该 hook，保留其他自定义 hook。
 
@@ -300,7 +342,8 @@ SessionStart hook 会按宿主会话目录写角色锚点；用户终端可用
 `maintainer`（`project_kind=production`）只维护本项目 meta-flow 流程/工具与
 `~/.meta-flow/improvements/inbox|drafts/<project_id>/`，不读写本机 meta-flow
 源码/全局管理文件；本项目 MFP 推送仍走全局 inbox + meta-flow maintainer
-导入/归档（`mf improve push` 受控推送在 1.3.3 未交付，post-release）：
+导入/归档（`mf improve push` 受控推送在 1.3.3/1.3.5 未交付；T057 B-push 与
+MFP-quant-lab-0023 延后，post-release）：
 
 ```bash
 mf dev status
@@ -311,6 +354,13 @@ mf install claude --project-dir <root> --force
 mf install worker --project-dir <sub> --force
 mf uninstall claude --project-dir <path>
 ```
+
+1.3.5：项目根 `mf install claude --agent maintainer` 只追加 maintainer agent（根默认
+agent 仍为 manager）并提示 standalone 命令；独立 maintainer 会话使用
+`<root>/.meta-flow/maintainer`：
+`mf install claude --agent maintainer --project-dir <root>/.meta-flow/maintainer
+--workspace-root <root> --contract-dir <contract> --force`。两种方案的选择条件见
+`docs/USER-MANUAL-1.3.5-UPDATES.md` §1。
 
 源码仓库地址记录在 `~/.meta-flow/manifest.yaml` 的 `repo_url`。commit 可用，push 必须用户显式授权。`mf dev status` 在 `source_dir` 缺失或不是 git 仓库时会显式报错，并提示 `mf dev clone` 或 `--source`。
 
@@ -344,9 +394,24 @@ mf dev improve update MFP-0001 --status verified --version 0.1.2 --commit def456
 
 已实现的 MFP 记录为 `BUG/REQ/CHG` 并关闭；未实现的完整包进入源码 `improvements/open/`，由 meta-flow 源码会话实施。
 
+1.3.5 MFP 生命周期（MFP-0053/0064/0030/0014/0013-B2）：
+
+- ID：meta-flow `MFP-<seq>`；生产 `MFP-<project_id>-<seq>`（`project_id` 原样保留，
+  允许连字符）。错误 namespace 在 create/validate/import 拒绝。
+- 路径：生产 `mf improve new` 写 `~/.meta-flow/improvements/drafts/<project_id>/`，
+  `submit` 写 `~/.meta-flow/improvements/inbox/<project_id>/`；生产 contract 不接收
+  新 MFP 正文（误创建用 `mf improve cleanup` 原生清理，默认 dry-run）。
+- 冲突：同 ID 同 digest 为 no-op；不同来源/内容默认拒绝；`--renumber` 显式重编号
+  （写 `original_id`/`source_project`，绝不覆盖）。消费/去重键
+  `(project_id, mfp_id)`；archive index 由 lifecycle 派生
+  （`mf dev improve index --rebuild`）。
+- 对账：`mf dev improve reconcile [--source <源码>]` 报告重复/消费标记/index 漂移；
+  `--apply` 需 maintainer + 授权 + ledger。移动登记写 append-only ledger `mfp.moved`。
+
 ### 信息流闭环（REQ-0018）
 
 - MFP 本地 ID：`MFP-<project>-<seq>`（如 `MFP-demo-0001`）；只有 meta-flow maintainer 可归档/同步。
+  生产项目正文新位置：`~/.meta-flow/improvements/drafts|inbox/<project_id>/`（1.3.5）。
 - `mf improve triage <id> --decision accepted|rejected|deferred [--reason] [--next-step design|direct]`
 - `mf dev improve archive <project>/<MFP> --source <源码目录>`（写 `improvements/archive/` + `index.json`）
 - `mf improve sync --project-dir <生产项目根> --source <源码目录>`（显示 resolved/rejected/accepted-not-resolved/deferred）
@@ -463,6 +528,14 @@ mf task accept R1-P1-T001 --verdict PASS
 - 评审结论从 `review-handoff.md` / `review.md` 读取；manager 不能用 `--verdict` 覆盖相反结论。
 - 评审不通过：`review-handoff.md` 用“人话”列出原因/风险/影响/期望与必须整改项；
   实现 worker 直接 `mf task rework <id>` 返工（CHG-0004，不经 manager 范围裁决），返工后复审。
+- rejected 任务（1.3.5）：不进入 `rework_tasks`/`next_action`；worker `mf task rework`
+  fail-closed；manager 显式裁决 `mf task rework <id> --manager-decision --reason <原因>`
+  （校验 review 仍 NEEDS_REWORK/整改项在范围内，写 ledger `task.rework.override`）。
+  `mf state show` 报告派生投影与 TASK/ledger 不一致；`mf state rebuild` 重建。
+- review/verify 读取（1.3.5）：review 任务继承被评审目标的 must_read/inputs 到只读范围
+  （READ-LOG、预算内分段 expand），`--review-packet` 只给索引；verify 任务用
+  `mf task check <id> -- <验收命令>` 受控执行（无 shell 透传，写 evidence/READ-LOG/
+  ledger）；独立性按 session/owner，bug viewer 同名不同 session 允许、同 session 拒绝。
 - critical 任务必须记录用户验收 `--user-approved-by`。
 - 每个任务状态都有 `next_owner`；`mf task prompt` 明确下一责任 agent。
 - 角色守卫：manager 只能 `task start/submit` 自己拥有的 `review/verify/document/decision`
@@ -584,6 +657,7 @@ mf roadmap close R1               # 需要 P5 退出 + 用户批准 + 已冻结
 mf verify record --layer implementation --scope "登录" --result PASS \
   --task R1-P1-T001 --requirement REQ-0001
 mf verify list --layer implementation
+mf verify migrate-archive VR-0001 --mapping integration=design   # 归档 VR legacy 迁移计划（默认 dry-run）
 
 # 缺陷
 mf bug add --title "登录报错" --severity major --requirement REQ-0001
@@ -604,6 +678,11 @@ mf release show
 ```
 
 - `FAIL` 验证必须关联 `--bug`。
+- 归档 VR（1.3.5）：新记录 ID 扫描活动 `verification/` 与 `archive/*/verification/`，
+  归档后不再复用；doctor 对归档 legacy `layer`（如 `integration`）只给 warning
+  （活动记录仍严格），默认不改写。需要统一 schema 时显式
+  `mf verify migrate-archive <VR-ID> --dry-run|--apply --mapping <旧>=<新> --reason <原因>`
+  （备份原文件 + ledger `verify.archive.migrated`）。
 - `PASS` 验证把关联 BUG 置为 `verifying`，最终关闭仍由 manager 执行 `mf bug close`。
 - `task accept` 会把 fix 任务关联 BUG 置为 `fixed`；manager 验证后再关闭。
 - `release freeze` 按阶段策略检查：P1/P2 禁止冻结/发布；P3 active 仅允许

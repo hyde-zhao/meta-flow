@@ -31,10 +31,50 @@ improvements/
   → maintainer: mf dev improve import <project-id>/MFP-xxxx
   → 本目录 inbox/ → 分类 → open/ 或 records/
   → 实施/测试 → closed/
+  → maintainer: mf dev improve archive → archive/（index 由 lifecycle 派生）
 ```
 
 - 跨机器：把已脱敏 MFP YAML 复制到目标机全局 inbox，再 `mf dev improve import`；不 clone 生产项目 contract。
 - 团队集中收集：建独立 MFP inbox 仓/制品库，不要用 `meta-flow-contract` 承担跨项目 inbox。
+
+## 1.3.5 生命周期与命名空间
+
+| 项目形态 | `new` | `validate/submit` 查找 | ID |
+|---|---|---|---|
+| meta-flow / standalone 安装 | contract `improvements/` 或 `.meta-flow/improvements/`（`--local`） | contract → local | `MFP-<seq>` |
+| 多子项目 production 工作区 | 全局 `~/.meta-flow/improvements/drafts/<project_id>/` | drafts → inbox（兼容 local） | `MFP-<project_id>-<seq>`（project_id 原样保留，允许连字符） |
+
+- 生产 contract 不再接收新 MFP 正文；`MFP-<seq>` 在生产项目 create/validate/import 阶段拒绝。
+- `submit` 校验后写 `~/.meta-flow/improvements/inbox/<project_id>/`，保留 draft；`digest` 基于剔除
+  status/lifecycle/移动元数据后的内容。
+- `import` 同 ID 同 digest 为 no-op；同 ID 不同来源/内容默认拒绝；`--renumber` 写
+  `original_id/source_project/renumbered_at/renumber_reason`，绝不覆盖。
+- `lifecycle`（可选）记录 `dedupe_key/consumed_by/consumed_at/consumed_path/lifecycle_status`；
+  `import` 与 `archive` 共享消费标记，重复执行幂等。
+- 所有 submit/import/archive/update/renumber/cleanup 写 ledger `mfp.moved`
+  （mover_role/source_project/mfp_id/action/target_project/target_dir/status/at/dedupe_key）。
+
+## 误创建清理与 source 对账
+
+```bash
+# 生产 contract 误创建 MFP：默认 dry-run；--apply 需用户授权 + ledger
+mf improve cleanup --project-dir <production-contract> --dry-run
+mf improve cleanup --project-dir <production-contract> --apply \
+  --discard-empty --move-to-drafts --authorized-by user --reason "<原因>"
+
+# meta-flow source 重复/消费标记/index 漂移：默认 dry-run
+mf dev improve reconcile --source <meta-flow-source> --dry-run
+mf dev improve reconcile --source <meta-flow-source> --apply \
+  --authorized-by user --reason "<原因>"
+
+# archive index 由 lifecycle 派生（不手工改 index）
+mf dev improve index --rebuild
+```
+
+- `--discard-empty` 仅删除 skeleton（problem/context/acceptance/testing_plan 全空）；
+- 非空包必须 `--move-to-drafts`（重命名/重编号并写 `original_id`）；
+- 失败保留原文件，不部分写入；未知/冲突 fail-closed。
+
 
 ## 分类建议
 

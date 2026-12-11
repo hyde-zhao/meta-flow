@@ -17,6 +17,10 @@ import yaml
 from . import global_store, templates
 from .state import VALID_PHASES
 
+# DP-R3-P4-1.3.5 §3.3B：phase 合法集合与 state.VALID_PHASES 同源（P1–P6）；
+# phase_status 使用现有生命周期枚举（exited/done 为历史兼容）。
+PHASE_STATUS_VALUES = ("pending", "active", "exited", "closed", "done")
+
 LOCAL_META = Path(".meta-flow")
 INSTALL_REL = LOCAL_META / "install.yaml"
 LOCAL_WORKSPACE = LOCAL_META / "workspace.yaml"
@@ -1320,6 +1324,22 @@ def doctor_global() -> list[str]:
     return errors
 
 
+def archive_vr_legacy_warnings(contract: Path) -> list[str]:
+    """归档 VR legacy layer 非阻断提示（DP §3.3C；活动 VR 仍严格）。"""
+    warnings: list[str] = []
+    for path in sorted((contract / "archive").glob("*/verification/VR-*.yaml")):
+        data = _load_optional_yaml(path)
+        if not isinstance(data, dict):
+            continue
+        layer = str(data.get("layer") or "")
+        if layer and layer not in {"implementation", "design", "requirement"}:
+            warnings.append(
+                f"归档 VR legacy layer: {path.stem} layer={layer}；"
+                "可用 mf verify migrate-archive 显式迁移（默认不改写）"
+            )
+    return warnings
+
+
 def doctor_warnings(root: str | Path) -> list[str]:
     """doctor 非阻断提示（T033 R5）：历史安全任务缺项与负向矩阵覆盖不足。
 
@@ -1448,6 +1468,8 @@ def doctor_warnings(root: str | Path) -> list[str]:
             "contract .gitignore 未忽略 state/READ-LOG.ndjson；"
             "运行 mf upgrade 迁移，避免读取写日志造成工作树 dirty"
         )
+    # DP §3.3C：归档 VR legacy layer 只 warning，不改变 doctor 退出码。
+    warnings.extend(archive_vr_legacy_warnings(contract))
     return warnings
 
 
@@ -1769,8 +1791,11 @@ def _doctor_planning_data(contract: Path, errors: list[str]) -> None:
     current_roadmap = str(state.get("roadmap") or "")
     if current_roadmap and current_roadmap not in roadmap_ids:
         errors.append(f"current.json 指向不存在路标: {current_roadmap}")
-    if str(state.get("phase") or "") not in {"P1", "P2", "P3", "P4", "P5", "done"}:
+    if str(state.get("phase") or "") not in VALID_PHASES:
         errors.append(f"current.json phase 非法: {state.get('phase')}")
+    phase_status = str(state.get("phase_status") or "")
+    if phase_status and phase_status not in PHASE_STATUS_VALUES:
+        errors.append(f"current.json phase_status 非法: {state.get('phase_status')}")
 
     tasks: dict[str, dict[str, Any]] = {}
     valid_status = {
@@ -1879,15 +1904,19 @@ def _doctor_planning_data(contract: Path, errors: list[str]) -> None:
                 errors.append(f"任务 {task_id} 引用不存在需求: {ref}")
 
     vr_refs: dict[str, int] = {}
-    vr_paths = list((contract / "verification").glob("VR-*.yaml"))
-    vr_paths.extend((contract / "archive").glob("*/verification/VR-*.yaml"))
-    for path in sorted(vr_paths):
+    active_vr_paths = sorted((contract / "verification").glob("VR-*.yaml"))
+    archive_vr_paths = sorted((contract / "archive").glob("*/verification/VR-*.yaml"))
+    archive_paths = set(archive_vr_paths)
+    for path in sorted([*active_vr_paths, *archive_vr_paths]):
         data = _load_optional_yaml(path)
         if data is None:
             errors.append(f"验证记录不是合法 YAML: {path.relative_to(contract)}")
             continue
         if data.get("layer") not in {"implementation", "design", "requirement"}:
-            errors.append(f"验证记录 {path.stem} layer 非法: {data.get('layer')}")
+            # DP §3.3C（U6）：归档 legacy layer 只 warning（archive_vr_legacy_warnings），
+            # 不加入 errors；活动 VR 仍严格。
+            if path not in archive_paths:
+                errors.append(f"验证记录 {path.stem} layer 非法: {data.get('layer')}")
         if data.get("result") not in {"PASS", "PASS_WITH_RISK", "FAIL", "BLOCKED"}:
             errors.append(f"验证记录 {path.stem} result 非法: {data.get('result')}")
         if data.get("result") == "FAIL" and not data.get("bugs"):

@@ -555,10 +555,18 @@ def test_cli_task_accept_while_rework_in_progress(tmp_path, monkeypatch, capsys)
     )
     submit_task(project, review_id)
     reject_task(project, task_id, "manager 先退回返工")
-    rework_task(project, task_id)
 
     monkeypatch.chdir(project)
+    monkeypatch.setenv("MF_ROLE", "worker")
+    capsys.readouterr()
+    # U8：worker 对 rejected 执行 mf task rework 必须非零拒绝（fail-closed）
+    assert main(["task", "rework", task_id, "--project-dir", "alpha"]) != 0
+    _, rejected_task = load_task(project, task_id)
+    assert rejected_task["status"] == "rejected"
+
+    # U8：manager 显式裁决（manager_decision=True + reason）恢复返工
     monkeypatch.setenv("MF_ROLE", "manager")
+    rework_task(project, task_id, manager_decision=True, reason="manager 裁决恢复返工")
     capsys.readouterr()
     assert main(["task", "accept", review_id, "--verdict", "NEEDS_REWORK"]) == 0
     out = capsys.readouterr().out

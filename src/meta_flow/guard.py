@@ -93,6 +93,28 @@ def _impl_wt_path(path: Path) -> bool:
     return IMPL_WT_PART in path.parts
 BASH_SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 MAX_SHELL_DEPTH = 4
+# R15：shell 调用中可证明“不带取值”的选项。其余选项（含 -o/-O/--rcfile/
+# --init-file 等空格取值选项与未知选项）无法静态定位脚本/``-c`` 命令，
+# 一律 fail-closed（不建模 shell 程序语义）。
+SHELL_VALUELESS_SHORT_OPTIONS = frozenset("abefhkmnptuvxBCEHPTlirDs")
+SHELL_VALUELESS_LONG_OPTIONS = frozenset(
+    {
+        "--debugger",
+        "--dump-po-strings",
+        "--dump-strings",
+        "--help",
+        "--login",
+        "--noediting",
+        "--noprofile",
+        "--norc",
+        "--posix",
+        "--restricted",
+        "--verbose",
+        "--version",
+    }
+)
+# 哨兵：带值/未知 shell 选项 → 调用方按 unsafe 保守拒绝。
+SHELL_OPTIONS_UNSAFE = "__shell_options_unsafe__"
 PROCESS_SUBST_RE = re.compile(r"[<>]\(([^()]*)\)")
 SECOND_EVAL_RE = re.compile(r"(^|[\s;&|])(?:eval|source)\b|(^|[\s;&|])\.\s")
 PROCESS_WRITE_NAMES = {"dev-record.md", "handoff.md", "review.md", "review-handoff.md"}
@@ -446,22 +468,751 @@ def _unresolved_path(raw: str) -> bool:
     return "$" in text or "`" in text or "$(" in text
 
 
-def _nested_shell_parts(tokens: list[str], index: int) -> tuple[str, int] | None:
+def _shell_option_kind(option: str) -> str:
+    """R15：shell 选项分类（``skip``/``c``/``unsafe``/``positional``）。
+
+    - ``skip``：可证明无取值的选项（含 ``--``）；
+    - ``c``：``-c``/组合短选项含 ``c``（下个 token 为命令字符串）；
+    - ``unsafe``：带值选项（``-o``/``-O``/``--rcfile``/``--init-file`` 等
+      空格取值）或未知选项，无法静态定位脚本/``-c`` 命令；
+    - ``positional``：非选项 token（脚本入口或参数）。
+
+    ``--`` 之后的 token 仍按原有习惯继续按选项扫描（保守拒绝只会更严格，
+    不会放宽放行）。
+    """
+    if option == "--":
+        return "skip"
+    if option.startswith("--"):
+        return "skip" if option in SHELL_VALUELESS_LONG_OPTIONS else "unsafe"
+    if option.startswith("-") and option != "-":
+        letters = set(option[1:])
+        if not letters - SHELL_VALUELESS_SHORT_OPTIONS:
+            return "skip"
+        if "c" in letters and not letters - SHELL_VALUELESS_SHORT_OPTIONS - {"c"}:
+            return "c"
+        return "unsafe"
+    return "positional"
+
+
+def _nested_shell_parts(
+    tokens: list[str], index: int
+) -> tuple[str, int] | str | None:
+    """``-c``/``-lc`` 形态的内层命令；带值/未知选项返回 unsafe 哨兵。
+
+    R15：``bash --rcfile /dev/null ../outside.sh`` 这类带空格取值的选项会
+    使“首个非选项 token 即脚本”的假设失效；因此任何无法证明为无取值的
+    选项（``-o``/``-O``/``--rcfile``/``--init-file`` 与未知选项）都返回
+    ``SHELL_OPTIONS_UNSAFE``，由调用方 fail-closed。
+    """
     name = Path(tokens[index].strip("'\"")).name
     if name not in BASH_SHELLS:
         return None
     cursor = index + 1
-    while cursor < len(tokens) - 1:
+    while cursor < len(tokens):
         option = tokens[cursor]
-        if option == "--":
+        kind = _shell_option_kind(option)
+        if kind == "unsafe":
+            return SHELL_OPTIONS_UNSAFE
+        if kind == "skip":
             cursor += 1
             continue
-        if option in {"-c"} or re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", option):
+        if kind == "c":
+            if cursor + 1 >= len(tokens):
+                # ``-c`` 后缺少命令字符串，无法证明执行内容。
+                return SHELL_OPTIONS_UNSAFE
             return tokens[cursor + 1], cursor + 2
-        if not option.startswith("-"):
-            return None
-        cursor += 1
+        return None
     return None
+
+
+def _shell_script_token(tokens: list[str], index: int) -> str | None:
+    """R12：非 ``-c`` shell 调用的脚本路径 token（跳过无取值选项与 ``--``）。
+
+    ``bash ../outside.sh`` / ``sh -x ../outside.sh`` / ``bash -- ../outside.sh``
+    的首个非选项 token 是执行入口，必须纳入读授权；无法解析由调用方
+    fail-closed。R15：带值选项（``--rcfile``/``--init-file``/``-o``/``-O``）
+    或未知选项无法证明其取值，返回 ``SHELL_OPTIONS_UNSAFE`` 由调用方拒绝。
+    组合短选项中的 ``c`` 已由 ``_nested_shell_parts`` 优先处理。
+    """
+    cursor = index + 1
+    while cursor < len(tokens):
+        token = tokens[cursor]
+        kind = _shell_option_kind(token)
+        if kind == "unsafe":
+            return SHELL_OPTIONS_UNSAFE
+        if kind in {"skip", "c"}:
+            cursor += 1
+            continue
+        return token
+    return None
+
+
+_FILE_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
+PYTHON_PROGRAM_RE = re.compile(r"python[0-9.]*")
+# F4/0131：读/写实参分类（D2-7）。读命令的位置参数按读处理；写命令只把
+# 真实写目标（重定向/目标参数）纳入写路径；未知形态由调用方 fail-closed。
+READ_PATTERN_COMMANDS = {"grep", "egrep", "fgrep", "rg"}
+READ_TOOL_PROGRAMS = {"pytest", "ruff", "py.test"}
+GIT_READ_SUBCOMMANDS = {
+    "status",
+    "diff",
+    "log",
+    "show",
+    "rev-parse",
+    "rev-list",
+    "ls-files",
+    "ls-tree",
+    "cat-file",
+    "check-ignore",
+    "check-attr",
+    "describe",
+    "blame",
+    "grep",
+    "shortlog",
+    "show-ref",
+    "for-each-ref",
+    "name-rev",
+    "merge-base",
+    "diff-files",
+    "diff-index",
+    "diff-tree",
+    "count-objects",
+    "var",
+    "version",
+    "help",
+    "whatchanged",
+}
+GIT_MUTATION_SUBCOMMANDS = {
+    "add",
+    "commit",
+    "checkout",
+    "switch",
+    "restore",
+    "reset",
+    "clean",
+    "mv",
+    "rm",
+    "apply",
+    "am",
+    "cherry-pick",
+    "rebase",
+    "merge",
+    "stash",
+    "tag",
+    "config",
+    "remote",
+    "push",
+    "fetch",
+    "pull",
+    "clone",
+}
+# R13：写语义明确的 git 子命令。路径参数（含引号）纳入读/写授权；
+# commit/tag/stash 等仍沿用“排除引号 message”的旧保守收集。
+GIT_PATH_MUTATION_SUBCOMMANDS = {
+    "add",
+    "apply",
+    "checkout",
+    "clean",
+    "mv",
+    "reset",
+    "restore",
+    "rm",
+    "switch",
+}
+# 这些选项的取值是分支/ref/模式名而非路径，避免 ``checkout -b feature/x``
+# 被误判为写路径；带 ``=`` 的长选项按 token 前缀跳过。
+GIT_PATH_MUTATION_VALUE_OPTIONS = {
+    "-b",
+    "-B",
+    "-c",
+    "-C",
+    "--orphan",
+    "--conflict",
+    "-s",
+    "--source",
+    "-e",
+    "--exclude",
+}
+CONTROL_PROGRAMS = {
+    "echo",
+    "printf",
+    "!",
+    "if",
+    "then",
+    "else",
+    "elif",
+    "fi",
+    "do",
+    "done",
+    "while",
+    "until",
+    "for",
+    "case",
+    "esac",
+    "true",
+    "false",
+    ":",
+    "test",
+    "[",
+    "export",
+    "declare",
+    "typeset",
+    "readonly",
+    "unset",
+    "set",
+    "sleep",
+    "date",
+    "pwd",
+    "whoami",
+    "id",
+    "hostname",
+    "alias",
+    "umask",
+    "wait",
+    "jobs",
+    "kill",
+    "trap",
+    "shift",
+    "return",
+    "exit",
+    "break",
+    "continue",
+    "seq",
+    "yes",
+    "basename",
+    "dirname",
+    "which",
+    "type",
+    "hash",
+    "read",
+    "mapfile",
+    "shopt",
+    "ulimit",
+    "ls",
+    "tree",
+    "realpath",
+    "readlink",
+    "diff",
+    "cmp",
+}
+def _argument_path(token: str, base: Path) -> tuple[Path | None, bool]:
+    """写命令/重定向目标解析：不要求路径形态（允许新文件/新目录）。"""
+    raw = token.strip("'\"")
+    if not raw or raw in {"-", "/dev/null", "null"}:
+        return None, False
+    if raw.startswith(("http://", "https://", "git@")):
+        return None, False
+    expanded = os.path.expandvars(raw)
+    if _unresolved_path(expanded):
+        return None, True
+    return _resolve_token_path(expanded, base), False
+
+
+def _pathish_token(
+    token: str, base: Path, *, include_bare: bool = False
+) -> tuple[Path | None, bool]:
+    """读命令位置参数解析：只把像路径的 token 纳入读路径。
+
+    ``include_bare``（R17：cd/pushd 之后或写命令源）把裸文件名按 base
+    解析：已存在的裸文件/目录、含通配符的 token 与显式路径同等纳入读
+    授权；不存在的裸 token（如 grep 模式、``head -n 5`` 的计数）仍跳过，
+    保留“不误伤只读检索”的旧行为（MFP-0039/REQ-0023）。
+    """
+    raw = token.strip("'\"")
+    if not raw or raw in {"-", "/dev/null", "null"}:
+        return None, False
+    if raw.startswith(("http://", "https://", "git@")):
+        return None, False
+    raw = raw.split("::", 1)[0]
+    expanded = os.path.expandvars(raw)
+    if _unresolved_path(expanded):
+        return None, True
+    candidate = Path(expanded).expanduser()
+    # 读命令/未知命令只把显式路径（含 /、绝对或 ./）纳入作用域；
+    # 裸文件名（如 README.md）保持旧行为不误伤只读检索（MFP-0039/REQ-0023）。
+    looks = candidate.is_absolute() or "/" in expanded or expanded.startswith(".")
+    if not looks:
+        if not include_bare:
+            return None, False
+        if any(char in expanded for char in "*?["):
+            return _resolve_token_path(expanded, base), False
+        if not (base / candidate).exists():
+            return None, False
+    return _resolve_token_path(expanded, base), False
+
+
+def _existing_argument_path(token: str, base: Path) -> tuple[Path | None, bool]:
+    """测试工具位置参数：显式路径或已存在文件/目录；跳过 -k/-m 等的值。"""
+    raw = token.strip("'\"")
+    if not raw or raw.startswith("-") or raw in {"-", "/dev/null"}:
+        return None, False
+    candidate = Path(os.path.expandvars(raw)).expanduser()
+    if (
+        candidate.is_absolute()
+        or "/" in raw
+        or raw.startswith(".")
+        or (base / candidate).exists()
+    ):
+        return _argument_path(raw, base)
+    return None, False
+
+
+def _control_read_path_checkable(token: str) -> bool:
+    """R5：ls/tree/diff/cmp/find 的绝对/父目录路径按读授权校验。
+
+    相对交付库内目录（如 ``tests/``）保留旧行为（GUARD-R02 不误伤只读
+    检索）；绝对路径与含 ``..`` 的越界路径仍逐条校验。
+    """
+    raw = token.strip("'\"")
+    if not raw:
+        return False
+    if raw.startswith(("http://", "https://")):
+        return False
+    expanded = os.path.expandvars(raw)
+    if Path(expanded).expanduser().is_absolute():
+        return True
+    return ".." in Path(expanded).parts
+
+
+def _space_redirects(text: str) -> str:
+    """在引号外的重定向操作符两侧加空格，便于 token 分类（不改变语义）。"""
+    output: list[str] = []
+    index = 0
+    quote: str | None = None
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if quote is not None:
+            output.append(char)
+            if char == "\\" and quote == '"' and index + 1 < length:
+                output.append(text[index + 1])
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in {"'", '"'}:
+            quote = char
+            output.append(char)
+            index += 1
+            continue
+        if char == "\\" and index + 1 < length:
+            output.append(char)
+            output.append(text[index + 1])
+            index += 2
+            continue
+        if char == "&" and text.startswith("&>>", index):
+            output.append(" &>> ")
+            index += 3
+            continue
+        if char == "&" and text.startswith("&>", index):
+            output.append(" &> ")
+            index += 2
+            continue
+        if char == ">":
+            operator = ">>" if text.startswith(">>", index) else ">"
+            output.append(" " + operator + " ")
+            index += len(operator)
+            continue
+        if char == "<":
+            if text.startswith("<(", index):
+                output.append(char)
+                index += 1
+                continue
+            if text.startswith("<<<", index):
+                output.append(" <<< ")
+                index += 3
+                continue
+            if text.startswith("<<", index):
+                output.append(" << ")
+                index += 2
+                continue
+            if text.startswith("<&", index):
+                output.append(" <& ")
+                index += 2
+                continue
+            output.append(" < ")
+            index += 1
+            continue
+        output.append(char)
+        index += 1
+    return "".join(output)
+
+
+def _split_heredocs(
+    command: str,
+) -> tuple[str, list[tuple[str, str]], bool]:
+    """剥离 heredoc 正文：返回 (清洗后命令, [(前缀命令段, 正文)], unsafe)。
+
+    CHG-0034：不解析正文程序语义；调用方对解释器 heredoc 直接 fail-closed，
+    其他命令的正文按数据忽略（重定向目标仍从清洗后命令解析）。
+    """
+    cleaned: list[str] = []
+    scripts: list[tuple[str, str]] = []
+    unsafe = False
+    index = 0
+    last = 0
+    quote: str | None = None
+    length = len(command)
+    while index < length:
+        char = command[index]
+        if quote is not None:
+            if char == "\\" and quote == '"' and index + 1 < length:
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in {"'", '"'}:
+            quote = char
+            index += 1
+            continue
+        if char == "\\" and index + 1 < length:
+            index += 2
+            continue
+        if command.startswith("<<", index) and not command.startswith("<<<", index):
+            operator_start = index
+            strip_tabs = command.startswith("<<-", operator_start)
+            cursor = index + (3 if strip_tabs else 2)
+            while cursor < length and command[cursor] in " \t":
+                cursor += 1
+            delimiter_quote: str | None = None
+            if cursor < length and command[cursor] in {"'", '"'}:
+                delimiter_quote = command[cursor]
+                cursor += 1
+            start = cursor
+            while cursor < length and command[cursor] not in " \t\r\n":
+                if delimiter_quote and command[cursor] == delimiter_quote:
+                    break
+                cursor += 1
+            delimiter = command[start:cursor]
+            if delimiter_quote and cursor < length and command[cursor] == delimiter_quote:
+                cursor += 1
+            line_end = command.find("\n", cursor)
+            if not delimiter or line_end == -1:
+                unsafe = True
+                index = cursor
+                continue
+            body_lines: list[str] = []
+            position = line_end + 1
+            terminator: int | None = None
+            while position <= length:
+                next_end = command.find("\n", position)
+                current = command[position : next_end if next_end != -1 else length]
+                compare = current.lstrip("\t") if strip_tabs else current
+                if compare == delimiter:
+                    terminator = position
+                    position = next_end + 1 if next_end != -1 else length
+                    break
+                body_lines.append(current)
+                if next_end == -1:
+                    position = length + 1
+                    break
+                position = next_end + 1
+            prefix = command[last:operator_start]
+            remainder = command[cursor:line_end]
+            cleaned.append(prefix + remainder)
+            if terminator is None:
+                unsafe = True
+                last = length
+                index = length
+                continue
+            scripts.append((prefix, "\n".join(body_lines)))
+            last = position
+            index = position
+            continue
+        index += 1
+    cleaned.append(command[last:])
+    return "".join(cleaned), scripts, unsafe
+
+
+def _python_module_read_paths(
+    rest: list[str], base: Path
+) -> tuple[list[Path], bool]:
+    """CHG-0034 最小门卫：只放行 ``python -m pytest|ruff`` 与 mf CLI 模块。
+
+    ``-m`` 模块入口不做程序文本建模；pytest/ruff 与 ``meta_flow*`` CLI
+    模块按读处理（路径仍需校验），其他未知模块与 ``-c``/脚本/heredoc
+    一律 fail-closed；verify 执行走 ``mf task check`` 受控通道。
+    """
+    if "-m" in rest:
+        index = rest.index("-m")
+        module = (
+            Path(rest[index + 1].strip("'\"")).name
+            if index + 1 < len(rest)
+            else ""
+        )
+        allowed = module in READ_TOOL_PROGRAMS or module == "meta_flow" or module.startswith(
+            "meta_flow."
+        )
+        if allowed:
+            reads: list[Path] = []
+            unsafe = False
+            for token in rest[index + 2 :]:
+                if token.startswith("-"):
+                    continue
+                path, unresolved = _existing_argument_path(token, base)
+                unsafe = unsafe or unresolved
+                if path is not None:
+                    reads.append(path)
+            return reads, unsafe
+    return [], True
+
+
+def _option_value(rest: list[str], names: set[str]) -> str | None:
+    for index, token in enumerate(rest):
+        if token in names and index + 1 < len(rest):
+            return rest[index + 1]
+        for name in names:
+            if name.startswith("--") and token.startswith(name + "="):
+                return token.split("=", 1)[1]
+    return None
+
+
+def _positional_args(rest: list[str]) -> list[str]:
+    values: list[str] = []
+    for token in rest:
+        if token == "--":
+            continue
+        if token.startswith("-") and token != "-":
+            continue
+        values.append(token)
+    return values
+
+
+UNRESOLVABLE_PROGRAM = "__unresolvable__"
+
+
+
+
+def _write_form_intent(command: str) -> bool:
+    """结构化写意图：写命令/写重定向出现（INV-1 fail-closed 依据）。
+
+    CHG-0034：读命令的写形态（sed -i/sort -o/uniq OUT/awk inplace）不再
+    细粒度建模；出现这些危险形态直接按 unsafe fail-closed。
+    """
+    if _has_redirect_write(command):
+        return True
+    for segment in _command_segments(command):
+        program = _segment_program(segment)
+        if program is not None and program[0] in BASH_WRITE_COMMANDS:
+            return True
+    return False
+
+
+def _write_command_targets(
+    name: str, rest: list[str]
+) -> tuple[list[str], list[str]]:
+    """写命令：返回 (读源/输入, 写目标)。只有真实目标进入写路径。"""
+    target_dir = _option_value(
+        rest, {"-t", "--target-directory", "--output", "-o"}
+    )
+    positionals = _positional_args(rest)
+    if name in {"cp", "mv", "install"}:
+        if target_dir:
+            # -t DIR 的值会出现在 positionals 中，但它不是源；实际写入发生在
+            # DIR 内部（文件名未知），用目录内占位目标按 DIR/** 白名单校验。
+            sources = [item for item in positionals if item != target_dir]
+            targets = [target_dir.rstrip("/") + "/__target_directory__"]
+        elif positionals:
+            sources = positionals[:-1]
+            targets = [positionals[-1]]
+        else:
+            return [], []
+        if name == "mv":
+            # R17：mv 源会被删除（写语义），必须同时按写授权校验。
+            return sources, targets + sources
+        return sources, targets
+    if name == "rsync":
+        if len(positionals) < 2:
+            return positionals, []
+        return positionals[:-1], [positionals[-1]]
+    if name == "ln":
+        if target_dir:
+            return (
+                [item for item in positionals if item != target_dir],
+                [target_dir.rstrip("/") + "/__target_directory__"],
+            )
+        if len(positionals) >= 2:
+            return positionals[:-1], [positionals[-1]]
+        return [], positionals[:1]
+    if name == "tee":
+        return [], positionals
+    if name in {"chmod", "chown"}:
+        # 第一个位置参数是 mode/owner，不是路径
+        return [], positionals[1:]
+    if name == "dd":
+        reads: list[str] = []
+        writes: list[str] = []
+        for token in rest:
+            if token.startswith("if="):
+                reads.append(token.split("=", 1)[1])
+            elif token.startswith("of="):
+                writes.append(token.split("=", 1)[1])
+        return reads, writes
+    return [], positionals
+
+
+def _split_segment_redirects(
+    segment: str, base: Path
+) -> tuple[list[Path], set[Path], list[str], bool]:
+    tokens = _bash_tokens(segment)
+    reads: list[Path] = []
+    writes: set[Path] = set()
+    remaining: list[str] = []
+    unsafe = False
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token in {">", ">>", ">|", "&>", "&>>", "<", "<<<"}:
+            if index + 1 >= len(tokens):
+                unsafe = True
+                index += 1
+                continue
+            target = tokens[index + 1]
+            index += 2
+            if token == "<<<" or target.startswith("&") or target in {
+                "/dev/null",
+                "-",
+            }:
+                continue
+            path, unresolved = _argument_path(target, base)
+            unsafe = unsafe or unresolved
+            if path is None:
+                continue
+            if token == "<":
+                reads.append(path)
+            else:
+                writes.add(path)
+            continue
+        if token.startswith(">") and not token.startswith(">&") and len(token) > 1:
+            target = token[1:]
+            index += 1
+            if target.startswith("&") or target in {"/dev/null"}:
+                continue
+            path, unresolved = _argument_path(target, base)
+            unsafe = unsafe or unresolved
+            if path is not None:
+                writes.add(path)
+            continue
+        remaining.append(token)
+        index += 1
+    return reads, writes, remaining, unsafe
+
+
+def _unquoted_path_tokens(text: str, base: Path) -> list[Path]:
+    """引号外的像路径 token（未知命令 fail-closed 用）。"""
+    paths: list[Path] = []
+    index = 0
+    quote: str | None = None
+    length = len(text)
+    buffer: list[str] = []
+
+    def flush() -> None:
+        if not buffer:
+            return
+        word = "".join(buffer)
+        buffer.clear()
+        path, _unresolved = _pathish_token(word, base)
+        if path is not None:
+            paths.append(path)
+
+    while index < length:
+        char = text[index]
+        if quote is not None:
+            if char == "\\" and quote == '"' and index + 1 < length:
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in {"'", '"'}:
+            flush()
+            quote = char
+            index += 1
+            continue
+        if char.isspace() or char in ";&|<>()":
+            flush()
+            index += 1
+            continue
+        buffer.append(char)
+        index += 1
+    flush()
+    return paths
+
+
+def _git_mutation_path_tokens(args: list[str], base: Path) -> tuple[list[Path], bool]:
+    """R13：引号感知收集 git 写子命令的路径参数 (paths, unresolved)。
+
+    shlex 分词已去除引号，``'../outside.py'`` 与未加引号的路径同样纳入
+    读/写授权。commit/tag 等的 message 不走本函数（调用方仍用未引号
+    token 排除 message 词元）。分支/ref/clean 排除模式等选项取值不是
+    路径（跳过取值）；显式路径或已存在的文件/目录按路径解析，裸文件名
+    仅在其实际存在时纳入；显式路径 token 无法静态解析时由调用方
+    fail-closed。
+    """
+    paths: list[Path] = []
+    unresolved = False
+    skip_next = False
+    for token in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if token == "--":
+            continue
+        if token.startswith("-") and token != "-":
+            key = token.split("=", 1)[0]
+            if key in GIT_PATH_MUTATION_VALUE_OPTIONS and "=" not in token:
+                skip_next = True
+            continue
+        path, unresolved_token = _existing_argument_path(token, base)
+        unresolved = unresolved or unresolved_token
+        if path is not None:
+            paths.append(path)
+    return paths, unresolved
+
+
+def _short_cluster_has(token: str, letter: str) -> bool:
+    """短选项簇是否包含指定字母（如 ``-vf``/``-ro``；不做语义建模）。"""
+    return (
+        token.startswith("-")
+        and not token.startswith("--")
+        and len(token) > 1
+        and letter in token[1:]
+    )
+
+
+def _read_command_danger_option(name: str, rest: list[str]) -> bool:
+    """CHG-0034：读命令的写形态/文件输入选项不做细粒度建模，直接拒绝。
+
+    - sort：``-o/--output`` 写目标、``--files0-from`` 文件列表、执行型选项；
+    - uniq：两个位置参数即 ``IN OUT`` 写形态；
+    - grep/rg：``-f/--file/--exclude-from/--ignore-file/--pre`` 文件或
+      可执行程序输入（含 ``-vf`` 组合短选项）。
+    """
+    for token in rest:
+        key = token.split("=", 1)[0]
+        if name == "sort" and (
+            key
+            in {
+                "-o",
+                "--output",
+                "--files0-from",
+                "--random-source",
+                "--compress-program",
+            }
+            or _short_cluster_has(token, "o")
+        ):
+            return True
+        if name in {"grep", "egrep", "fgrep", "rg"} and (
+            key in {"-f", "--file", "--exclude-from", "--ignore-file", "--pre"}
+            or _short_cluster_has(token, "f")
+        ):
+            return True
+    return name == "uniq" and len(_positional_args(rest)) >= 2
 
 
 def _bash_extract(
@@ -470,25 +1221,47 @@ def _bash_extract(
     *,
     depth: int = 0,
     seen: set[str] | None = None,
-) -> tuple[list[Path], set[Path], bool]:
-    """从 Bash 命令提取路径/写目标；展开变量并递归解析 sh -c/bash -c。
+    strict_bare_reads: bool = False,
+) -> tuple[list[Path], set[Path], bool, list[Path]]:
+    """从 Bash 命令提取 (读路径, 写目标, unsafe, 未知路径)。
 
-    返回 (paths, writes, unsafe)。无法安全解析的变量/命令替换/嵌套过深置
-    unsafe，由 _bash_decision 对涉及路径的 worker 读写保守拒绝。
+    CHG-0034 最小门卫：写目标只来自重定向与已知写命令目标参数；读实参
+    （cp 源、pytest/ruff 参数等）按读处理；解释器 heredoc/-c、python 脚本、
+    sed/awk、未知前缀一律 fail-closed；shell 非 ``-c`` 脚本路径按读授权
+    校验；不解析程序文本/AST。
+
+    R17：``cd``/``pushd`` 目标目录纳入读授权（无法证明目标 → unsafe），
+    切换后读命令的裸文件名（及 ``bash -c`` 内层）按新 base 解析并校验；
+    ``strict_bare_reads`` 由外层 cd 传入嵌套 shell。``popd`` 的目录栈
+    无法静态证明，直接 unsafe。
     """
     if seen is None:
         seen = set()
     if depth > MAX_SHELL_DEPTH or command in seen:
-        return [], set(), True
+        return [], set(), True, []
     seen.add(command)
-    tokens = _bash_tokens(command)
-    paths: list[Path] = []
+    cleaned, scripts, unsafe = _split_heredocs(command)
+    reads: list[Path] = []
     writes: set[Path] = set()
-    unsafe = False
+    unknown: list[Path] = []
+    soft_paths: list[Path] = []
     base = cwd
 
-    # R13：进程替换 <(...) / >(...) 内部命令会实际执行，递归解析；
-    # 与 eval/source/. 组合属于二次求值，无法静态确认时保守标记 unsafe。
+    for prefix, _body in scripts:
+        token_names = {
+            Path(token.strip("'\"")).name for token in _bash_tokens(prefix)
+        }
+        # CHG-0034 最小门卫：解释器 heredoc 不做 AST/程序文本建模，正文与
+        # 写目标无法证明 → 直接 fail-closed（含 timeout/chrt/taskset 等未
+        # 登记前缀）；非解释器命令的 heredoc 正文只是数据。
+        if any(
+            PYTHON_PROGRAM_RE.fullmatch(token_name)
+            or token_name in BASH_SHELLS
+            or token_name == "uv"
+            for token_name in token_names
+        ):
+            unsafe = True
+
     if "<(" in command or ">(" in command:
         if SECOND_EVAL_RE.search(command):
             unsafe = True
@@ -497,167 +1270,376 @@ def _bash_extract(
             if not inner:
                 unsafe = True
                 continue
-            inner_paths, inner_writes, inner_unsafe = _bash_extract(
-                inner, base, depth=depth + 1, seen=seen
+            inner_reads, inner_writes, inner_unsafe, inner_unknown = _bash_extract(
+                inner,
+                base,
+                depth=depth + 1,
+                seen=seen,
+                strict_bare_reads=strict_bare_reads,
             )
-            paths.extend(inner_paths)
+            reads.extend(inner_reads)
             writes.update(inner_writes)
+            unknown.extend(inner_unknown)
             unsafe = unsafe or inner_unsafe
 
-    index = 0
-    expect_command = True
-    assigned_vars: set[str] = set()
-    while index < len(tokens):
-        token = tokens[index]
-        if token in {"&&", ";", "||", "|", "&"}:
-            expect_command = True
-            index += 1
+    spaced = _space_redirects(cleaned)
+    unknown_program = False
+    for segment in _command_segments(spaced):
+        seg_reads, seg_writes, tokens, seg_unsafe = _split_segment_redirects(
+            segment, base
+        )
+        reads.extend(seg_reads)
+        writes.update(seg_writes)
+        unsafe = unsafe or seg_unsafe
+        if not tokens:
             continue
-        if expect_command and Path(token.strip("'\"")).name in {
-            "sudo",
-            "env",
-            "command",
-            "builtin",
-            "nohup",
-            "time",
-            "nice",
-            "stdbuf",
-        }:
-            index += 1
+        program = _program_at(tokens)
+        if program is None:
             continue
-        if expect_command and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", token):
-            assigned_vars.add(token.split("=", 1)[0])
-            index += 1
+        p_index, name, rest = program
+        if name == UNRESOLVABLE_PROGRAM:
+            # R3 返工：launcher 选项无法静态证明；按未知命令保守拒绝。
+            unknown_program = True
+            for token in rest:
+                if token.startswith("-"):
+                    continue
+                path, unresolved = _pathish_token(token, base)
+                unsafe = unsafe or unresolved
+                if path is not None:
+                    unknown.append(path)
             continue
-        if expect_command and (token == "eval" or Path(token.strip("'\"")).name == "eval"):
-            # eval 对剩余参数二次求值；递归解析其命令文本
-            nested_command = " ".join(tokens[index + 1 :]).strip()
+        if name in BASH_SHELLS:
+            nested = _nested_shell_parts(tokens, p_index)
+            if nested == SHELL_OPTIONS_UNSAFE:
+                # R15：带值（--rcfile/--init-file/-o/-O）或未知 shell 选项
+                # 无法静态定位脚本/`-c` 命令 → 保守拒绝，避免脚本与内层
+                # 命令完全不校验。
+                unsafe = True
+                continue
+            if nested is None:
+                # R12：无 -c 时 shell 以脚本文件为执行入口，脚本路径必须
+                # 纳入读授权（含 --/组合短选项后的首个非选项 token）。
+                # 无脚本 token 时只有可校验的文件 stdin（bash < script）
+                # 能证明代码来源；管道/here-string 等一律 fail-closed。
+                script = _shell_script_token(tokens, p_index)
+                if script == SHELL_OPTIONS_UNSAFE:
+                    unsafe = True
+                elif script is not None:
+                    if script.strip("'\"") == "-":
+                        unsafe = True
+                    else:
+                        path, unresolved = _argument_path(script, base)
+                        unsafe = unsafe or unresolved
+                        if path is not None:
+                            reads.append(path)
+                elif "<" not in _bash_tokens(segment):
+                    unsafe = True
+                continue
+            nested_command, next_index = nested
+            if next_index < len(tokens):
+                nested_command = " ".join(tokens[next_index - 1 :])
+            inner_reads, inner_writes, inner_unsafe, inner_unknown = _bash_extract(
+                nested_command,
+                base,
+                depth=depth + 1,
+                seen=seen,
+                strict_bare_reads=strict_bare_reads,
+            )
+            reads.extend(inner_reads)
+            writes.update(inner_writes)
+            unknown.extend(inner_unknown)
+            unsafe = unsafe or inner_unsafe
+            continue
+        if name == "eval":
+            nested_command = " ".join(rest).strip()
             if not nested_command:
                 unsafe = True
             else:
-                nested_paths, nested_writes, nested_unsafe = _bash_extract(
-                    nested_command, base, depth=depth + 1, seen=seen
+                inner_reads, inner_writes, inner_unsafe, inner_unknown = _bash_extract(
+                    nested_command,
+                    base,
+                    depth=depth + 1,
+                    seen=seen,
+                    strict_bare_reads=strict_bare_reads,
                 )
-                paths.extend(nested_paths)
-                writes.update(nested_writes)
-                unsafe = unsafe or nested_unsafe
-            index = len(tokens)
+                reads.extend(inner_reads)
+                writes.update(inner_writes)
+                unknown.extend(inner_unknown)
+                unsafe = unsafe or inner_unsafe
             continue
-        if expect_command and token in {"source", "."}:
-            # source/. 执行目标脚本；进程替换组合已在上方标记 unsafe；
-            # 普通文件路径沿用后续路径策略校验。
+        if name in {"source", "."}:
             if "<(" in command or ">(" in command:
                 unsafe = True
-            expect_command = False
-            index += 1
+            for token in rest[:1]:
+                # R17：cd/pushd 之后裸脚本名同样按 base 解析校验。
+                path, unresolved = _pathish_token(
+                    token, base, include_bare=strict_bare_reads
+                )
+                unsafe = unsafe or unresolved
+                if path is not None:
+                    reads.append(path)
             continue
-        nested = _nested_shell_parts(tokens, index) if expect_command else None
-        if nested is not None:
-            nested_command, next_index = nested
-            nested_paths, nested_writes, nested_unsafe = _bash_extract(
-                nested_command, base, depth=depth + 1, seen=seen
+        if name in {"cd", "pushd"}:
+            # R17：cd/pushd 目标目录纳入读授权（1.3.3 保守语义）；无参数走
+            # HOME、``cd -``、``pushd +N``、动态变量与未知选项无法证明
+            # 目标 → unsafe。pushd -n 只压栈不切目录，不改变 base。
+            target, cd_error = _directory_builtin_target(
+                name, tokens, p_index, base
             )
-            paths.extend(nested_paths)
-            writes.update(nested_writes)
-            unsafe = unsafe or nested_unsafe
-            expect_command = False
-            index = next_index
-            continue
-        if expect_command and token == "cd" and index + 1 < len(tokens):
-            raw = os.path.expandvars(tokens[index + 1].strip("'\""))
-            if _unresolved_path(raw):
+            if cd_error is not None or target is None:
                 unsafe = True
-            else:
-                base = _resolve_token_path(raw, base)
-                # M1a：cd 目标也纳入作用域校验，防止借 cd 逃逸路径检查
-                paths.append(base)
-            expect_command = False
-            index += 2
-            continue
-        if token in BASH_WRITE_OPS or re.fullmatch(r"\d?>>?", token):
-            if index + 1 < len(tokens):
-                raw = os.path.expandvars(tokens[index + 1].strip("'\""))
-                if _unresolved_path(raw):
-                    unsafe = True
-                else:
-                    target = _resolve_token_path(raw, base)
-                    paths.append(target)
-                    writes.add(target)
-                index += 2
                 continue
-        name = Path(token.strip("'\"")).name
+            if target != base:
+                # 目录切换本身不读文件；目标目录必须落在读授权内，避免
+                # `cd <scope 外> && cat <裸文件名>` 绕过读 scope。切换后
+                # 裸文件名按新 base 解析校验。
+                reads.append(target)
+                base = target
+                strict_bare_reads = True
+            continue
+        if name == "popd":
+            # R17：目录栈内容无法静态证明；后续相对路径 base 未知 →
+            # fail-closed（不静默沿用旧 base）。
+            unsafe = True
+            continue
         if name in BASH_WRITE_COMMANDS:
-            cursor = index + 1
-            while cursor < len(tokens) and tokens[cursor] not in {"&&", ";", "||", "|"}:
-                candidate = tokens[cursor]
-                if not candidate.startswith("-") and candidate not in BASH_WRITE_OPS:
-                    raw = os.path.expandvars(candidate.strip("'\""))
-                    if _unresolved_path(raw):
-                        unsafe = True
-                    else:
-                        target = _resolve_token_path(raw, base)
-                        paths.append(target)
-                        writes.add(target)
-                cursor += 1
-        cleaned = token.strip("'\"")
-        if "=" in cleaned and cleaned.startswith("--"):
-            cleaned = cleaned.split("=", 1)[1]
-        if cleaned and not cleaned.startswith("-") and cleaned not in {
-            "&&",
-            ";",
-            "||",
-            "|",
-            "&",
-        }:
-            if not cleaned.startswith(("http://", "https://", "git@")):
-                expanded = os.path.expandvars(cleaned)
-                if _unresolved_path(expanded):
-                    unsafe = True
-                candidate = Path(expanded).expanduser()
-                if "/" in expanded or candidate.is_absolute():
-                    paths.append(_resolve_token_path(expanded, base))
-        if expect_command:
-            expect_command = False
-        index += 1
-    # 嵌入命令字符串的绝对路径（如 python -c / heredoc 中的 open('/path')）
-    for match in re.finditer(r"(?<![\w.-])(/[^\s'\"`;|&<>]+)", command):
-        raw = os.path.expandvars(match.group(1))
-        if _unresolved_path(raw):
-            unsafe = True
+            read_tokens, write_tokens = _write_command_targets(name, rest)
+            for token in read_tokens:
+                # R17：写命令的源（cp/mv/install 源、dd if=）按读授权校验；
+                # 裸文件名/通配符按 base 解析（不再沿用裸名豁免）。
+                path, unresolved = _pathish_token(
+                    token, base, include_bare=True
+                )
+                unsafe = unsafe or unresolved
+                if path is not None:
+                    reads.append(path)
+            for token in write_tokens:
+                path, unresolved = _argument_path(token, base)
+                unsafe = unsafe or unresolved
+                if path is not None:
+                    writes.add(path)
             continue
-        paths.append(Path(raw).expanduser().resolve())
-    # 引号内的相对路径（heredoc/python 写入等），保守纳入写路径策略
-    for match in re.finditer(r"""['"]([^'"\n]+)['"]""", command):
-        raw = match.group(1).strip()
-        if not raw or raw.startswith(("http://", "https://", "git@")):
-            continue
-        if (
-            "/" in raw
-            or raw.startswith(".")
-            or re.fullmatch(r"[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,5}", raw)
-        ):
-            expanded = os.path.expandvars(raw)
-            if _unresolved_path(expanded):
+        if name in BASH_READ_COMMANDS:
+            if name in {"sed", "awk"}:
+                # CHG-0034 最小门卫：sed/awk 程序文本与 -i/-f/w/r/e 等
+                # 不做语义建模；无法证明读写目标，直接 fail-closed。
                 unsafe = True
                 continue
-            paths.append(_resolve_token_path(expanded, cwd))
-    if _unresolved_path(command) and ("/" in command or "$(" in command or "`" in command):
-        # 命令替换/反引号可能构造受保护路径；无法静态解析时保守标记
-        if "$(" in command or "`" in command:
-            unsafe = True
-    for var in assigned_vars:
-        if re.search(rf"\$\{{{re.escape(var)}\}}|\${re.escape(var)}\b", command):
-            # 环境变量赋值后的引用可能改变路径语义，静态无法确认时保守标记
-            unsafe = True
-    deduped: list[Path] = []
-    seen_paths: set[str] = set()
-    for path in paths:
-        key = str(path)
-        if key in seen_paths:
+            if _read_command_danger_option(name, rest):
+                unsafe = True
+                continue
+            positionals = _positional_args(rest)
+            if name in READ_PATTERN_COMMANDS and positionals:
+                has_pattern_option = any(
+                    token in {"-e", "--regexp"}
+                    or token.startswith("--regexp=")
+                    or (token.startswith("-e") and not token.startswith("--"))
+                    for token in rest
+                )
+                if not has_pattern_option:
+                    positionals = positionals[1:]
+            for token in positionals:
+                # R17：cd/pushd 之后裸文件名按新 base 解析并校验。
+                path, unresolved = _pathish_token(
+                    token, base, include_bare=strict_bare_reads
+                )
+                unsafe = unsafe or unresolved
+                if path is not None:
+                    reads.append(path)
             continue
-        seen_paths.add(key)
-        deduped.append(path)
-    return deduped, writes, unsafe
+        if name in READ_TOOL_PROGRAMS:
+            for token in rest:
+                if token.startswith("-"):
+                    continue
+                path, unresolved = _existing_argument_path(token, base)
+                unsafe = unsafe or unresolved
+                if path is not None:
+                    reads.append(path)
+            continue
+        if name == "uv":
+            rest_clean = [token for token in rest if token != "--"]
+            if rest_clean and rest_clean[0] == "run":
+                tail = list(rest_clean[1:])
+                # 跳过 uv run 的前置选项（--frozen/--python 等），保留命令参数。
+                position = 0
+                while position < len(tail) and tail[position].startswith("-"):
+                    position += 1
+                tail = tail[position:]
+                if tail and PYTHON_PROGRAM_RE.fullmatch(Path(tail[0]).name):
+                    tool_reads, tool_unsafe = _python_module_read_paths(
+                        tail[1:], base
+                    )
+                    reads.extend(tool_reads)
+                    unsafe = unsafe or tool_unsafe
+                elif tail and Path(tail[0]).name in READ_TOOL_PROGRAMS:
+                    for token in tail[1:]:
+                        if token.startswith("-"):
+                            continue
+                        path, unresolved = _existing_argument_path(token, base)
+                        unsafe = unsafe or unresolved
+                        if path is not None:
+                            reads.append(path)
+                elif tail:
+                    # 未登记 uv run 目标执行语义无法证明：fail-closed。
+                    unsafe = True
+            continue
+        if PYTHON_PROGRAM_RE.fullmatch(name):
+            tool_reads, tool_unsafe = _python_module_read_paths(rest, base)
+            reads.extend(tool_reads)
+            unsafe = unsafe or tool_unsafe
+            continue
+        if name == "git":
+            subcommand = None
+            cursor = 0
+            repo_base = base
+            while cursor < len(rest):
+                token = rest[cursor]
+                if token == "--":
+                    cursor += 1
+                    continue
+                if token in {"-C", "-c", "--git-dir", "--work-tree"}:
+                    if token == "-C" and cursor + 1 < len(rest):
+                        # R13：-C 目录允许裸相对名（如 `git -C repo ...`），
+                        # 后续路径参数按该目录解析。
+                        path, unresolved = _argument_path(rest[cursor + 1], base)
+                        unsafe = unsafe or unresolved
+                        if path is not None:
+                            repo_base = path
+                    cursor += 2
+                    continue
+                if token.startswith("-"):
+                    cursor += 1
+                    continue
+                subcommand = token
+                rest_after = rest[cursor + 1 :]
+                break
+            else:
+                rest_after = []
+            if subcommand in GIT_READ_SUBCOMMANDS:
+                for token in rest_after:
+                    if token.startswith("-"):
+                        continue
+                    path, unresolved = _pathish_token(token, repo_base)
+                    unsafe = unsafe or unresolved
+                    if path is not None:
+                        reads.append(path)
+            elif subcommand in GIT_MUTATION_SUBCOMMANDS:
+                if subcommand == "config":
+                    # git config 的 push 风险由 branch guard 的
+                    # _git_config_write_error 负责；配置键不是文件路径。
+                    continue
+                if subcommand in GIT_PATH_MUTATION_SUBCOMMANDS:
+                    # R13：写语义明确的子命令按引号感知收集路径，纳入
+                    # 读/写授权（commit message 不在本分支）；且引号路径
+                    # 同样是真实读写目标。无显式目标的破坏性形态
+                    # （如 git clean -fdx）以仓库根为写目标 fail-closed。
+                    mutation_paths, unresolved = _git_mutation_path_tokens(
+                        rest_after, repo_base
+                    )
+                    unsafe = unsafe or unresolved
+                    if not mutation_paths:
+                        mutation_paths = [repo_base]
+                    for path in mutation_paths:
+                        reads.append(path)
+                        writes.add(path)
+                else:
+                    # commit/tag/stash 等：仍只对未加引号的路径 token
+                    # fail-closed（message 中的路径词元不算写目标；
+                    # 重定向目标已按写路径校验）。
+                    unknown_program = True
+                    unknown.extend(
+                        _unquoted_path_tokens(
+                            _strip_shell_redirects_text(segment), cwd
+                        )
+                    )
+            continue
+        if name == "find":
+            # R5/R14：显式路径按读授权；-delete/-exec/-ok/-fprint* 等
+            # 删除/执行/写文件动作不做语义建模，直接 fail-closed。
+            if any(
+                token
+                in {
+                    "-delete",
+                    "-exec",
+                    "-execdir",
+                    "-ok",
+                    "-okdir",
+                    "-fprint",
+                    "-fprint0",
+                    "-fprintf",
+                }
+                for token in rest
+            ):
+                unsafe = True
+                continue
+            for token in _positional_args(rest):
+                if not _control_read_path_checkable(token):
+                    continue
+                path, unresolved = _pathish_token(token, base)
+                unsafe = unsafe or unresolved
+                if path is not None:
+                    reads.append(path)
+            continue
+        if name in CONTROL_PROGRAMS or name in {"mf", "mf.exe", "meta_flow"}:
+            if name in {"echo", "printf"}:
+                # 管道数据中的路径（echo <path> | xargs ...）只在存在未知
+                # 命令时用于 fail-closed；单独 echo 不构成读。
+                for token in rest:
+                    if token.startswith("-"):
+                        continue
+                    path, unresolved = _pathish_token(token, base)
+                    unsafe = unsafe or unresolved
+                    if path is not None:
+                        soft_paths.append(path)
+            elif name in {"ls", "tree", "diff", "cmp"}:
+                # R5 返工：这些命令的显式路径按读授权（与 cat/grep 一致）。
+                # R17：cd/pushd 之后裸文件名/目录按新 base 解析并校验。
+                for token in _positional_args(rest):
+                    if not (
+                        _control_read_path_checkable(token)
+                        or strict_bare_reads
+                    ):
+                        continue
+                    path, unresolved = _pathish_token(
+                        token, base, include_bare=strict_bare_reads
+                    )
+                    unsafe = unsafe or unresolved
+                    if path is not None:
+                        reads.append(path)
+            continue
+        unknown_program = True
+        for token in rest:
+            if token.startswith("-"):
+                continue
+            path, unresolved = _pathish_token(token, base)
+            unsafe = unsafe or unresolved
+            if path is not None:
+                unknown.append(path)
+
+    if unknown_program:
+        unknown.extend(soft_paths)
+    if "$(" in cleaned or "`" in cleaned:
+        unsafe = True
+    for variable in set(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)=", cleaned)):
+        if re.search(rf"\$\{{{re.escape(variable)}\}}|\${re.escape(variable)}\b", cleaned):
+            unsafe = True
+    deduped_reads: list[Path] = []
+    seen_reads: set[str] = set()
+    for path in reads:
+        key = str(path)
+        if key in seen_reads:
+            continue
+        seen_reads.add(key)
+        deduped_reads.append(path)
+    deduped_unknown: list[Path] = []
+    seen_unknown: set[str] = set()
+    for path in unknown:
+        key = str(path)
+        if key in seen_unknown:
+            continue
+        seen_unknown.add(key)
+        deduped_unknown.append(path)
+    return deduped_reads, writes, unsafe, deduped_unknown
 
 
 def _bash_read_like(command: str) -> bool:
@@ -766,6 +1748,24 @@ def _delivery_read_allowed(
             paths = [str(item) for item in task.get("allowed_paths") or []]
             paths.extend(_review_scope_paths(task, None))
         if _matches(relative, paths, base=base):
+            return True
+        if _read_scope_directory(relative, paths):
+            return True
+    return False
+
+
+def _read_scope_directory(relative: str, patterns: list[str]) -> bool:
+    """读侧目录节点：``src/**`` 允许读目录 ``src``（copytree 源等）。
+
+    只用于读授权；写侧仍不把目录节点当白名单（``rm -rf src`` 仍拒绝）。
+    """
+    rel = relative.replace("\\", "/").rstrip("/")
+    for pattern in patterns:
+        raw = str(pattern).replace("\\", "/").strip().rstrip("/")
+        if not raw.endswith("/**"):
+            continue
+        prefix = raw[:-3].rstrip("/")
+        if prefix and rel == prefix:
             return True
     return False
 
@@ -1318,12 +2318,102 @@ def _review_scope_values(task: dict[str, Any]) -> list[str]:
     return [str(item) for item in scope or []]
 
 
+def _guard_contract_input_path(contract: Path, ref: Any) -> str | None:
+    """任务 inputs 引用解析为 contract 相对路径（只读继承）。"""
+    text = str(ref or "").strip()
+    if not text or text.startswith(("http://", "https://")):
+        return None
+    root = contract.resolve()
+    candidate = Path(text).expanduser()
+    candidates = (
+        [candidate]
+        if candidate.is_absolute()
+        else [contract / candidate, contract / "standards" / f"{text}.md"]
+    )
+    for item in candidates:
+        try:
+            resolved = item.resolve()
+        except OSError:
+            continue
+        if resolved.is_relative_to(root) and resolved.is_file():
+            return resolved.relative_to(root).as_posix()
+    return None
+
+
+def _guard_task_input_paths(
+    contract: Path | None, task: dict[str, Any]
+) -> list[str]:
+    if contract is None:
+        return []
+    paths: list[str] = []
+    inputs = task.get("inputs")
+    inputs = inputs if isinstance(inputs, dict) else {}
+    for refs in inputs.values():
+        values = refs if isinstance(refs, list) else [refs]
+        for ref in values:
+            resolved = _guard_contract_input_path(contract, ref)
+            if resolved:
+                paths.append(resolved)
+    review = task.get("review")
+    review = review if isinstance(review, dict) else {}
+    for record in review.get("inputs") or []:
+        if isinstance(record, dict):
+            value = str(record.get("path") or "").strip()
+            if value:
+                paths.append(value)
+    return paths
+
+
+def _guard_command_path_tokens(text: Any) -> list[str]:
+    tokens: list[str] = []
+    for raw in re.split(r"[\s;|&()]+", str(text or "")):
+        token = raw.strip("\"'`,:=")
+        if not token or token.startswith(("-", "$", "~", "!")):
+            continue
+        if "=" in token or token.startswith(("http://", "https://")):
+            continue
+        token = token.split("::", 1)[0].replace("\\", "/")
+        if token.startswith("/") or re.match(r"^[A-Za-z]:/", token):
+            continue
+        if "/" in token or _FILE_EXT_RE.search(token):
+            tokens.append(token)
+    return tokens
+
+
+def _guard_verify_scope_paths(
+    contract: Path | None, task: dict[str, Any]
+) -> list[str]:
+    """verify 任务读取/执行范围：verifies 目标 allowed_paths + 验收命令路径。"""
+    paths: list[str] = []
+    if contract is not None:
+        for target_id in task.get("verifies") or []:
+            data = _find_task_data(contract, str(target_id))
+            if data is not None:
+                paths.extend(str(item) for item in data.get("allowed_paths") or [])
+    verify_scope = task.get("verify_scope")
+    if isinstance(verify_scope, list):
+        for record in verify_scope:
+            if isinstance(record, dict):
+                value = str(record.get("path") or "").strip()
+                if value:
+                    paths.append(value)
+    refs: list[str] = []
+    if task.get("verify"):
+        refs.append(str(task["verify"]))
+    for item in task.get("acceptance") or []:
+        if isinstance(item, dict) and item.get("command"):
+            refs.append(str(item["command"]))
+    for ref in refs:
+        paths.extend(_guard_command_path_tokens(ref))
+    return paths
+
+
 def _review_scope_paths(task: dict[str, Any], contract: Path | None) -> list[str]:
     """GUARD-R08 与 R14：review 与 verify 可读范围。
 
     - 任务自身 review.scope；
-    - review 任务继承被评审任务 allowed_paths（scope 为空也继承）；
-    - verify 任务默认附加 contract specs、standards、architecture 基线。
+    - review 任务继承被评审任务 allowed_paths、must_read（inputs）与 review_scope；
+    - verify 任务默认附加 contract specs/standards 与被验证对象 verify_scope。
     """
     kind = str(task.get("kind") or "")
     stage = _task_current_stage(task)
@@ -1340,6 +2430,13 @@ def _review_scope_paths(task: dict[str, Any], contract: Path | None) -> list[str
             data = _find_task_data(contract, target)
             if data is not None:
                 scope.extend(str(item) for item in data.get("allowed_paths") or [])
+                scope.extend(_guard_task_input_paths(contract, data))
+                target_review = data.get("review")
+                target_review = target_review if isinstance(target_review, dict) else {}
+                scope.extend(
+                    str(item) for item in target_review.get("scope") or [] if item
+                )
+        scope.extend(_guard_task_input_paths(contract, task))
     elif kind == "verify":
         scope.extend(
             [
@@ -1347,6 +2444,8 @@ def _review_scope_paths(task: dict[str, Any], contract: Path | None) -> list[str
                 "standards/**",
             ]
         )
+        scope.extend(_guard_verify_scope_paths(contract, task))
+        scope.extend(_guard_task_input_paths(contract, task))
     return list(dict.fromkeys(item for item in scope if item))
 
 
@@ -1493,18 +2592,13 @@ def _command_segments(command: str) -> list[str]:
 
 
 def _segment_program(segment: str) -> tuple[str, list[str]] | None:
+    """段内首个可执行程序（launcher 选项/取值由 ``_program_at`` 跳过）。"""
     tokens = _bash_tokens(segment)
-    index = 0
-    while index < len(tokens):
-        raw = tokens[index]
-        name = Path(raw.strip("'\"")).name
-        if name in _LAUNCHER_PREFIXES or re.fullmatch(
-            r"[A-Za-z_][A-Za-z0-9_]*=.*", raw
-        ):
-            index += 1
-            continue
-        return name, tokens[index + 1 :]
-    return None
+    program = _program_at(tokens)
+    if program is None:
+        return None
+    _index, name, rest = program
+    return name, rest
 
 
 def _segment_runs_interpreter(name: str, rest: list[str]) -> bool:
@@ -1633,7 +2727,219 @@ READONLY_MF_PREFIXES = (
     # export 会写 contract inputs/，但由 context.archive_export 校验 grant、
     # inputs/ 白名单、字节/文件上限并写 ledger；guard 不再叠加路径误判。
     ("archive", "export"),
+    # F4/D2-8：verify 受控执行通道；命令/路径门由 check_task 校验并以
+    # shell=False 执行，guard 不把 acceptance 参数误判为写路径。
+    ("task", "check"),
 )
+
+
+_PIPELINE_FILTER_COMMANDS = {
+    "head",
+    "tail",
+    "wc",
+    "cut",
+    "tr",
+    "column",
+    "nl",
+    "fmt",
+    "fold",
+    "rev",
+    "tac",
+    "paste",
+    "join",
+    "cat",
+    "sort",
+    "uniq",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+}
+
+
+def _looks_pathlike_token(token: str, base: Path) -> bool:
+    """管道过滤器 token 是否像显式路径（有路径就交给正常读授权）。"""
+    raw = token.strip("'\"")
+    if not raw or raw in {"-", "inplace"}:
+        return False
+    if raw.startswith(("http://", "https://")):
+        return False
+    expanded = os.path.expandvars(raw)
+    candidate = Path(expanded).expanduser()
+    if candidate.is_absolute() or "/" in expanded or expanded.startswith("."):
+        return True
+    try:
+        return (base / candidate).exists()
+    except OSError:
+        return True
+
+
+def _pipeline_filter_only(segment: str, base: Path) -> bool:
+    """纯过滤器段：无写形态、无选项值文件输入、无显式读路径。"""
+    program = _segment_program(segment)
+    if program is None:
+        return False
+    name, rest = program
+    if name not in _PIPELINE_FILTER_COMMANDS:
+        return False
+    if _read_command_danger_option(name, rest):
+        return False
+    positionals = _positional_args(rest)
+    if name in READ_PATTERN_COMMANDS and positionals:
+        has_pattern_option = any(
+            token in {"-e", "--regexp"}
+            or token.startswith("--regexp=")
+            or (token.startswith("-e") and not token.startswith("--"))
+            for token in rest
+        )
+        if not has_pattern_option:
+            positionals = positionals[1:]
+    for token in positionals:
+        if _looks_pathlike_token(token, base):
+            return False
+    return True
+
+
+def _readonly_pipeline(command: str, cwd: Path) -> bool:
+    """只读管道/串联命令：mf 只读子命令 + 无路径纯过滤器（MFP-0131）。
+
+    R2 返工：非 mf 段不得再以“读命令”身份跳过路径校验；只有无写形态、
+    无显式路径的纯过滤器（head/tail/wc/...）可与 mf 只读命令同管道早退；
+    含路径的段交给正常读授权逐条校验（越界仍拒绝）。
+    """
+    if any(marker in command for marker in ("<(", ">(", "`", "$(")):
+        return False
+    if _has_redirect_write(command):
+        return False
+    segments = _command_segments(command)
+    if not segments:
+        return False
+    saw_readonly_mf = False
+    for segment in segments:
+        program = _segment_program(segment)
+        if program is None:
+            return False
+        name, rest = program
+        if name in {"mf", "mf.exe", "meta_flow", "meta_flow.cli"}:
+            sub = tuple(Path(token.strip("'\"")).name for token in rest[:2])
+            if sub in READONLY_MF_PREFIXES:
+                saw_readonly_mf = True
+                continue
+            return False
+        if not _pipeline_filter_only(segment, cwd):
+            return False
+    return saw_readonly_mf
+
+
+def _tool_read_command(command: str) -> bool:
+    """pytest/ruff/uv run pytest|ruff 参数按读处理（F4/D2-8）。"""
+    for segment in _command_segments(command):
+        program = _segment_program(segment)
+        if program is None:
+            continue
+        name, rest = program
+        if name in READ_TOOL_PROGRAMS:
+            return True
+        if name == "uv" and rest and rest[0] == "run":
+            tail = list(rest[1:])
+            position = 0
+            while position < len(tail) and tail[position].startswith("-"):
+                position += 1
+            tail = tail[position:]
+            if tail and Path(tail[0]).name in READ_TOOL_PROGRAMS:
+                return True
+            if (
+                tail
+                and PYTHON_PROGRAM_RE.fullmatch(Path(tail[0]).name)
+                and "-m" in rest
+            ):
+                index = rest.index("-m")
+                if (
+                    index + 1 < len(rest)
+                    and Path(rest[index + 1]).name in READ_TOOL_PROGRAMS
+                ):
+                    return True
+        if PYTHON_PROGRAM_RE.fullmatch(name) and "-m" in rest:
+            index = rest.index("-m")
+            if index + 1 < len(rest) and Path(rest[index + 1]).name in READ_TOOL_PROGRAMS:
+                return True
+    return False
+
+
+def _session_env_tamper(command: str) -> bool:
+    """R7 返工：命令是否显式移除/覆盖宿主会话标识（env -u/-i/赋值）。
+
+    ``env -u CLAUDE_CODE_SESSION_ID``、``env -i`` 与
+    ``CLAUDE_CODE_SESSION_ID=...`` 前缀会让 CLI 拿不到 viewer_session，
+    不能成为静默绕过 viewer 独立性的通道。
+    """
+    for segment in _command_segments(command):
+        tokens = _bash_tokens(segment)
+        first_name = Path(tokens[0].strip("'\"")).name if tokens else ""
+        for index, token in enumerate(tokens):
+            if token in {"-i", "--ignore-environment"} and first_name == "env":
+                return True
+            if token == "CLAUDE_CODE_SESSION_ID":
+                previous = tokens[index - 1] if index else ""
+                if previous in {"-u", "--unset"}:
+                    return True
+            if token.startswith("CLAUDE_CODE_SESSION_ID="):
+                return True
+            if token.startswith("--unset=") and token.split("=", 1)[1] == (
+                "CLAUDE_CODE_SESSION_ID"
+            ):
+                return True
+    return False
+
+
+def _mf_bug_viewer_command(command: str) -> bool:
+    """R7 返工：命令是否执行 ``mf bug verify|close|fix``（viewer/session 链）。"""
+    for segment in _command_segments(command):
+        tokens = _bash_tokens(segment)
+        program = _program_at(tokens)
+        if program is None:
+            continue
+        _index, name, rest = program
+        if name not in {"mf", "mf.exe", "meta_flow", "meta_flow.cli"}:
+            continue
+        positional = [token for token in rest if not token.startswith("-")]
+        if (
+            len(positional) >= 2
+            and positional[0] == "bug"
+            and positional[1] in {"verify", "close", "fix"}
+        ):
+            return True
+    return False
+
+
+def _explicit_viewer_session(command: str) -> bool:
+    """命令是否显式给出 ``--viewer-session``（合法通道，不依赖 env）。"""
+    for token in _bash_tokens(command):
+        if token == "--viewer-session" or token.startswith("--viewer-session="):
+            return True
+    return False
+
+
+def _acceptance_command_match(
+    command: str, tasks: list[dict[str, Any]]
+) -> bool:
+    """命令是否等于任务卡 acceptance/verify 命令（验收命令放行依据）。"""
+    normalized = " ".join(_bash_tokens(command)).strip()
+    for task in tasks:
+        values: list[str] = []
+        if task.get("verify"):
+            values.append(str(task["verify"]))
+        for item in task.get("acceptance") or []:
+            if isinstance(item, dict) and item.get("command"):
+                values.append(str(item["command"]))
+        for raw in values:
+            try:
+                candidate = " ".join(_bash_tokens(str(raw))).strip()
+            except ValueError:
+                candidate = str(raw).strip()
+            if candidate and candidate == normalized:
+                return True
+    return False
 
 
 def _help_only_command(command: str) -> bool:
@@ -1791,15 +3097,25 @@ PY_EXTERNAL_KEYWORDS = (
 
 
 def _program_at(tokens: list[str]) -> tuple[int, str, list[str]] | None:
-    """返回首个可执行 token 的下标/名称/剩余参数（跳过 env/sudo/VAR=value）。"""
+    """返回首个可执行 token 的下标/名称/剩余参数。
+
+    launcher（env/sudo/time/...）的选项与取值跳过沿用既有 branch guard
+    工具（``_launcher_skip``）；无法解析时返回 ``UNRESOLVABLE_PROGRAM``
+    哨兵，由调用方保守拒绝。解释器程序文本本身不再建模（CHG-0034）。
+    """
     index = 0
     while index < len(tokens):
         raw = tokens[index]
         name = Path(raw.strip("'\"")).name
-        if name in _LAUNCHER_PREFIXES or re.fullmatch(
-            r"[A-Za-z_][A-Za-z0-9_]*=.*", raw
-        ):
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", raw):
             index += 1
+            continue
+        if name in _LAUNCHER_PREFIXES:
+            index, _base, error, runs = _launcher_skip(name, tokens, index, None)
+            if error is not None:
+                return 0, UNRESOLVABLE_PROGRAM, tokens
+            if not runs:
+                return None
             continue
         return index, name, tokens[index + 1 :]
     return None
@@ -1871,6 +3187,10 @@ def _external_action(
         index, name, rest = program
         if name in BASH_SHELLS:
             nested = _nested_shell_parts(tokens, index)
+            if nested == SHELL_OPTIONS_UNSAFE:
+                # R15：带值/未知选项无法定位 -c 内层；外部动作识别保持原语义
+                # （不递归），读写分类由 _bash_extract 保守拒绝。
+                continue
             if nested is not None:
                 nested_command, next_index = nested
                 if next_index < len(tokens):
@@ -2925,6 +4245,8 @@ _LAUNCHER_FLAGS: dict[str, set[str]] = {
         "--stdin",
     },
     "time": {"-p", "--portability", "-v", "--verbose", "--quiet", "-a", "--append"},
+    "nice": {"--help", "--version"},
+    "stdbuf": {"--help", "--version"},
 }
 
 _LAUNCHER_VALUE_OPTIONS: dict[str, set[str]] = {
@@ -2953,6 +4275,15 @@ _LAUNCHER_VALUE_OPTIONS: dict[str, set[str]] = {
         "--command-timeout",
     },
     "time": {"-o", "--output", "-f", "--format"},
+    "nice": {"-n", "--adjustment"},
+    "stdbuf": {
+        "-i",
+        "--input",
+        "-o",
+        "--output",
+        "-e",
+        "--error",
+    },
 }
 
 _LAUNCHER_NO_EXEC: dict[str, set[str]] = {
@@ -3011,8 +4342,23 @@ def _launcher_skip(
         if token in flags or (sep and key in flags):
             cursor += 1
             continue
-        if token in values or (sep and key in values):
-            if sep:
+        attached_value: str | None = None
+        if (
+            not token.startswith("--")
+            and len(token) > 2
+            and token[:2] in values
+        ):
+            attached_value = token[2:]
+            key = token[:2]
+        if (
+            token in values
+            or (sep and key in values)
+            or attached_value is not None
+        ):
+            if attached_value is not None:
+                raw_value = attached_value
+                next_cursor = cursor + 1
+            elif sep:
                 raw_value = value
                 next_cursor = cursor + 1
             else:
@@ -3239,7 +4585,9 @@ def _git_push_segment_error(
         return None, None
     if name in BASH_SHELLS:
         nested = _nested_shell_parts(tokens, index)
-        if nested is None:
+        if nested is None or nested == SHELL_OPTIONS_UNSAFE:
+            # R15：带值/未知选项无法定位 -c 内层；push 识别保持原语义
+            # （不递归），读写分类由 _bash_extract 保守拒绝。
             return None, base
         nested_command, next_index = nested
         if next_index < len(tokens):
@@ -3486,7 +4834,7 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
     command = str(tool_input.get("command") or "") if isinstance(tool_input, dict) else ""
     if not command.strip():
         return None
-    paths, write_paths, unsafe = _bash_extract(command, cwd)
+    read_paths, write_paths, unsafe, unknown_paths = _bash_extract(command, cwd)
     try:
         contract = resolve_contract(role_root or cwd)
     except Exception:
@@ -3663,9 +5011,39 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
         return _deny_with_hint(
             push_error, contract=contract, role=role, role_root=role_root
         )
-    write_all = bool(write_paths) or _bash_write_heuristic(command)
-    read_like = _bash_read_like(command)
+    if (
+        _mf_bug_viewer_command(command)
+        and _session_env_tamper(command)
+        and not _explicit_viewer_session(command)
+    ):
+        # R7 返工：viewer 会话只能来自宿主 / --viewer-session / 锚点兜底；
+        # 不允许用 env -u/-i 或变量覆盖静默移除 CLAUDE_CODE_SESSION_ID。
+        reason = (
+            "不得通过 env -u/env -i 或 CLAUDE_CODE_SESSION_ID 覆盖移除会话标识；"
+            "bug verify/close 的 viewer 会话必须由宿主、--viewer-session 或锚点"
+            "提供并记 ledger（fail-closed）"
+        )
+        _audit_guard(
+            contract,
+            role=role,
+            task=audit_task,
+            tool="Bash",
+            decision="deny",
+            command=command,
+            reason=reason,
+            project_id=project_id,
+        )
+        return _deny_with_hint(
+            reason, contract=contract, role=role, role_root=role_root
+        )
+    write_all = bool(write_paths)
+    # R1/R6 返工：写意图来自结构化命令分类（写命令/读命令写形态）；
+    # 真正的写路径授权仍只认 write_paths（INV-1），无目标时下方 fail-closed。
+    write_intent = write_all or _write_form_intent(command)
     max_bytes = _read_budget(contract, role)
+    # F4/0131：验收/测试命令按读+执行处理，不套 64KB 单文件预算。
+    tool_read = _tool_read_command(command)
+    acceptance_command = _acceptance_command_match(command, tasks)
     if _help_only_command(command):
         # GUARD-R02：mf 子命令 help 是只读帮助，不按外部动作或写命令误判
         _audit_guard(
@@ -3687,12 +5065,15 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
             role=role,
             role_root=role_root,
         )
-    if write_all and any(_is_anchor_path(item) for item in write_paths):
+    if any(_is_anchor_path(item) for item in write_paths):
         # 锚点只由 SessionStart hook / 用户终端 mf role --as 通过 CLI 写入；
         # 任何工具层直接写（含 manager 委托）都拒绝，防止伪造角色。
         # MFP-0037：maintainer 是最高维护权限，允许删除遗留锚点（降权清理），
         # 但仍禁止创建/改写锚点内容。
-        if not (role == "maintainer" and _anchor_delete_command(command, write_paths)):
+        if not (
+            role == "maintainer"
+            and _anchor_delete_command(command, sorted(write_paths, key=str))
+        ):
             return _deny_with_hint(
                 "会话角色锚点只能由 SessionStart 或用户终端 mf role --as 写入；"
                 "maintainer 仅可删除遗留锚点文件",
@@ -3700,7 +5081,7 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
                 role=role,
                 role_root=role_root,
             )
-    if write_all and any(_is_external_auth_path(item) for item in write_paths):
+    if any(_is_external_auth_path(item) for item in write_paths):
         return _deny_with_hint(
             "外部动作授权只能由用户在终端运行 mf maintainer authorize-external 写入；"
             "AI/工具层不得伪造",
@@ -3708,7 +5089,7 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
             role=role,
             role_root=role_root,
         )
-    if write_all and any(identity.is_grant_path(item) for item in write_paths):
+    if any(identity.is_grant_path(item) for item in write_paths):
         return _deny_with_hint(
             "designer grant 只能由 maintainer 在用户终端运行 mf role grant/revoke 写入；"
             "AI/工具层不得伪造或自授权",
@@ -3716,28 +5097,46 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
             role=role,
             role_root=role_root,
         )
-    if not write_all and _readonly_mf_command(command):
-        # 纯只读 expand/show：路径授权、grant 校验与 READ-LOG 由
-        # context/archive 命令负责，不把路径参数误判为 Bash 写入（MFP-0025/0027/0051）。
+    if not write_intent and (
+        _readonly_mf_command(command) or _readonly_pipeline(command, cwd)
+    ):
+        # 纯只读 expand/show（含 2>&1 | head 等只读管道）：路径授权、grant
+        # 校验与 READ-LOG 由 context/archive/check 命令负责，不把路径参数
+        # 误判为 Bash 写入（MFP-0025/0027/0051/0128/0131）。
         _audit_guard(
             contract,
             role=role,
             task=audit_task,
             tool="Bash",
             decision="allow",
-            paths=[str(path) for path in paths],
+            paths=[str(path) for path in read_paths],
             command=command,
-            parsed=[str(path) for path in paths],
+            parsed=[str(path) for path in read_paths],
             project_id=project_id,
         )
         return None
     deny_reason: str | None = None
-    audit_paths = [str(path) for path in paths]
+    audit_paths = [str(path) for path in read_paths] + sorted(
+        str(path) for path in write_paths
+    )
     parsed_paths = audit_paths
 
+    if deny_reason is None and write_intent and not write_paths and not unsafe:
+        # R1/R6 返工：声明了写形态却解析不到写目标（如 sed -i 无文件、
+        # sort -o 缺值）一律 fail-closed，不让“写意图”绕过写边界。
+        deny_reason = (
+            "检测到写意图但未解析到写目标（fail-closed）：请给出明确输出路径，"
+            "或改用已登记的只读命令"
+        )
     if role == "worker" and unsafe:
         deny_reason = (
-            "无法安全解析 shell 路径（变量/命令替换/嵌套 shell），保守拒绝"
+            "无法安全解析 shell 路径（变量/命令替换/嵌套 shell/未知命令），保守拒绝"
+        )
+    if role == "worker" and deny_reason is None and unknown_paths:
+        preview = ", ".join(str(item) for item in unknown_paths[:3])
+        deny_reason = (
+            "未知命令/无法静态解析的路径参数（fail-closed）: "
+            f"{preview}；请使用登记命令（如 mf task check）或显式路径"
         )
 
     # BUG-0032：生产 maintainer 不能借变量/命令替换/eval 隐藏跨项目目标；
@@ -3747,251 +5146,291 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
         and role == "maintainer"
         and project_kind == "production"
         and unsafe
-        and (write_all or read_like or SECOND_EVAL_RE.search(command))
+        and (write_intent or read_paths or SECOND_EVAL_RE.search(command))
     ):
         deny_reason = (
             "生产 maintainer 无法安全解析 shell 路径（变量/命令替换/嵌套 shell/"
             "eval/source），保守拒绝；请使用显式路径"
         )
 
-    if deny_reason is None and not paths:
-        return None
-
-    for path in paths:
-        if deny_reason is not None:
-            break
+    def write_path_error(path: Path) -> str | None:
         if role == "worker" and _impl_wt_path(path):
-            deny_reason = (
+            return (
                 "旧 .impl-wt 工作副本路径不可读/写（fail-closed）；"
                 "请使用当前交付库路径，不得用旧副本扩大读取边界"
             )
-            break
-        global_write = (
-            _global_home_write_error(
-                path,
-                role=role,
-                project_id=project_id,
-                project_kind=project_kind,
-            )
-            if write_all
-            else None
+        global_write = _global_home_write_error(
+            path,
+            role=role,
+            project_id=project_id,
+            project_kind=project_kind,
         )
         if global_write is not None:
-            deny_reason = global_write
-            break
+            return global_write
         if path.is_relative_to(_global_home()):
-            # 全局 ~/.meta-flow 路径由 _global_home_write_error 统一判定；
-            # 非写读取模板/agent 放行，不进入项目路径策略。
-            continue
-        if write_all:
-            isolation = _maintainer_project_isolation_error(
-                path, role, project_kind, project_id
-            )
-            if isolation is not None:
-                deny_reason = isolation
-                break
-            cross_error = _cross_project_write_error(path, role, project_id)
-            if cross_error is not None:
-                deny_reason = cross_error
-                break
-            mfp_error = _production_mfp_write_error(path, role, project_kind)
-            if mfp_error is not None:
-                deny_reason = mfp_error
-                break
-        else:
-            isolation = _maintainer_read_isolation_error(
-                path, role, project_kind, project_id
-            )
-            if isolation is not None:
-                deny_reason = isolation
-                break
+            return None
+        isolation = _maintainer_project_isolation_error(
+            path, role, project_kind, project_id
+        )
+        if isolation is not None:
+            return isolation
+        cross_error = _cross_project_write_error(path, role, project_id)
+        if cross_error is not None:
+            return cross_error
+        mfp_error = _production_mfp_write_error(path, role, project_kind)
+        if mfp_error is not None:
+            return mfp_error
         if path.is_relative_to(contract):
             relative = path.relative_to(contract).as_posix()
-            if role == "manager":
-                if relative.startswith("archive/") or (
-                    write_all and relative.startswith("state/")
-                ):
-                    deny_reason = f"manager Bash 不能直接访问 {relative}"
-                continue
             if role == "maintainer":
                 # maintainer root：contract/delivery/workspace/archive 读写执行，
                 # 仅保留锚点写入限制（角色来源防伪造）与非阻断审计。
-                continue
+                return None
+            if relative.startswith("archive/"):
+                return "archive 只读；写入请通过版本关闭流程"
+            if relative.startswith("state/"):
+                return "state 由 mf 派生写入，禁止直接改"
             if role == "designer":
-                if relative.startswith("archive/") and not write_all:
-                    deny_reason = (
-                        "designer 不直接访问 archive/**；默认 deny，用户 grant 后 "
-                        "用 mf archive show/export --grant"
-                    )
-                    continue
-                own_design_task = _bundle_match(relative, tasks)
-                grants_root = find_workspace_root(role_root or cwd) or role_root
-                granted = (
-                    grants_root is not None
-                    and write_all
-                    and identity.grant_scope_allows(
-                        grants_root, str(path), "Bash"
-                    )
-                )
-                if (
-                    write_all
-                    and not granted
-                    and not _designer_contract_write(relative)
-                    and not (
-                        own_design_task is not None
-                        and _contract_process_write(relative)
-                    )
-                ):
-                    deny_reason = f"designer 只能写 contract 设计区/本任务流程文件: {relative}"
-                    continue
-                if read_like and path.is_file() and path.stat().st_size > max_bytes:
-                    deny_reason = (
-                        f"{path.name} 超过 designer 读预算 {max_bytes}B；"
-                        "请用 mf context expand <path> --reason packet_missing"
-                    )
-                continue
-            if role == "worker":
-                if role_root is None:
-                    deny_reason = (
-                        "worker 无交付根绑定；请从交付库目录运行，"
-                        "或在 CLI 任务命令中使用 --project-dir 指定交付库"
-                    )
-                    continue
-                if not delivery:
-                    deny_reason = f"交付库缺少 delivery.yaml，无法确定任务作用域: {role_root}"
-                    continue
-                own = _bundle_match(relative, tasks)
-                review_target = _review_target_match(relative, tasks)
-                review_output = _review_output_match(relative, tasks)
-                review_scope = _review_scope_match(
-                    relative,
-                    tasks,
-                    contract,
-                    session_id=payload.get("session_id"),
-                )
-                verifier_output = _verifier_bundle_match(relative, tasks)
-                if not (
-                    own
-                    or review_target
-                    or review_output
-                    or review_scope
-                    or verifier_output
-                ):
-                    deny_reason = (
-                        "worker Bash 只能访问任务包/自己的 bundle、"
-                        "评审任务的目标 bundle、review/verify review_scope "
-                        "或返工任务的评审输出"
-                    )
-                    continue
-                if review_output is not None and not (own or review_target):
-                    if write_all or Path(relative).name not in {
-                        "review.md",
-                        "review-handoff.md",
-                    }:
-                        deny_reason = f"返工任务只能读评审输出: {relative}"
-                        continue
-                if verifier_output is not None and not (own or review_target):
-                    if write_all:
-                        deny_reason = f"返工任务只能只读验证报告: {relative}"
-                        continue
-                if write_all and not _task_process_write(
-                    relative,
-                    own or {},
-                    session_id=payload.get("session_id"),
-                ):
-                    deny_reason = f"worker Bash 只能写任务 bundle 流程文件: {relative}"
-                    continue
-                if (
-                    read_like
-                    and path.is_file()
-                    and path.stat().st_size > max_bytes
-                ):
-                    deny_reason = (
-                        f"{path.name} 超过 worker 读预算 {max_bytes}B；"
-                        "请用 mf context expand <path> --reason packet_missing"
-                    )
-                continue
-        if role == "designer":
-            if write_all:
+                if _designer_contract_write(relative):
+                    return None
                 grants_root = find_workspace_root(role_root or cwd) or role_root
                 if grants_root is not None and identity.grant_scope_allows(
                     grants_root, str(path), "Bash"
                 ):
-                    continue
-                deny_reason = (
-                    "designer 只能写 contract 设计区；不能写子项目源码/交付库"
+                    return None
+                own_design_task = _bundle_match(relative, tasks)
+                if (
+                    own_design_task is not None
+                    and _contract_process_write(relative)
+                ):
+                    return None
+                return f"designer 只能写 contract 设计区/本任务流程文件: {relative}"
+            if role == "worker":
+                if role_root is None:
+                    return (
+                        "worker 无交付根绑定；请从交付库目录运行，"
+                        "或在 CLI 任务命令中使用 --project-dir 指定交付库"
+                    )
+                if not delivery:
+                    return f"交付库缺少 delivery.yaml，无法确定任务作用域: {role_root}"
+                task = _bundle_match(relative, tasks)
+                if task is None:
+                    return (
+                        "worker 只能写自己 in_progress 任务的 bundle；"
+                        "提交后不可编辑；review NEEDS_REWORK 后用 mf task rework <id> 开始，"
+                        "不要用 mf task start"
+                    )
+                stage = _task_current_stage(task)
+                if (
+                    stage is not None
+                    and _stage_readonly(stage)
+                    and not _stage_session_match(stage, payload.get("session_id"))
+                ):
+                    return (
+                        "评审阶段流程文件只能由该阶段评审会话写入"
+                        "（阶段 independence session 不一致，fail-closed）"
+                    )
+                if not _task_process_write(
+                    relative, task, session_id=payload.get("session_id")
+                ):
+                    return "worker 不能写契约基线或其他任务"
+                return None
+            if role == "manager":
+                if _manager_source_denied(path, workspace_root):
+                    return "manager 不直接改交付库源码"
+                return None
+            return "当前角色不能写契约库"
+        if role == "designer":
+            grants_root = find_workspace_root(role_root or cwd) or role_root
+            if grants_root is not None and identity.grant_scope_allows(
+                grants_root, str(path), "Bash"
+            ):
+                return None
+            return "designer 只能写 contract 设计区；不能写子项目源码/交付库"
+        if role == "worker":
+            if role_root is None:
+                return (
+                    "worker 无交付根绑定；请从交付库目录运行，"
+                    "或在 CLI 任务命令中使用 --project-dir 指定交付库"
                 )
-                continue
-            if read_like and path.is_file() and path.stat().st_size > max_bytes:
-                deny_reason = (
-                    f"{path.name} 超过 designer 读预算 {max_bytes}B；"
-                    "请用 mf context expand <path> --reason packet_missing"
+            if not delivery:
+                return f"交付库缺少 delivery.yaml，无法确定任务作用域: {role_root}"
+            if path.is_relative_to(role_root):
+                relative = path.relative_to(role_root).as_posix()
+                for task in tasks:
+                    if _matches(
+                        relative, [str(item) for item in task.get("forbidden") or []]
+                    ):
+                        return f"路径在任务 forbidden 内: {relative}"
+                if _delivery_write_allowed(relative, tasks, base=role_root):
+                    return None
+                return (
+                    "worker 写入不在当前任务 allowed_paths 内: "
+                    f"{relative}；提交后不可编辑；review NEEDS_REWORK 自动回流后"
+                    "用 mf task rework <id> 开始；本地 MFP 可写 "
+                    ".meta-flow/improvements/MFP-*.yaml"
                 )
-            continue
+            if workspace_root is not None and path.is_relative_to(workspace_root):
+                if _cross_project_write_denied(path, tasks, workspace_root):
+                    return "cross_subproject 任务对声明子项目只读/测试，写拒绝"
+                return "worker 不读/写其他交付库或工作区"
+            # 工作区外目标（如 /tmp 输出）沿用旧行为：不扩大为交付库写权限，
+            # 也不因位于工作区外而误伤只读/临时输出命令。
+            return None
+        if role == "manager":
+            if _manager_source_denied(path, workspace_root):
+                return "manager 不直接改交付库源码"
+            return None
+        return None
+
+    def read_path_error(path: Path) -> str | None:
+        if role == "worker" and _impl_wt_path(path):
+            return (
+                "旧 .impl-wt 工作副本路径不可读/写（fail-closed）；"
+                "请使用当前交付库路径，不得用旧副本扩大读取边界"
+            )
+        isolation = _maintainer_read_isolation_error(
+            path, role, project_kind, project_id
+        )
+        if isolation is not None:
+            return isolation
+        if path.is_relative_to(_global_home()):
+            return None
+        if path.is_relative_to(contract):
+            relative = path.relative_to(contract).as_posix()
+            if role == "manager":
+                if relative.startswith("archive/"):
+                    return (
+                        "archive 默认 deny；用户 grant 后用 "
+                        "mf archive show/export --grant"
+                    )
+                return None
+            if role == "worker":
+                if relative == "state/current.json":
+                    return None
+                if role_root is None:
+                    return (
+                        "worker 无交付根绑定；请从交付库目录运行，"
+                        "或在 CLI 任务命令中使用 --project-dir 指定交付库"
+                    )
+                if not delivery:
+                    return f"交付库缺少 delivery.yaml，无法确定任务作用域: {role_root}"
+                if (
+                    _bundle_match(relative, tasks) is not None
+                    or _review_target_match(relative, tasks) is not None
+                    or _review_scope_match(
+                        relative,
+                        tasks,
+                        contract,
+                        session_id=payload.get("session_id"),
+                    )
+                    is not None
+                    or _verifier_bundle_match(relative, tasks) is not None
+                ):
+                    return None
+                review_output = _review_output_match(relative, tasks)
+                if review_output is not None and Path(relative).name in {
+                    "review.md",
+                    "review-handoff.md",
+                }:
+                    return None
+                return (
+                    "worker Bash 只能访问任务包/自己的 bundle、评审任务的目标 "
+                    "bundle、review/verify review_scope 或返工任务的评审输出"
+                )
+            if role == "designer":
+                if relative.startswith("archive/"):
+                    return (
+                        "designer 不直接访问 archive/**；默认 deny，用户 grant 后 "
+                        "用 mf archive show/export --grant"
+                    )
+                return None
+            return None
         if role == "worker":
             if role_root is None:
                 if workspace_root is not None and path.is_relative_to(workspace_root):
-                    deny_reason = "worker 无交付根绑定；请从交付库目录运行"
-                continue
+                    return "worker 无交付根绑定；请从交付库目录运行"
+                return None
             if path.is_relative_to(role_root):
                 relative = path.relative_to(role_root).as_posix()
-                if write_all and not _delivery_write_allowed(
-                    relative, tasks, base=role_root
+                if not _delivery_read_allowed(
+                    relative,
+                    tasks,
+                    base=role_root,
+                    session_id=payload.get("session_id"),
                 ):
-                    deny_reason = f"worker Bash 写入不在任务 allowed_paths 内: {relative}"
-                    continue
-                if (
-                    not write_all
-                    and read_like
-                    and not _delivery_read_allowed(
-                        relative,
-                        tasks,
-                        base=role_root,
-                        session_id=payload.get("session_id"),
-                    )
-                ):
-                    deny_reason = (
+                    return (
                         "worker Bash 只能读当前任务 allowed_paths/review_scope "
                         f"内的交付库文件: {relative}"
                     )
-                    continue
-                reviewed = _review_scope_match(
-                    relative,
+                return None
+            if workspace_root is not None and path.is_relative_to(workspace_root):
+                if _cross_project_read_allowed(path, tasks, workspace_root):
+                    return None
+                return "worker 不读/写其他交付库或工作区"
+            return None
+        if role == "designer":
+            return None
+        if role == "manager":
+            if _manager_source_denied(path, workspace_root):
+                return "manager 不直接读交付库源码"
+            return None
+        return None
+
+    def read_budget_exempt(path: Path) -> bool:
+        if tool_read or acceptance_command:
+            return True
+        if role_root is not None and path.is_relative_to(role_root):
+            if (
+                _review_scope_match(
+                    path.relative_to(role_root).as_posix(),
                     tasks,
                     contract,
                     base=role_root,
                     session_id=payload.get("session_id"),
                 )
-                if (
-                    read_like
-                    and reviewed is None
-                    and path.is_file()
-                    and path.stat().st_size > max_bytes
-                ):
-                    deny_reason = (
-                        f"{path.name} 超过 worker 读预算 {max_bytes}B；"
-                        "请用 mf context expand <path> --reason packet_missing"
-                    )
-                continue
-            if workspace_root is not None and path.is_relative_to(workspace_root):
-                if _cross_project_write_denied(path, tasks, workspace_root):
-                    deny_reason = (
-                        "cross_subproject 任务对声明子项目只读/测试，写拒绝: "
-                        f"{path}"
-                    )
-                elif not write_all and _cross_project_read_allowed(
-                    path, tasks, workspace_root
-                ):
-                    continue
-                else:
-                    deny_reason = "worker 不读/写其他交付库或工作区"
-            continue
-        if role == "manager":
-            if _manager_source_denied(path, workspace_root):
-                deny_reason = "manager 不直接读交付库源码"
-            continue
-        if role == "maintainer":
-            continue
+                is not None
+            ):
+                return True
+        if path.is_relative_to(contract):
+            relative = path.relative_to(contract).as_posix()
+            if (
+                _bundle_match(relative, tasks) is not None
+                or _review_target_match(relative, tasks) is not None
+                or _review_scope_match(
+                    relative,
+                    tasks,
+                    contract,
+                    session_id=payload.get("session_id"),
+                )
+                is not None
+                or _verifier_bundle_match(relative, tasks) is not None
+                or _review_output_match(relative, tasks) is not None
+            ):
+                return True
+        return False
+
+    if deny_reason is None:
+        for path in sorted(write_paths, key=str):
+            deny_reason = write_path_error(path)
+            if deny_reason is not None:
+                break
+    if deny_reason is None:
+        for path in read_paths:
+            deny_reason = read_path_error(path)
+            if deny_reason is not None:
+                break
+            if (
+                role in {"worker", "designer"}
+                and path.is_file()
+                and path.stat().st_size > max_bytes
+                and not read_budget_exempt(path)
+            ):
+                deny_reason = (
+                    f"{path.name} 超过 {role} 读预算 {max_bytes}B；"
+                    "请用 mf context expand <path> --reason packet_missing"
+                )
+                break
 
     _audit_guard(
         contract,

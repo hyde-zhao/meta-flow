@@ -1,6 +1,6 @@
 # Meta Flow 用户手册
 
-> 适用版本：meta-flow **1.3.3**（V1/R3 1.3.x）。R2 1.2.x、R1 1.1.x 与 R0 1.0.x 为历史版本，仅作迁移参考。
+> 适用版本：meta-flow **1.3.5**（V1/R3 1.3.x）。R2 1.2.x、R1 1.1.x 与 R0 1.0.x 为历史版本，仅作迁移参考。
 > 本手册描述 R3 的 P1–P6 发布列车、角色职责/流程可用性治理与信息流/任务流程；具体参数以 `mf <命令> --help` 为准。
 
 ## 目录
@@ -17,7 +17,7 @@
 
 ### 0.1 版本规则
 
-- 版本公式：`x.y.z = V.R.patch`。当前 **V1/R3 = 1.3.x（工具版本 1.3.3）**；
+- 版本公式：`x.y.z = V.R.patch`。当前 **V1/R3 = 1.3.x（工具版本 1.3.5）**；
   V1/R2 = 1.2.x（已发布，历史）；V1/R1 = 1.1.x（已关闭，历史）；V1/R0 = 1.0.x（已关闭，历史）。
 - 版本单一来源：`pyproject.toml`、源码 `__version__`、`delivery.yaml`、
   `RELEASE-NOTES.md` 与发布清单 `release/RELEASE-<version>.yaml` 必须一致；
@@ -27,7 +27,41 @@
 - 每个 R 的生命周期固定为 P1–P6；P3 首发 `x.y.0`，P4/P5 维护 `x.y.z`，
   P6 关闭。R2+ 不再使用 `flow_profile`。
 
-### 0.2 1.3.3 变化摘要
+### 0.2 1.3.5 变化摘要
+
+1.3.5（V1/R3 P4）主题是**MFP 生命周期、state 投影、归档 VR 与评审读取链**
+（REQ-0030/0031/0032；跳过 1.3.4，用户 2026-12-10 决定；Tier A+B）：
+
+- **MFP 生命周期**：生产项目 ID 为 `MFP-<project_id>-<seq>`，`new`/`submit` 写
+  全局 `~/.meta-flow/improvements/drafts|inbox/<project_id>/`；导入冲突默认
+  拒绝、`--renumber` 显式重编号（不覆盖）；`(project_id, mfp_id)` 消费/去重与
+  移动登记 ledger `mfp.moved`；新增 `mf improve cleanup` 与
+  `mf dev improve reconcile`（默认 dry-run，`--apply` 需授权 + ledger）；生产
+  `project_id` 按注册身份解析，不由 contract 目录名推导（BUG-0036 修复，
+  T087/T088 V1b 复验）。
+- **state 投影**：rejected 任务不进入 `rework_tasks`/`next_action`；`mf state
+  show` 输出投影一致性检查；manager 显式 `mf task rework <id>
+  --manager-decision --reason <原因>` 恢复 rejected。
+- **归档 VR/doctor**：新 VR ID 扫描归档目录不复用；doctor phase 与 P1–P6
+  同源；归档 legacy `layer` 只 warning，可用 `mf verify migrate-archive`
+  显式迁移（默认 dry-run，apply 备份 + ledger）。
+- **评审/验证读取链与 guard**：review 任务继承目标 must_read 只读范围与
+  READ-LOG；verify 任务用 `mf task check <id> -- <验收命令>` 受控执行；guard
+  区分读/写实参（CHG-0034 最小门卫，不防第三方、不追求语义完备）；R17
+  `cd`/`pushd` 目标与切换后裸文件名纳入读授权校验；bug viewer 按
+  `fix_session`/唯一身份判定。
+- **maintainer-standalone（MFP-0133）**：已接入项目根 `mf install claude
+  --agent maintainer` 只追加 maintainer agent（根默认仍 manager）并提示
+  standalone 命令；未接入项目保持自动落位 `<root>/.meta-flow/maintainer`。
+- **未交付/已知问题（不得宣称完成）**：T057 B-push 与 MFP-quant-lab-0023
+  延后；归档 VR legacy warning 按设计；R16 `+` 前缀 shell 选项残余
+  （wontfix → R4/1.3.6，接受人 user+manager，BUG-0034）；BUG-0035（open，
+  major，既有观察）launcher chdir（`env -C`/`sudo -D`）不更新读 base；V1
+  首轮 NEEDS_REWORK 已由 T087/T088 修复并以 V1b PASS（UAT 由发布门确认）。
+- **专题文档**：`docs/UPGRADE-1.3.5.md`、`docs/USER-MANUAL-1.3.5-UPDATES.md`、
+  `docs/GUARD-READ-WRITE-1.3.5.md`。
+
+### 0.3 1.3.3 变化摘要
 
 1.3.3（V1/R3 P4）主题是**watch 终态、生产 maintainer 与任务链**（REQ-0032；
 用户 D1-3/D1-4 将 pipeline 并入本版本）：
@@ -65,7 +99,7 @@
 - **专题文档**：`docs/UPGRADE-1.3.3.md`、`docs/MAINTAINER-1.3.3.md`、
   `docs/PIPELINE-1.3.3.md`。
 
-### 0.3 1.3.2 变化摘要
+### 0.4 1.3.2 变化摘要
 
 1.3.2（V1/R3 P4）是发布/升级链、派发批次与记录模式治理的补丁发布
 （REQ-0031，方案 M）：
@@ -98,7 +132,7 @@
   `docs/BACKGROUND-WORKER-1.3.2.md`、`docs/RECORD-MODE-1.3.2.md`、
   `docs/DISPATCH-FAILURE-1.3.2.md`。
 
-### 0.4 1.3.1 变化摘要
+### 0.5 1.3.1 变化摘要
 
 1.3.1（V1/R3 P4）主题是**上下文与文档冗余治理**（REQ-0030；SP-06 W1–W3）：
 
@@ -115,7 +149,7 @@
 - **残余风险**（发布门确认）：W4 独立验证 PASS_WITH_RISK，F1/F2 由发布门确认；
   1.3.0 已接受风险（BUG-0026/0019/0020 等）不变。
 
-### 0.5 1.3.0 变化摘要
+### 0.6 1.3.0 变化摘要
 
 1.3.0（V1/R3）是 R3 首发，主题是**角色职责与流程可用性治理**：
 
@@ -134,7 +168,7 @@
 - **残余风险**（发布门确认）：BUG-0026（R4）、BUG-0019/0020（R4）、F5/F7/F9、
   T014 R1–R4；REQ-0014/0022 保留长远目标。
 
-### 0.6 1.2.0 变化摘要
+### 0.7 1.2.0 变化摘要
 
 1.2.0（V1/R2）是 R2 首发，主题是**R 版本发布列车 P1–P6 + 工作项交付管线（WIDP）**：
 
@@ -146,7 +180,7 @@
 - WIDP：WI→RP→DTP→DP/SPM→SP→IT；DP/TASK 模板新增 `spec_packages`/
   `spec_package`/`spec_acceptance` 字段。
 
-### 0.7 1.1.0 变化摘要（历史）
+### 0.8 1.1.0 变化摘要（历史）
 
 1.1.0 不是 1.0.x 的补丁，而是 R1 流程与工具的整体换代：
 
@@ -164,7 +198,7 @@
   submit→inbox→import 有负例回归。
 - **范围调整**：DSH/试点验证移出 R1，不随 1.1.0 交付。
 
-### 0.8 阅读路径
+### 0.9 阅读路径
 
 | 角色 | 建议顺序 |
 |---|---|
@@ -363,14 +397,16 @@ mf release show --version 1.3.0
 git clone git@github.com:hyde-zhao/meta-flow.git
 cd meta-flow
 UV_NO_CACHE=1 uv tool install --force .
-mf --version        # 应为 1.3.0
+mf --version        # 应为 1.3.5
 mf bootstrap
 mf doctor --global
 ```
 
 - 同版本号源码迭代时，uv 可能复用缓存构建（MFP-0029），必须带 `UV_NO_CACHE=1`
   或 `uv tool install --force --reinstall .`；安装后确认 `mf --version` 输出源码版本。
-- 1.3.0 为 R3 首发；发布后可用 `@v1.3.0` 源码 tag 安装。1.2.0 为 R2 首发（历史）。
+- 1.3.5 为当前 P4 维护发布，发布后可用 `@v1.3.5` 源码 tag 安装；1.3.0 为 R3
+  首发（历史）；1.2.0 为 R2 首发（历史）。1.3.5 升级差异见
+  [docs/UPGRADE-1.3.5.md](docs/UPGRADE-1.3.5.md)。
 - `mf bootstrap` 生成 `~/.meta-flow/`：manifest、agents（manager/designer/worker/
   maintainer）与 templates（19 份规范、25 份制品模板、19 个技能），并写入
   `templates/skills/` 供 `mf skill list/validate` 全局发现。
@@ -380,10 +416,15 @@ mf doctor --global
 ```bash
 cd <项目根>
 mf install claude                       # 只装 manager
-mf install claude --agent maintainer    # 装 maintainer + manager
+mf install claude --agent maintainer    # 1.3.5：追加 maintainer agent（根默认仍 manager）
 mf install designer --project-dir <项目根>/<项目名>-contract   # 设计区
 mf install worker --project-dir <项目根>/<子项目>
 ```
+
+1.3.5 maintainer 有两种方案：A. 已接入项目根追加 maintainer agent（根默认仍
+manager）；B. standalone 独立目录 `<root>/.meta-flow/maintainer`（推荐用于
+maintainer 会话）。选择条件与确切命令见
+[docs/USER-MANUAL-1.3.5-UPDATES.md](docs/USER-MANUAL-1.3.5-UPDATES.md) §1。
 
 若子项目 `install.yaml` 丢失 `workspace_root`，用
 `mf install worker --workspace-root <项目根> --contract-dir <项目根>/<项目名>-contract`
@@ -395,7 +436,7 @@ mf install worker --project-dir <项目根>/<子项目>
 <项目根>/
 ├── CLAUDE.md                  # @<项目名>-contract/workspace/CLAUDE.md
 ├── README.md
-├── .claude/agents/{manager,maintainer}.md
+├── .claude/agents/{manager,maintainer,reviewer}.md
 ├── .claude/settings.json      # agent + hooks
 └── .meta-flow/install.yaml
 
@@ -447,6 +488,11 @@ mf workspace sync --check
   升级步骤与失败处理见 [docs/UPGRADE-1.3.2.md](docs/UPGRADE-1.3.2.md)；
   发布/升级前用 `mf release preflight --version <v>` 做固定清单检查
   （maintainer 角色 + 外部授权；失败记录用 `--reset` 审计化清除）。
+- 1.3.5：升级无数据迁移；生产 MFP `new`/`submit` 改全局
+  `~/.meta-flow/improvements/drafts|inbox/<project_id>/`（旧路径只读兼容）；
+  归档 VR legacy 只读宽松；maintainer standalone 安装/身份回填与 state 预期见
+  [docs/UPGRADE-1.3.5.md](docs/UPGRADE-1.3.5.md)；投影不一致时可用
+  `mf state rebuild`。
 - `--force` 只覆盖安装镜像（`.claude/agents`、`CLAUDE.md` 受管块、
   `.claude/settings.json` hook），旧文件保留 `.bak`；contract 的 standards/templates/
   skills/policies/improvements README 与 phase plans 只补缺失文件，**不覆盖项目自定义
@@ -486,6 +532,11 @@ mf role --as mgr --reason "回到 manager"
 - **guard 覆盖 Bash**：`$HOME`/环境变量展开、`sh -c`/`bash -c` 递归解析；
   `eval`/`source`/`.`/进程替换/转义变量同样受策略约束；无法安全解析且涉及路径时保守拒绝。
   allow/deny 写 READ-LOG，可用 `mf context log` 查询。
+- **1.3.5 读/写分类（CHG-0034 最小门卫）**：写目标只来自重定向/写命令目标
+  参数；已知读参数、pytest/ruff/uv 验收命令与 allowed_paths 内 >64KB 的
+  `mf context expand` 放行（READ-LOG/命令证据）；解释器 heredoc、`python -c`、
+  sed/awk 等无法证明形态 fail-closed；不防第三方、不追求 shell 语义完备性。
+  详见 [docs/GUARD-READ-WRITE-1.3.5.md](docs/GUARD-READ-WRITE-1.3.5.md)。
 - **archive 默认 deny**：只有用户 TTY grant 或 maintainer root 可读/导出；
   archive 读取必须带 reason。
 - **外部动作**（git push/merge/tag、发布/部署、网络、真实安装）需用户
@@ -1138,6 +1189,12 @@ mf maintainer authorize-external --action '<动作>' --reason '<原因>'
 - Git：`mf task submit` 不创建 commit；push/merge/tag、发布/部署、网络与真实安装
   必须用户显式授权。
 - MFP 归档/同步是 maintainer 唯一职责；生产项目 maintainer 不归档 MFP。
+- 1.3.5 maintainer 安装：已接入项目根 `mf install claude --agent maintainer`
+  只追加 maintainer agent（根默认仍 manager）；独立 maintainer 会话用
+  standalone（`--project-dir <root>/.meta-flow/maintainer --workspace-root
+  <root> --contract-dir <contract> --force`）。生产 MFP 仍写
+  `~/.meta-flow/improvements/drafts|inbox/<project_id>/`，不写 contract；
+  详见 [docs/USER-MANUAL-1.3.5-UPDATES.md](docs/USER-MANUAL-1.3.5-UPDATES.md) §1。
 
 ## 5. 故障排查
 

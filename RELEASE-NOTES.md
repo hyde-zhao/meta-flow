@@ -1,5 +1,193 @@
 # 发布说明
 
+## 1.3.5（V1/R3 P4：MFP 生命周期、state 投影、归档 VR 与评审读取链）
+
+- 版本：1.3.5（V1/R3 P4 维护发布；跳过 1.3.4，用户 2026-12-10 D0/D1 决定）
+- 日期：2026-12-11
+- 状态：**P4 发布候选（准备完成，未发布）**。版本单源已统一为 1.3.5
+  （`pyproject.toml`、`src/meta_flow/__init__.py`、`delivery.yaml`）；
+  `RELEASE-NOTES`/`CHANGELOG`/`README`/`USER-MANUAL`/`docs` 的 1.3.5 引用与
+  已知问题由 F5（R3-P4-T077）更新、1.3.5 发布任务 S1（R3-P4-T085）最终化。
+  `release/RELEASE-1.3.5.yaml` 由 maintainer 在 S3 用 `mf release freeze` 生成；
+  正式 freeze/preflight/安装升级 smoke/annotated tag/push/安装面发布由 maintainer
+  在用户显式授权后执行；本说明**不构成已发布声明**。
+- 范围：REQ-0030/0031/0032；用户 2026-12-10 范围决策（U1–U9）：
+  - **Tier A**：MFP 生命周期（0030/0053/0064/0014/0013-B2）、state 投影
+    （quant 0029）、归档 VR/doctor（0021-C/0081；0015 按 T072 验证结论处理）、
+    0133 maintainer-standalone 入口/文档。
+  - **Tier B**：review 任务受控读取目标 must_read（0129/本地 0005）、guard
+    读/写实参分类（0131+0128/本地 0006）、评审独立性/viewer 身份
+    （0045/本地 0007）。
+  - **非目标/延后**：T057 B-push 与 MFP-quant-lab-0023（quant B-push）延后；
+    R4 安全硬化、成本治理（0116/0117/0132）、release 工具化（0034）。
+
+### Added
+
+- **MFP 生命周期（F1，MFP-0053/0064/0030/0014/0013-B2）**：
+  - ID 命名空间：meta-flow `MFP-<seq>`；生产 `MFP-<project_id>-<seq>`
+    （`project_id` 原样保留，允许连字符）；错误 namespace 在 create/validate/
+    import 拒绝。
+  - 路径：生产 `mf improve new` 写
+    `~/.meta-flow/improvements/drafts/<project_id>/`，`submit` 写
+    `~/.meta-flow/improvements/inbox/<project_id>/<MFP-ID>.yaml`；生产 contract
+    不再接收新 MFP 正文（ROLE-R20 保持），误创建走 `mf improve cleanup`。
+  - 导入冲突：同 ID 同 digest no-op；不同来源/内容默认拒绝；`--renumber` 显式
+    重编号并写 `original_id`/`source_project`/`renumbered_at`，绝不覆盖。
+  - 消费/去重：`(project_id, mfp_id)` 去重键；`lifecycle` 可选块；import/archive
+    共享消费标记且幂等；archive index 由 lifecycle 派生
+    （`mf dev improve index --rebuild`）。
+  - 移动登记：append-only ledger `mfp.moved`（mover_role/source_project/
+    mfp_id/action/target_project/target_dir/status/at/dedupe_key）。
+  - 原生清理/对账：`mf improve cleanup --project-dir <production-contract>`
+    （默认 dry-run；`--move-to-drafts`/`--discard-empty`；`--apply` 需
+    `--authorized-by`+`--reason`+ledger）；`mf dev improve reconcile`
+    （source 重复/消费标记/index 漂移；`--apply` 需 maintainer+授权+ledger，
+    备份/可回滚）。
+- **state 投影（F2，quant 0029）**：rejected 任务不再进入 `rework_tasks`/
+  `next_action`；残留进 `stale_rework_tasks` 提示；`mf state show` 输出投影
+  一致性检查（不一致给期望/实际/修复建议）；`mf state rebuild` 从 TASK/ledger
+  重建。
+- **归档 VR/doctor（F3，0021-C/0081）**：`_next_vr` 扫描活动
+  `verification/` + `archive/*/verification/`，归档后不复用 ID；doctor phase
+  与 `state.VALID_PHASES` 同源（P1–P6，P7/p6/随机仍 FAIL）；归档 VR legacy
+  `layer` 只 warning、不 FAIL；新增
+  `mf verify migrate-archive <VR-ID> [--mapping <旧>=<新>] [--dry-run|--apply
+  --reason <原因>]`（默认 dry-run；apply 备份原文件 + ledger
+  `verify.archive.migrated`）。
+- **评审/验证读取链与 guard（F4，0129/0131/0128/0045 + 本地 0005/0006/0007）**：
+  review 任务 start 继承被评审任务 `inputs`（must_read）与 `review.scope` 到
+  只读 `review.inputs`（READ-LOG、预算内 `mf context expand` 分段）；
+  `mf task show --review-packet` 只给路径/大小/digest 索引；verify 任务推导
+  `verify_scope`，新增受控执行通道 `mf task check <id> -- <验收命令>`
+  （只接受 acceptance/verify 或 pytest/ruff/uv run 验证命令，无 shell 透传，
+  写 evidence/READ-LOG/ledger）；guard 区分读实参与写目标（重定向/写命令目标
+  参数、allowed_paths 内 >64KB expand/验收命令放行；未知形态 fail-closed）；
+  bug verify/close 先比 `fix_session` 再比唯一 viewer identity，同名不同
+  session 允许并写 ledger，同 session 拒绝。R17：`cd`/`pushd` 目标目录纳入读
+  授权，切换后裸文件名/裸源按当前 base 解析校验；无参数 `cd`/`cd -`/动态变量
+  等无法证明目标 fail-closed（`tests/test_guard.py` N14）。
+- **maintainer-standalone 入口/文档（F5，MFP-0133）**：已接入项目根
+  `mf install claude --agent maintainer` 明确输出 maintainer agent 已追加、
+  项目根默认 agent 仍为 manager，并给出 standalone 命令；未接入项目保持
+  ROLE-R07 自动落位 `<root>/.meta-flow/maintainer`；两种方案与选择条件见
+  `docs/USER-MANUAL-1.3.5-UPDATES.md` §1。
+
+### Changed
+
+- **rejected 返工语义（U8）**：worker `mf task rework` 对 rejected fail-closed；
+  manager 显式 `mf task rework <id> --manager-decision --reason <原因>` 恢复
+  （校验 review 仍 NEEDS_REWORK、整改项在范围内，写 ledger
+  `task.rework.override`，不改写历史 review）；rejected 不进入 rework 队列/
+  next_action。
+- **生产 MFP 路径/ID**：生产 `new`/`submit` 改为全局 drafts/inbox
+  `<project_id>/`；旧 drafts/inbox 只读兼容，不回写历史；依赖旧路径的脚本需
+  按 1.3.5 调整。
+- **归档 VR 宽松仅限 archive**：活动 `verification/` 仍严格校验；归档数据
+  默认不改写，迁移必须显式 `--apply`。
+- **guard 最小门卫口径（CHG-0034）**：只守角色/session/lease/scope 与明确
+  路径边界；未知或无法证明形态 fail-closed；**不防第三方攻击、不追求 shell
+  语义完备性**；`+` 前缀 shell 选项为已接受残余（见下）。详见
+  `docs/GUARD-READ-WRITE-1.3.5.md`。
+- 1.3.5 为增量，不重新定义 1.3.3 已验收的 ROLE/GUARD/STATE/RELEASE 基线；
+  无数据迁移。
+
+### Fixed
+
+- state 投影把 rejected 任务继续放入 `rework_tasks`/`next_action`（quant 0029）。
+- doctor phase 集合 `{P1..P5, done}` 与 `state.VALID_PHASES`（P1–P6）不一致，
+  P6 active/closed 误报、发布只能 force（0081）。
+- 归档 VR ID 复用与 legacy `layer` 永久 FAIL、无迁移路径（0021-C）。
+- review/verify 读取设计输入被 guard 误拒、验收命令/expand 被读预算误伤
+  （0129/0131/0128）；bug verification viewer 按角色名误判自验（0045）。
+- 0015：按 T072 验证结论处理（fixed → 关闭；残余并入 state/任务链修复，
+  不重做已实现部分）。
+- 生产 `project_id` 按 contract 目录名推导（quant-contract→quant）与注册身份
+  不符（BUG-0036，blocker）：namespace/drafts/inbox/find/cleanup 目标错误、
+  存量 MFP 被跨项目拒绝；改为按注册身份（install.yaml / workspace registry）
+  解析；T087 修复、T088 V1b 非修复者复验（verified）。
+
+### Known issues / Residual risks（发布门由 manager/用户确认）
+
+- **T057 B-push / MFP-quant-lab-0023 延后**：受控 MFP 推送 `mf improve push`
+  与 quant B-push 不在 1.3.5；生产 MFP 仍走全局
+  `~/.meta-flow/improvements/inbox/<project_id>/` → meta-flow maintainer
+  导入/归档。发布门不得把该项记为完成。
+- **归档 VR legacy warning**：历史归档 `layer`（如 `integration`）只 warning，
+  不 FAIL、不自动改写；如需统一 schema 用 `mf verify migrate-archive` 显式迁移。
+- **R16 `+` 前缀 shell 选项残余（1.3.5 wontfix）**：`bash +x ../outside.sh`、
+  `bash +x -c '…'` 等 `+` 前缀选项未被识别为选项，`+x` 被当作脚本 token；
+  `cd <allowed 目录>` 后伪路径（如 `src/+x`）落在 allowed_paths 内时可能被放行，
+  相对已安装 1.3.3 构成新增越权读/写/执行通道。用户 2026-12-10 显式接受为
+  1.3.5 残余风险（**接受人：user + manager**；任务卡
+  `security.risk_acceptor: manager`），目标 **R4/1.3.6**，由 `BUG-0034` 跟踪；
+  V1 复验不将其作为 F4 失败项。发布说明必须持续披露该残余。
+- **BUG-0035（open，major，既有观察）**：guard launcher chdir
+  （`env -C/--chdir`、`sudo -D/--chdir`）不更新读 base，裸文件名校验缺口
+  （R17 同类但未覆盖）；相对已安装 1.3.3 为既有读通道、非 1.3.5 新增；
+  1.3.5 未修复（无 fix_task），作为已知观察留待后续 triage/修复；不构成本次
+  发布门失败项。
+- **UAT/验证口径**：1.3.5 独立验证 V1（R3-P4-T078）首轮 NEEDS_REWORK
+  （BUG-0036 blocker）；T087 修复后 T088 V1b 非修复者复验 PASS（含
+  quant-lab-r2 真实 UAT：new/submit/find/cleanup）。V1b 作为发布门输入；
+  本说明不声称 L3/用户验收已完成，UAT 由发布门确认。
+- **CHG-0034 最小门卫边界**：只防 meta-flow 自家子 agent 误操作/角色混淆/
+  范围误解，不是防第三方攻击的安全边界；sed/awk 程序文本、解释器 heredoc/
+  `python -c`、launcher 选项取值、读命令选项值文件、`git apply` 补丁内容等
+  不建模形态直接拒绝（保守策略，非完备性保证）。
+- 1.3.2/1.3.3 已接受风险不变（preflight 记录非防篡改、MFP-0011 并行快照、
+  宿主 `worktree.bgIsolation` 语义、1.3.1 W4 PASS_WITH_RISK、BUG-0026/
+  0019/0020 等继续按 R4 处理）。
+
+### Upgrade notes
+
+- **maintainer 两种安装方案（MFP-0133）**：
+  - **A. 已接入项目根追加**：`mf install claude --agent maintainer`。安装
+    manager/maintainer/reviewer 三个 agent，项目根默认 agent 仍为 manager；
+    CLI 会说明并提示 standalone。适用：根仍由 manager 管理，只需 maintainer
+    提示词/脚本可用。
+  - **B. standalone（推荐用于 maintainer 会话）**：
+
+    ```bash
+    mf install claude --agent maintainer \
+      --project-dir <root>/.meta-flow/maintainer \
+      --workspace-root <root> \
+      --contract-dir <root>/<项目名>-contract \
+      --force
+    ```
+
+    在 `<root>/.meta-flow/maintainer` 启动会话；`mf role --json` 预期
+    `role=maintainer`、`install_scope=maintainer-standalone`
+    （identity_status=complete；未回填身份为 pending）。
+  - 未接入项目执行 A 自动落位 `<root>/.meta-flow/maintainer`；
+    `mf workspace init/attach` 后 `mf upgrade` 回填身份。详见
+    `docs/USER-MANUAL-1.3.5-UPDATES.md` §1。
+- 升级顺序沿用 1.3.3：`mf dev install --yes`（同版本源码迭代带
+  `UV_NO_CACHE=1`）→ `mf bootstrap --force`（如需）→ 根/contract/
+  `<workspace>/.meta-flow/maintainer`/子项目 `mf upgrade --dry-run` 后实际
+  upgrade → `mf doctor`/`mf skill validate` → 角色/外部授权 → `mf release
+  freeze` → `mf release preflight` → annotated tag → `mf release check
+  --require-tag`。详见 `docs/UPGRADE-1.3.5.md`（以 1.3.3 为基线）与
+  `release/UPGRADE-1.3.5.md`。
+- 1.3.3→1.3.5 无数据迁移：旧 MFP drafts/inbox 只读兼容；归档 VR 只读；
+  `mf state rebuild` 可选（投影不一致时使用）；活动 VR 新记录仍用当前 schema。
+- 行为变化清单见 `docs/USER-MANUAL-1.3.5-UPDATES.md`（MFP 路径/ID、
+  cleanup/reconcile、guard 读取链、rejected 返工、归档 VR legacy）。
+
+### Evidence
+
+- S1（R3-P4-T085，本任务）：版本单源一致性检查（`pyproject.toml` /
+  `src/meta_flow/__init__.py` / `delivery.yaml` 均为 1.3.5，RELEASE-NOTES 标题
+  匹配）；全量 `uv run --frozen pytest -q` 与 `uv run --frozen ruff check`；
+  证据见 R3-P4-T085 任务 bundle `evidence/`。
+- F5（R3-P4-T077）：`uv run --frozen pytest -q tests/test_cli.py
+  tests/test_install.py` 65 passed；全量 pytest/ruff 退出码 0；证据见任务
+  bundle `evidence/`。
+- F1–F4：各任务 bundle 的 dev-record/handoff/evidence；V1（R3-P4-T078）
+  首轮 NEEDS_REWORK 由 T087 修复、T088 V1b 独立复验 PASS（BUG-0036 verified），
+  作为发布门输入。
+- freeze/preflight/安装升级 smoke/tag/push 证据由 maintainer 在用户授权后按
+  发布步骤表执行；本节不构成已发布声明。
+
 ## 1.3.3（V1/R3 P4：watch 终态、生产 maintainer 与任务链）
 
 - 版本：1.3.3（V1/R3 P4 维护发布）

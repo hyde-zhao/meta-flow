@@ -1,0 +1,258 @@
+"""BUG 生命周期与 viewer 独立性测试（F4/0045/本地 quant 0007）。
+
+覆盖 N6：bug verify/close 先比 fix_session，再比唯一 identity；
+同 session 拒绝；同名不同 session 允许并写 ledger；同名无 session fail-closed。
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from meta_flow import bug
+from meta_flow.global_store import bootstrap
+from meta_flow.install import install_root
+from meta_flow.workspace import workspace_init
+
+
+@pytest.fixture()
+def bug_env(tmp_path, monkeypatch):
+    home = tmp_path / "global"
+    monkeypatch.setenv("META_FLOW_HOME", str(home))
+    bootstrap()
+    root = tmp_path / "demo"
+    root.mkdir()
+    install_root(root)
+    workspace_init(root, "Demo")
+    return root, root / "demo-contract"
+
+
+def _verification_bug(root):
+    return bug.add_bug(
+        root,
+        "同子项目验证 BUG",
+        flow="verification",
+        subproject="frontend",
+        delivery="frontend",
+    )
+
+
+def _fixed_bug(root, *, fix_session="fix-session"):
+    item = _verification_bug(root)
+    return bug.update_bug(
+        root,
+        item["id"],
+        status="fixed",
+        fix_owner="worker",
+        fix_session=fix_session,
+    )
+
+
+def _events(contract):
+    path = contract / "state" / "ledger.ndjson"
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def test_same_session_viewer_denied_verify_and_close(bug_env):
+    """N6：fix_session 与 viewer_session 相同 → verify/close 均拒绝。"""
+    root, _contract = bug_env
+    item = _fixed_bug(root)
+    with pytest.raises(bug.BugError, match="同一会话"):
+        bug.verify_bug(root, item["id"], by="worker", viewer_session="fix-session")
+
+    verified = bug.verify_bug(
+        root, item["id"], by="worker", viewer_session="viewer-session"
+    )
+    assert verified["status"] == "verified"
+    with pytest.raises(bug.BugError, match="同一会话"):
+        bug.close_bug(
+            root,
+            item["id"],
+            verification="pytest -q tests/test_x.py",
+            by="worker",
+            viewer_session="fix-session",
+        )
+
+
+def test_same_name_different_session_allowed_and_ledger(bug_env):
+    """N6：同名但 session 不同 → 允许并写 bug.verify.cross_session。"""
+    root, contract = bug_env
+    item = _fixed_bug(root)
+    verified = bug.verify_bug(
+        root, item["id"], by="worker", viewer_session="viewer-session"
+    )
+    assert verified["status"] == "verified"
+    assert verified["verified_by"] == "worker"
+    events = _events(contract)
+    verify_events = [
+        event
+        for event in events
+        if event.get("event") == "bug.verify.cross_session"
+        and event.get("action") == "verify"
+    ]
+    assert verify_events
+    assert verify_events[-1]["fix_owner"] == "worker"
+    assert verify_events[-1]["fix_session"] == "fix-session"
+    assert verify_events[-1]["viewer_session"] == "viewer-session"
+
+    closed = bug.close_bug(
+        root,
+        item["id"],
+        verification="pytest -q tests/test_x.py",
+        resolution="复验通过",
+        by="worker",
+        viewer_session="viewer-session",
+    )
+    assert closed["status"] == "closed"
+    assert closed["closure_type"] == "viewer"
+    events = _events(contract)
+    assert any(
+        event.get("event") == "bug.verify.cross_session"
+        and event.get("action") == "close"
+        and event.get("viewer_session") == "viewer-session"
+        for event in events
+    )
+    closed_event = [
+        event for event in events if event.get("event") == "bug.closed"
+    ][-1]
+    assert closed_event["fix_session"] == "fix-session"
+    assert closed_event["viewer_session"] == "viewer-session"
+
+
+def test_missing_fix_session_same_name_fail_closed(bug_env):
+    """N6：fix_session 缺失且同名无 session 证明 → fail-closed。"""
+    root, _contract = bug_env
+    item = _fixed_bug(root, fix_session=None)
+    with pytest.raises(bug.BugError, match="无法证明"):
+        bug.verify_bug(root, item["id"], by="worker")
+
+    # 不同名 viewer（无 session）允许，但不写 cross_session ledger。
+    verified = bug.verify_bug(root, item["id"], by="reviewer")
+    assert verified["status"] == "verified"
+    assert verified["verified_by"] == "reviewer"
+
+
+def test_different_name_viewer_with_session_allowed(bug_env):
+    """N6：不同名 viewer 不信同名规则；fix_session 不同也不误拒。"""
+    root, contract = bug_env
+    item = _fixed_bug(root)
+    verified = bug.verify_bug(
+        root, item["id"], by="reviewer", viewer_session="reviewer-session"
+    )
+    assert verified["status"] == "verified"
+    events = _events(contract)
+    assert not any(
+        event.get("event") == "bug.verify.cross_session"
+        and event.get("action") == "verify"
+        for event in events
+    )
+    closed = bug.close_bug(
+        root,
+        item["id"],
+        verification="pytest -q tests/test_x.py",
+        by="reviewer",
+        viewer_session="reviewer-session",
+    )
+    assert closed["status"] == "closed"
+
+
+def test_fix_session_present_viewer_session_missing_fail_closed(bug_env):
+    """R7：fix_session 存在而 viewer_session 缺失 → 改名也不能绕过，fail-closed。"""
+    root, contract = bug_env
+    item = _fixed_bug(root)
+    with pytest.raises(bug.BugError, match="缺少 session_id"):
+        bug.verify_bug(root, item["id"], by="reviewer")
+
+    verified = bug.verify_bug(
+        root,
+        item["id"],
+        by="reviewer",
+        viewer_session="viewer-session",
+        viewer_session_source="explicit",
+    )
+    assert verified["status"] == "verified"
+    events = _events(contract)
+    verified_event = [
+        event for event in events if event.get("event") == "bug.verified"
+    ][-1]
+    assert verified_event["viewer_session"] == "viewer-session"
+    assert verified_event["viewer_session_source"] == "explicit"
+
+
+def test_cli_bug_viewer_session_channels(bug_env, monkeypatch):
+    """R7：--viewer-session 与锚点兜底是合法通道；env 缺失时由 bug.py 拒绝。"""
+    import argparse
+
+    from meta_flow import cli as cli_module
+
+    root, _contract = bug_env
+    item = _fixed_bug(root)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    monkeypatch.setattr(
+        cli_module,
+        "_worker_task_scope",
+        lambda args: ("worker", root, "frontend"),
+    )
+    args = argparse.Namespace(
+        project_dir=str(root),
+        bug_id=item["id"],
+        by="reviewer",
+        viewer_session="viewer-session",
+        evidence=None,
+        subproject=None,
+    )
+    assert cli_module._cmd_bug_verify(args) == 0
+
+    close_args = argparse.Namespace(
+        project_dir=str(root),
+        bug_id=item["id"],
+        verification="pytest -q tests/test_x.py",
+        resolution="复验通过",
+        confirmed_by=None,
+        note=None,
+        by="reviewer",
+        viewer_session="viewer-session",
+        evidence=None,
+        subproject=None,
+    )
+    assert cli_module._cmd_bug_close(close_args) == 0
+
+    # 锚点兜底：host env 缺失时从锚点取 session（仍由 bug.py 记录/校验）。
+    anchor_args = argparse.Namespace(viewer_session=None)
+    monkeypatch.setattr(
+        cli_module.roles,
+        "read_anchor",
+        lambda *args, **kwargs: {"session_id": "anchor-session"},
+    )
+    assert cli_module._bug_session(anchor_args) == ("anchor-session", "anchor")
+
+
+def test_external_flow_still_requires_user_confirmation(bug_env):
+    """回归：external BUG 仍走 pending_user_close → 用户确认关闭。"""
+    root, _contract = bug_env
+    item = bug.add_bug(root, "外部可见 BUG", flow="external", severity="major")
+    bug.update_bug(root, item["id"], status="fixed")
+    verified = bug.verify_bug(root, item["id"], by="manager")
+    assert verified["status"] == "pending_user_close"
+    with pytest.raises(bug.BugError, match="确认人"):
+        bug.close_bug(
+            root,
+            item["id"],
+            verification="试运行通过",
+            confirmed_by="manager",
+            note="确认",
+        )
+    closed = bug.close_bug(
+        root,
+        item["id"],
+        verification="试运行通过",
+        confirmed_by="user-hyde",
+        note="用户确认关闭",
+    )
+    assert closed["status"] == "closed"
+    assert closed["confirmation"]["confirmed_by"] == "user-hyde"

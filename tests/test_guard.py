@@ -1180,6 +1180,505 @@ def test_push_other_branch_and_dynamic_ref_denied(env, monkeypatch):
     assert "动态" in _push_reason("git push origin $(cat ref.txt)", sub)
 
 
+def _write_worker_bundle(contract, task_id, text="# dev\n实现完成\n"):
+    bundle = _task_bundle(contract, task_id)
+    (bundle / "dev-record.md").write_text(text, encoding="utf-8")
+    (bundle / "handoff.md").write_text("# handoff\n完成\n", encoding="utf-8")
+    return bundle
+
+
+def test_review_task_inherits_target_must_read_and_context_expand(env, monkeypatch):
+    """A1/N4：review 任务只读继承目标 must_read（inputs）与 review_scope。
+
+    - target inputs 进入 review.scope/review.inputs；
+    - Read/`mf context expand` 放行（写 READ-LOG）；
+    - 与目标无关的 contract 文档仍拒绝。
+    """
+    from meta_flow.task import load_task, packet_text, submit_task
+
+    root, contract, sub = env
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    (contract / "specs").mkdir(parents=True, exist_ok=True)
+    spec = contract / "specs" / "DP-PROBE-1.3.5.md"
+    spec.write_text("x" * 20, encoding="utf-8")
+    (contract / "requirements").mkdir(parents=True, exist_ok=True)
+    unrelated = contract / "requirements" / "INDEX.md"
+    unrelated.write_text("# index\n", encoding="utf-8")
+
+    result = create_task(
+        root,
+        "评审读取链",
+        risk="high",
+        review_mode="independent",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+        inputs={"specs": ["specs/DP-PROBE-1.3.5.md"]},
+    )
+    task_id, review_id = result["task"], result["review_task"]
+    start_task(sub, task_id)
+    (sub / "src").mkdir(parents=True, exist_ok=True)
+    (sub / "src" / "app.py").write_text("print('x')\n", encoding="utf-8")
+    _write_worker_bundle(contract, task_id)
+    submit_task(sub, task_id)
+    start_task(sub, review_id)
+
+    _, review = load_task(sub, review_id)
+    assert "specs/DP-PROBE-1.3.5.md" in review["review"]["scope"]
+    assert any(
+        item.get("path") == "specs/DP-PROBE-1.3.5.md"
+        for item in review["review"]["inputs"]
+    )
+
+    monkeypatch.setenv("MF_ROLE", "worker")
+    assert guard.pretool_decision(_payload("Read", sub, spec)) is None
+    expanded = context.expand(
+        sub, "specs/DP-PROBE-1.3.5.md", reason="packet_missing", actor="worker"
+    )
+    assert expanded["bytes"] == 20
+
+    decision = guard.pretool_decision(_payload("Read", sub, unrelated))
+    assert decision is not None
+    with pytest.raises(context.ContextError):
+        context.expand(
+            sub, "requirements/INDEX.md", reason="packet_missing", actor="worker"
+        )
+
+    # R1/R2：评审阶段对 review_scope 内文件使用写形态（sed -i）或只读管道
+    # 夹带越界读（| cat ..）必须拒绝。
+    assert (
+        guard.pretool_decision(
+            _bash_payload(f"sed -i -e 's/x/y/' {spec}", sub)
+        )
+        is not None
+    )
+    assert (
+        guard.pretool_decision(
+            _bash_payload(
+                "mf context expand specs/DP-PROBE-1.3.5.md --reason packet_missing"
+                " | cat ..",
+                sub,
+            )
+        )
+        is not None
+    )
+
+    text = packet_text(sub, review_id, review=True)
+    assert "## Review inputs (index)" in text
+    assert "specs/DP-PROBE-1.3.5.md" in text
+    assert "不在评审包内联" in text
+    log = (contract / "state" / "READ-LOG.ndjson").read_text(encoding="utf-8")
+    assert "context.expand" in log
+
+
+def test_verify_task_scope_read_write_and_check_channel(env, monkeypatch):
+    """A2/N5/N8：verify 任务读取被验证对象；写仍限 evidence/allowed_paths；
+    mf task check 只执行 acceptance/verify 或 pytest/ruff 命令。"""
+    import sys
+
+    from meta_flow.task import (
+        TaskError,
+        accept_task,
+        check_task,
+        load_task,
+        submit_task,
+    )
+
+    root, contract, sub = env
+    (sub / "src").mkdir(parents=True, exist_ok=True)
+    (sub / "src" / "impl.py").write_text("VALUE = 1\n", encoding="utf-8")
+    result = create_task(
+        root,
+        "被测实现",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    target_id = result["task"]
+    start_task(sub, target_id)
+    _write_worker_bundle(contract, target_id)
+    (sub / "src" / "impl.py").write_text("VALUE = 2\n", encoding="utf-8")
+    submit_task(sub, target_id)
+    accept_task(root, target_id, verdict="PASS")
+
+    command = f"{sys.executable} -m pytest -q tests/test_probe.py"
+    verify_result = create_task(
+        root,
+        "独立验证",
+        kind="verify",
+        risk="medium",
+        delivery="frontend",
+        allowed_paths=["evidence/**", "tests/**"],
+        acceptance=[{"id": "A1", "method": "automated", "command": command}],
+        verify=command,
+        depends_on=[target_id],
+    )
+    verify_id = verify_result["task"]
+    verify_path, verify_data = load_task(sub, verify_id)
+    verify_data["verifies"] = [target_id]
+    verify_path.write_text(
+        yaml.safe_dump(verify_data, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+    (sub / "tests").mkdir(parents=True, exist_ok=True)
+    (sub / "tests" / "test_probe.py").write_text(
+        "def test_ok():\n    assert True\n", encoding="utf-8"
+    )
+    start_task(sub, verify_id)
+
+    _, verify_task = load_task(sub, verify_id)
+    scope_paths = [item.get("path") for item in verify_task.get("verify_scope") or []]
+    assert "src/**" in scope_paths
+    assert "tests/test_probe.py" in scope_paths
+
+    monkeypatch.setenv("MF_ROLE", "worker")
+    # 只读被验证对象
+    assert guard.pretool_decision(_payload("Read", sub, sub / "src" / "impl.py")) is None
+    # 写仍限 allowed_paths（evidence/tests），实现源码拒绝
+    assert (
+        guard.pretool_decision(_payload("Write", sub, sub / "src" / "impl.py"))
+        is not None
+    )
+    # 越界读拒绝
+    outside = sub.parent / "outside.py"
+    outside.write_text("x\n", encoding="utf-8")
+    assert guard.pretool_decision(_payload("Read", sub, outside)) is not None
+
+    with pytest.raises(TaskError, match="check 只允许|越界命令"):
+        check_task(sub, verify_id, ["cat", "src/impl.py"])
+    with pytest.raises(TaskError, match="verify_scope|路径"):
+        check_task(sub, verify_id, ["pytest", "-q", "../outside.py"])
+
+    # guard 把 mf task check 视为受控执行通道（命令/路径门由命令内校验）
+    assert (
+        guard.pretool_decision(
+            _bash_payload(
+                f"mf task check {verify_id} -- {sys.executable} -m pytest -q "
+                "tests/test_probe.py",
+                sub,
+            )
+        )
+        is None
+    )
+
+    data = check_task(sub, verify_id, [sys.executable, "-m", "pytest", "-q", "tests/test_probe.py"])
+    assert data["exit_code"] == 0
+    assert (sub / "tests" / "test_probe.py").is_file()
+    evidence = data["evidence"]
+    assert evidence.endswith(".log") and "evidence/check-" in evidence
+    log = (contract / "state" / "READ-LOG.ndjson").read_text(encoding="utf-8")
+    assert '"event": "task.check"' in log
+
+    # CLI 入口：mf task check <id> -- <command> 解析 REMAINDER 并返回命令退出码。
+    from meta_flow import cli as cli_module
+
+    monkeypatch.setattr(
+        cli_module, "_effective_role", lambda args: ("worker", sub)
+    )
+    monkeypatch.setattr(
+        cli_module,
+        "_worker_task_scope",
+        lambda args: ("worker", sub, "frontend"),
+    )
+    code = cli_module.main(
+        [
+            "task",
+            "check",
+            verify_id,
+            "--project-dir",
+            str(root),
+            "--",
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "tests/test_probe.py",
+        ]
+    )
+    assert code == 0
+
+
+def test_guard_read_write_argument_classification(env, monkeypatch):
+    """A3 N1/N2/N3/N7/N10：cp 源按读、目标按写；解释器 heredoc 直接拒绝；
+    未知命令；expand/验收命令 >64KB 放行，普通 cat 仍按预算拒绝。"""
+    root, contract, sub = env
+    result = create_task(
+        root,
+        "读写分类",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**", "out/**"],
+        acceptance=[
+            {
+                "id": "A1",
+                "method": "automated",
+                "command": "pytest -q src/big.py",
+            }
+        ],
+        verify="pytest -q src/big.py",
+    )
+    start_task(sub, result["task"])
+    (sub / "src").mkdir(parents=True, exist_ok=True)
+    (sub / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    big = sub / "src" / "big.py"
+    big.write_text("x" * (70 * 1024), encoding="utf-8")
+    (sub / "out").mkdir(parents=True, exist_ok=True)
+    (contract / "requirements").mkdir(parents=True, exist_ok=True)
+    contract_doc = contract / "requirements" / "INDEX.md"
+    contract_doc.write_text("# index\n", encoding="utf-8")
+
+    monkeypatch.setenv("MF_ROLE", "worker")
+    # N1：cp 源只读、目标在 allowed_paths → allow
+    assert guard.pretool_decision(_bash_payload("cp src/a.py out/b.py", sub)) is None
+    assert (
+        guard.pretool_decision(_bash_payload("cp -t out src/a.py", sub)) is None
+    )
+    # cp 源越界（contract 文档）→ deny（读实参仍受读范围约束）
+    assert (
+        guard.pretool_decision(
+            _bash_payload(f"cp {contract_doc} out/c.md", sub)
+        )
+        is not None
+    )
+    # N2：写目标越界 → deny
+    assert (
+        guard.pretool_decision(
+            _bash_payload("cp src/a.py ../outside-copy.py", sub)
+        )
+        is not None
+    )
+    assert (
+        guard.pretool_decision(
+            _bash_payload(f"echo x > {sub.parent / 'outside.txt'}", sub)
+        )
+        is not None
+    )
+    # N3（CHG-0034）：解释器 heredoc 不做 AST/程序文本建模，越界写与
+    # 正文目标看似合法的形态一并 fail-closed（宁可不便，不可越权）。
+    denied_script = (
+        "python - <<'PY'\n"
+        "from pathlib import Path\n"
+        "Path('../outside-heredoc.txt').write_text('x')\n"
+        "PY"
+    )
+    assert guard.pretool_decision(_bash_payload(denied_script, sub)) is not None
+    in_scope_script = (
+        "python - <<'PY'\n"
+        "from pathlib import Path\n"
+        "Path('out/ok.txt').write_text('x')\n"
+        "PY"
+    )
+    decision = guard.pretool_decision(_bash_payload(in_scope_script, sub))
+    assert decision is not None
+    assert "保守拒绝" in decision["hookSpecificOutput"]["permissionDecisionReason"]
+    # N7：未知命令携带路径 → deny-with-hint
+    decision = guard.pretool_decision(_bash_payload("frobnicate src/a.py", sub))
+    assert decision is not None
+    assert "未知命令" in decision["hookSpecificOutput"]["permissionDecisionReason"]
+    # N9：操作符/命令替换 → deny；只读管道放行
+    assert (
+        guard.pretool_decision(
+            _bash_payload("echo x && mf context expand $(cat src/a.py)", sub)
+        )
+        is not None
+    )
+    assert (
+        guard.pretool_decision(
+            _bash_payload(
+                "mf context expand src/big.py --reason packet_missing 2>&1 | head -5",
+                sub,
+            )
+        )
+        is None
+    )
+    # N10：allowed_paths >64KB 的 expand/验收 pytest 放行；普通 cat 仍按预算拒绝
+    assert (
+        guard.pretool_decision(
+            _bash_payload(
+                "mf context expand src/big.py --reason packet_missing", sub
+            )
+        )
+        is None
+    )
+    assert (
+        guard.pretool_decision(_bash_payload("pytest -q src/big.py", sub)) is None
+    )
+    assert (
+        guard.pretool_decision(
+            _bash_payload("uv run --frozen pytest -q src/big.py", sub)
+        )
+        is None
+    )
+    decision = guard.pretool_decision(_bash_payload("cat src/big.py", sub))
+    assert decision is not None
+    assert "context expand" in decision["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+def test_guard_shell_scripts_and_git_mutation_paths_checked(env, monkeypatch):
+    """R12/R13/R15：非 -c shell 脚本路径纳入读授权；带值/未知 shell 选项
+    fail-closed；git 写子命令引号路径纳入读/写授权；无显式目标的 git
+    clean/reset 等 fail-closed；commit message 仍不当作路径。"""
+    _root, _contract, sub = _write_form_env(env)
+    monkeypatch.setenv("MF_ROLE", "worker")
+    (sub / "src" / "ok.sh").write_text("echo ok\n", encoding="utf-8")
+    (sub / "src" / "patch.diff").write_text("", encoding="utf-8")
+    (sub.parent / "outside.sh").write_text("echo outside\n", encoding="utf-8")
+    (sub.parent / "outside.py").write_text("x = 1\n", encoding="utf-8")
+    (sub.parent / "outside.patch").write_text("", encoding="utf-8")
+
+    allowed = [
+        "bash src/ok.sh",
+        "sh src/ok.sh",
+        "bash -x src/ok.sh",
+        "bash -- src/ok.sh",
+        "bash --noprofile --norc src/ok.sh",
+        "env bash src/ok.sh",
+        "bash -c 'bash src/ok.sh'",
+        "git checkout -- src/a.py",
+        "git restore src/a.py",
+        "git apply src/patch.diff",
+        "git add src/a.py",
+        "git rm src/a.py",
+        "git mv src/a.py src/b.py",
+        "git commit -m 'fix src/a.py'",
+    ]
+    for command in allowed:
+        assert guard.pretool_decision(_bash_payload(command, sub)) is None, command
+
+    denied = [
+        "bash ../outside.sh",
+        "sh ../outside.sh",
+        "env bash ../outside.sh",
+        "bash -x ../outside.sh",
+        "bash -- ../outside.sh",
+        "bash -c 'bash ../outside.sh'",
+        # R15：带值/未知 shell 选项（空格取值）不得把选项取值当脚本 token；
+        # 真实脚本与 -c 内层命令不允许被选项打断而漏检。
+        "bash --rcfile /dev/null ../outside.sh",
+        "bash --rcfile null ../outside.sh",
+        "bash --rcfile src/ok.sh ../outside.sh",
+        "bash --init-file /dev/null ../outside.sh",
+        "bash --init-file src/ok.sh -c 'bash ../outside.sh'",
+        "bash --rcfile /dev/null -c 'bash ../outside.sh'",
+        "bash -o pipefail ../outside.sh",
+        "bash -O extglob ../outside.sh",
+        "bash --unknown-shell-option ../outside.sh",
+        "git checkout -- '../outside.py'",
+        "git restore '../outside.py'",
+        "git apply '../outside.patch'",
+        "git clean -fdx",
+        "git clean -fdx -e 'src/**'",
+        "git reset --hard",
+    ]
+    for command in denied:
+        decision = guard.pretool_decision(_bash_payload(command, sub))
+        assert decision is not None, command
+
+    # R15：带值/未知 shell 选项无法静态定位脚本/-c 命令 → 保守拒绝（unsafe）。
+    for command in (
+        "bash --rcfile /dev/null ../outside.sh",
+        "bash --init-file src/ok.sh -c 'bash ../outside.sh'",
+        "bash -O extglob ../outside.sh",
+    ):
+        decision = guard.pretool_decision(_bash_payload(command, sub))
+        assert decision is not None, command
+        assert "保守拒绝" in decision["hookSpecificOutput"][
+            "permissionDecisionReason"
+        ], command
+
+    # 引号路径与未加引号路径同样按越界拒绝（R13）。
+    quoted = guard.pretool_decision(
+        _bash_payload("git checkout -- '../outside.py'", sub)
+    )
+    assert quoted is not None
+    assert "不读" in quoted["hookSpecificOutput"]["permissionDecisionReason"] or (
+        "allowed_paths" in quoted["hookSpecificOutput"]["permissionDecisionReason"]
+    )
+    # 无脚本 token 的 shell（stdin 管道/here-string）无法证明代码来源，拒绝。
+    for command in ("bash", "bash -x", "bash <<< 'echo x'", "echo 'echo x' | bash"):
+        decision = guard.pretool_decision(_bash_payload(command, sub))
+        assert decision is not None, command
+        assert "保守拒绝" in decision["hookSpecificOutput"][
+            "permissionDecisionReason"
+        ], command
+
+
+def test_guard_cd_base_and_bare_paths_checked(env, monkeypatch):
+    """R17/N14：cd/pushd 目标按读授权校验（scope 外 deny-with-hint）；cd 后
+    读命令裸文件名、bash -c 内层与写命令裸源按新 base 解析并校验；mv 源按
+    删除语义按写校验。R12/R15 既有节点不回归（全量 pytest）。"""
+    _root, contract, sub = _write_form_env(env)
+    monkeypatch.setenv("MF_ROLE", "worker")
+    (sub / "workspace.yaml").write_text("id: frontend\n", encoding="utf-8")
+    (contract / "workspace.yaml").write_text("id: demo\n", encoding="utf-8")
+    # 使用非活动任务的 bundle 目录作为“其他任务卡”，避免覆盖当前任务记录。
+    task_dir = contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / "T002"
+    task_dir.mkdir(parents=True, exist_ok=True)
+    (task_dir / "TASK.yaml").write_text("id: R1-P1-T002\n", encoding="utf-8")
+    link = sub / "src" / "link.yaml"
+    link.symlink_to(contract / "workspace.yaml")
+
+    denied = [
+        # cd/pushd 目标目录本身按读授权（1.3.3 保守语义）。
+        "cd .. && cat workspace.yaml",
+        "cd ../demo-contract && cat workspace.yaml",
+        f"cd {contract} && cat workspace.yaml",
+        f"cd {task_dir} && cat TASK.yaml",
+        f"cd {task_dir} && ls TASK.yaml",
+        "pushd ../demo-contract && cat workspace.yaml",
+        # 对照：显式 ./ 或递归 grep 同样越界（cd 目标先拒绝）。
+        "cd ../demo-contract && cat ./workspace.yaml",
+        "cd ../demo-contract && grep -rn token .",
+        # bash -c 内层同样校验 cd 目标与裸文件名。
+        "bash -c 'cd ..; cat workspace.yaml'",
+        f"bash -c 'cd {contract}; cat workspace.yaml'",
+        # 读命令裸文件名（含 grep/env/子 shell）与写命令裸源/裸 if=。
+        f"cd {contract} && grep -n project workspace.yaml",
+        f"cd {contract} && env cat workspace.yaml",
+        f"cd {contract} && (cat workspace.yaml)",
+        "cd ../demo-contract && cp workspace.yaml out/copied.txt",
+        f"cd {contract} && cp workspace.yaml out/copied.txt",
+        f"cd {contract} && mv workspace.yaml out/moved.txt",
+        f"cd {contract} && cat workspace.yaml | tee out/leak.txt",
+        f"cd {contract} && dd if=workspace.yaml of=out/dd.txt",
+        # 无 cd 时裸源也按读校验（不再是裸名豁免）。
+        "cp workspace.yaml out/copied.txt",
+        "mv workspace.yaml out/moved.txt",
+        "dd if=workspace.yaml of=out/dd.txt",
+        # cd 到 allowed 目录后，裸文件名的 symlink 目标越界仍拒绝。
+        "cd src && cat link.yaml",
+    ]
+    for command in denied:
+        decision = guard.pretool_decision(_bash_payload(command, sub))
+        assert decision is not None, command
+        assert (
+            decision["hookSpecificOutput"]["permissionDecision"] == "deny"
+        ), command
+
+    allowed = [
+        "cd src && cat a.py",
+        "cd src && head -n 2 a.py",
+        "cd src && grep -n x a.py",
+        "cd src && diff a.py b.py",
+        "cd out && cat ../src/a.py",
+        "cd src && cp a.py ../out/copied.txt",
+        "cd src && mv a.py ../out/moved.txt",
+        "cp src/a.py out/copied.txt",
+        "mv src/a.py out/moved.txt",
+        "dd if=src/a.py of=out/dd.txt",
+        "cd . && cat src/a.py",
+    ]
+    for command in allowed:
+        decision = guard.pretool_decision(_bash_payload(command, sub))
+        reason = (
+            decision["hookSpecificOutput"]["permissionDecisionReason"]
+            if decision
+            else None
+        )
+        assert decision is None, (command, reason)
+
+
 def test_background_worker_shared_checkout_still_guarded(env):
     """N1/N2/N3：bgIsolation=none 只关宿主隔离，guard 仍按任务/allowed_paths 拒绝。"""
     root, _contract, sub = env
@@ -1218,3 +1717,217 @@ def test_background_worker_shared_checkout_still_guarded(env):
         _payload("Write", backend, backend / "src" / "main.py")
     )
     assert decision is not None
+
+
+def _write_form_env(env):
+    root, contract, sub = env
+    result = create_task(
+        root,
+        "写形态分类",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**", "out/**"],
+        acceptance=_acceptance(),
+    )
+    start_task(sub, result["task"])
+    (sub / "src").mkdir(parents=True, exist_ok=True)
+    (sub / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (sub / "src" / "b.py").write_text("y = 2\n", encoding="utf-8")
+    (sub / "out").mkdir(parents=True, exist_ok=True)
+    return root, contract, sub
+
+
+def test_guard_read_command_write_forms_denied_fail_closed(env, monkeypatch):
+    """A3/N3（CHG-0034）：sed/awk 与 sort -o/uniq OUT 等危险写形态不做
+    细粒度建模，一律 fail-closed；普通只读过滤器仍可用。"""
+    _root, _contract, sub = _write_form_env(env)
+    monkeypatch.setenv("MF_ROLE", "worker")
+
+    denied = [
+        "sed -i -e 's/x/y/' src/a.py",
+        "sed -i.bak -e 's/x/y/' src/a.py",
+        "sed 's/x/y/' src/a.py",
+        "sed -n '1w out/x.md' src/a.py",
+        "sed -n '1r src/a.py' src/a.py",
+        "sed -f src/script.sed src/a.py",
+        "awk -i inplace '{print}' src/a.py",
+        "awk '{print}' src/a.py",
+        "awk -f src/script.awk src/a.py",
+        "sort -o src/sorted.txt src/a.py",
+        "sort --output=out/sorted.txt src/a.py",
+        "sort --files0-from=src/list.txt",
+        "uniq src/a.py src/uniq.txt",
+    ]
+    for command in denied:
+        decision = guard.pretool_decision(_bash_payload(command, sub))
+        assert decision is not None, command
+        assert (
+            decision["hookSpecificOutput"]["permissionDecisionReason"]
+        ), command
+
+    # 无写形态/无程序文本的读命令仍可用
+    for command in (
+        "cat src/a.py",
+        "head -n 2 src/a.py",
+        "grep x src/a.py",
+        "sort src/a.py",
+        "uniq src/a.py",
+    ):
+        assert guard.pretool_decision(_bash_payload(command, sub)) is None, command
+
+
+def test_guard_readonly_pipeline_validates_non_mf_segments(env, monkeypatch):
+    """R2：只读管道非 mf 段含路径时走正常读授权；写形态/越界段拒绝。"""
+    _root, _contract, sub = _write_form_env(env)
+    monkeypatch.setenv("MF_ROLE", "worker")
+    prefix = "mf context expand src/a.py --reason packet_missing"
+
+    assert (
+        guard.pretool_decision(_bash_payload(f"{prefix} 2>&1 | head -5", sub))
+        is None
+    )
+    assert (
+        guard.pretool_decision(_bash_payload(f"{prefix} | cat src/a.py", sub))
+        is None
+    )
+    denied = [
+        f"{prefix} | cat ..",
+        f"{prefix} | sed -i -e s/a/b/ ../outside.py",
+        f"{prefix} | sort -o ../outside.txt src/a.py",
+        f"{prefix} | awk -i inplace '{{print}}' ../outside.py",
+    ]
+    for command in denied:
+        assert guard.pretool_decision(_bash_payload(command, sub)) is not None, command
+
+
+def test_guard_interpreter_heredoc_denied_fail_closed(env, monkeypatch):
+    """A3/N3（CHG-0034）：解释器 heredoc（含已知/未知 launcher 前缀）不做
+    程序语义建模，正文目标不可证明，一律 fail-closed。"""
+    _root, _contract, sub = _write_form_env(env)
+    monkeypatch.setenv("MF_ROLE", "worker")
+    body = (
+        "from pathlib import Path\n"
+        "Path('src/heredoc-ok.txt').write_text('x')\n"
+    )
+    for prefix in (
+        "",
+        "time -p ",
+        "env -i ",
+        "sudo -u nobody ",
+        "nice -n 5 ",
+        "timeout 5 ",
+        "chrt -r 1 ",
+        "taskset -c 0 ",
+    ):
+        command = f"{prefix}python - <<'PY'\n{body}PY"
+        decision = guard.pretool_decision(_bash_payload(command, sub))
+        assert decision is not None, command
+        reason = decision["hookSpecificOutput"]["permissionDecisionReason"]
+        assert "保守拒绝" in reason, (command, reason)
+
+
+def test_guard_control_program_explicit_read_paths(env, monkeypatch):
+    """R5/R14：ls/tree/diff/cmp/find 的绝对/父目录路径按读授权校验；
+    交付库内相对目录保持旧行为；find 删除/执行/写文件动作 fail-closed。"""
+    _root, _contract, sub = _write_form_env(env)
+    monkeypatch.setenv("MF_ROLE", "worker")
+    assert guard.pretool_decision(_bash_payload("ls src", sub)) is None
+    assert guard.pretool_decision(_bash_payload("ls tests/", sub)) is None
+    assert (
+        guard.pretool_decision(_bash_payload("diff src/a.py src/b.py", sub)) is None
+    )
+    assert (
+        guard.pretool_decision(_bash_payload("find src -name x", sub)) is None
+    )
+    denied = [
+        f"ls {sub}",
+        "diff ../backend/a.py src/a.py",
+        "cmp ../backend/a.py src/a.py",
+        "tree ../backend",
+        "find .. -name x",
+        "find .. -delete",
+        "find src -name a.py -delete",
+        "find src -name x -exec rm {} ;",
+        "find src -name x -execdir rm {} ;",
+        "find src -name x -ok rm {} ;",
+        "find src -fprint ../outside.txt",
+        "find src -fprint0 ../outside0.txt",
+        "find src -fprintf ../outside.txt '%p'",
+    ]
+    for command in denied:
+        decision = guard.pretool_decision(_bash_payload(command, sub))
+        assert decision is not None, command
+    # R14：find 危险动作按“无法安全解析”直接拒绝（不再静默放行）。
+    for command in (
+        "find .. -delete",
+        "find src -name x -exec rm {} ;",
+        "find src -fprint ../outside.txt",
+    ):
+        decision = guard.pretool_decision(_bash_payload(command, sub))
+        assert decision is not None, command
+        reason = decision["hookSpecificOutput"]["permissionDecisionReason"]
+        assert "保守拒绝" in reason, (command, reason)
+
+
+def test_guard_session_env_removal_for_bug_viewer_denied(env, monkeypatch):
+    """R7：env -u/-i/变量覆盖移除会话标识后执行 mf bug verify/close → deny。"""
+    _root, _contract, sub = _write_form_env(env)
+    monkeypatch.setenv("MF_ROLE", "worker")
+    denied = [
+        "env -u CLAUDE_CODE_SESSION_ID mf bug verify BUG-9999 --by reviewer-other",
+        "env -i mf bug close BUG-9999 --verification x",
+        "CLAUDE_CODE_SESSION_ID=other mf bug verify BUG-9999 --by reviewer-other",
+        "env --unset=CLAUDE_CODE_SESSION_ID mf bug verify BUG-9999 --by other",
+    ]
+    for command in denied:
+        decision = guard.pretool_decision(_bash_payload(command, sub))
+        assert decision is not None, command
+        assert "会话标识" in decision["hookSpecificOutput"]["permissionDecisionReason"]
+    # 未移除会话标识的普通 mf bug 命令不在 guard 层误伤（CLI 侧 fail-closed）。
+    assert (
+        guard.pretool_decision(
+            _bash_payload("mf bug verify BUG-9999 --by reviewer-other", sub)
+        )
+        is None
+    )
+    # 显式 --viewer-session 是合法通道：即使 env 被清理也由 CLI 记 ledger。
+    assert (
+        guard.pretool_decision(
+            _bash_payload(
+                "env -i mf bug verify BUG-9999 --by reviewer-other"
+                " --viewer-session viewer-session",
+                sub,
+            )
+        )
+        is None
+    )
+
+
+def test_guard_read_option_value_files_denied_fail_closed(env, monkeypatch):
+    """A3/N3（CHG-0034）：读命令的选项值文件输入（-f/--file/--files0-from）
+    不做细粒度文件授权建模，一律 fail-closed，避免新增越权读通道。"""
+    _root, _contract, sub = _write_form_env(env)
+    monkeypatch.setenv("MF_ROLE", "worker")
+    (sub / "src" / "patterns.txt").write_text("x\n", encoding="utf-8")
+    (sub / "src" / "list.txt").write_text("src/a.py\n", encoding="utf-8")
+    denied = [
+        "grep -f src/patterns.txt src/a.py",
+        "grep --file src/patterns.txt src/a.py",
+        "grep --file=src/patterns.txt src/a.py",
+        "grep -fsrc/patterns.txt src/a.py",
+        "grep -vf src/patterns.txt src/a.py",
+        "grep --exclude-from=src/patterns.txt x src/a.py",
+        "rg -f src/patterns.txt src/a.py",
+        "rg --ignore-file=src/patterns.txt x src/a.py",
+        "rg --pre='cat' x src/a.py",
+        "sort --files0-from=src/list.txt",
+        "sort --files0-from src/list.txt",
+        "sort -ro src/sorted.txt src/a.py",
+        "mf context expand src/a.py --reason packet_missing | "
+        "grep -f src/patterns.txt",
+    ]
+    for command in denied:
+        decision = guard.pretool_decision(_bash_payload(command, sub))
+        assert decision is not None, command
+        reason = decision["hookSpecificOutput"]["permissionDecisionReason"]
+        assert reason, command

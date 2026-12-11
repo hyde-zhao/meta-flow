@@ -1,5 +1,57 @@
 # Changelog
 
+## 1.3.5 — 2026-12-11
+
+R3 P4 维护发布（REQ-0030/0031/0032；跳过 1.3.4，用户 2026-12-10 决定；
+Tier A+B）。完整内容见 [RELEASE-NOTES](RELEASE-NOTES.md)。
+
+### Added
+
+- MFP 生命周期（0030/0053/0064/0014/0013-B2）：生产 `MFP-<project_id>-<seq>`
+  ID 与 `~/.meta-flow/improvements/drafts|inbox/<project_id>/` 路径；导入冲突
+  默认拒绝 + `--renumber`（original_id/source_project，不覆盖）；消费/去重
+  `(project_id, mfp_id)`；`mf improve cleanup` 与 `mf dev improve reconcile`
+  （默认 dry-run，`--apply` 需授权 + ledger）；ledger `mfp.moved`；archive
+  index 由 lifecycle 派生。
+- state 投影（quant 0029）：rejected 不进入 `rework_tasks`/`next_action`；
+  `stale_rework_tasks`；`mf state show` 投影一致性检查；`mf state rebuild`。
+- 归档 VR/doctor（0021-C/0081）：VR ID 扫描 archive；doctor P1–P6；归档
+  legacy layer warning；`mf verify migrate-archive`（dry-run/apply，备份 +
+  ledger）。
+- 评审/验证读取链与 guard（0129/0131/0128/0045 + 本地 0005/0006/0007）：
+  review 继承目标 must_read 只读范围与 READ-LOG；`--review-packet` 索引；
+  verify `verify_scope` 与 `mf task check <id> -- <验收命令>`；guard 读/写
+  实参分类与 expand/验收命令放行；bug viewer 按 fix_session/唯一 identity。
+- maintainer-standalone（0133）：已接入项目根只追加 maintainer agent（根默认
+  agent 仍 manager）并提示 standalone 命令；未接入项目保持自动落位；文档见
+  `docs/USER-MANUAL-1.3.5-UPDATES.md`。
+- F1 生产 `project_id` 按注册身份解析（install.yaml / workspace registry），
+  不再由 contract 目录名推导（BUG-0036，blocker；T087 修复、T088 V1b 非修复者
+  复验 verified，含 quant-lab-r2 UAT）。
+
+### Changed
+
+- rejected 任务：worker `mf task rework` fail-closed；manager
+  `mf task rework <id> --manager-decision --reason <原因>` 显式恢复。
+- 生产 MFP new/submit 路径与 ID 命名空间变化；旧 drafts/inbox 只读兼容。
+- 归档 VR legacy 仅 archive 宽松、活动仍严格、默认不改写。
+- guard 按 CHG-0034 最小门卫口径（不防第三方/不完备）；R17 `cd`/`pushd` 目标
+  与切换后裸文件名/裸源纳入读授权校验；R16 `+` 前缀 shell 选项为已接受残余
+  （wontfix → R4/1.3.6，接受人 user+manager，BUG-0034）。
+
+### 未交付 / 已知问题（不声称完成）
+
+- T057 B-push 与 MFP-quant-lab-0023（quant B-push）延后；`mf improve push`
+  仍不可用，推送走全局 inbox + meta-flow maintainer 归档。
+- 归档 VR legacy warning（按设计；可用 migrate-archive 显式迁移）。
+- R16 `+` 前缀 shell 选项残余：相对 1.3.3 的新增越权读/写/执行通道，用户
+  2026-12-10 接受（user+manager），目标 R4/1.3.6，BUG-0034 跟踪。
+- BUG-0035（open，major，既有观察）：guard launcher chdir（`env -C/--chdir`、
+  `sudo -D/--chdir`）不更新读 base，裸文件名校验缺口（R17 同类未覆盖）；
+  相对 1.3.3 为既有读通道，1.3.5 未修复（无 fix_task）。
+- UAT/验证口径：V1 首轮 NEEDS_REWORK（BUG-0036）已由 T087/T088 修复并以
+  V1b PASS（含 quant-lab-r2 UAT）；UAT 最终门由发布门确认。
+
 ## 1.3.3 — 2026-12-10
 
 R3 P4 维护发布（REQ-0032：watch 终态、生产 maintainer 与任务链；用户 D1-3/D1-4
