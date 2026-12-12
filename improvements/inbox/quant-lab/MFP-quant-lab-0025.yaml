@@ -1,0 +1,67 @@
+id: MFP-quant-lab-0025
+title: recorded/direct merge 任务的 submit 门禁未豁免 merge 引入路径，allowed_paths 校验与 merge 语义冲突
+status: submitted
+priority: should
+category: feature
+classification: change
+source:
+  project: quant-lab
+  role: manager
+  created_by: manager
+  created_at: '2026-12-08T15:12:00.000000+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: manager
+problem: '`mf task submit` 以 base_commit..HEAD diff 校验 allowed_paths，未区分 merge commit
+  的 第二父/merge 引入路径。记录型/直合 merge 任务（如 R1→R3 周回灌）必然把 r1 的 evidence/代码路径带入 HEAD diff，worker
+  无法在任务卡预先穷举；结果是 merge 与测试已完成 但 submit 被门禁拒绝，只能 BLOCKED 后由 manager reject+扩路径+重派，流程冗余且存在绕过风险。'
+context:
+  scenario: 生产项目 quant-lab 的 R3-P3-T032（resource）与 R3-P3-T034（exec）执行 R1 `origin/r1`
+    → `main` recorded/direct merge（MR-2026-12-08）。任务 allowed_paths 仅 `evidence/R3/**`。
+  reproduction:
+  - '任务卡 allowed_paths: [evidence/R3/**]；worker 执行 git merge --no-ff origin/r1，merge
+    commit 引入 evidence/C00/* 等 r1 路径。'
+  - worker 运行 mf task submit → 拒绝：evidence/C00/C00-S3-T05.md 等 outside allowed_paths。
+  - 冲突处置还需 docs/design/S1-design-*.md（modify/delete）在 allowed_paths 内，否则 git rm 被
+    PreToolUse guard 拒绝。
+  expected: merge 任务的 submit 校验应识别 merge commit 的第二父变更，或提供显式 merge 声明/ native `mf
+    task merge`，使已审阅的 r1 tip 不再逐路径要求 allowed_paths； 冲突解决路径可在任务卡声明。
+  actual: submit 直接按 diff 路径集合拒绝；worker 写 BLOCKED，manager 需 reject/扩展 allowed_paths/重派
+    re-submit；resource 与 exec 各发生一次。
+  evidence:
+  - roadmap/R3/phases/P3/tasks/T032/handoff.md（提交门禁拒绝详情：evidence/C00 六文件）
+  - roadmap/R3/phases/P3/tasks/T034/dev-record.md（allowed_paths/guard 尝试记录）
+  - MR-2026-12-08 merge commits：80a6422（resource）、2f208c2（exec）
+  - verification/FORWARD-PORT.yaml MR-2026-12-08
+  affected:
+  - meta_flow task submit / allowed_paths 校验
+  - meta_flow task create/start（merge 类任务声明）
+  - 生产项目每周 r1→main 回灌流程（WEEKLY-MERGE）
+  - worker 提交门禁与 manager 裁决流程
+acceptance:
+- 'A1: merge 任务 submit 时，第二父引入的路径不因 allowed_paths 被拒绝；可通过显式标记（如 scope=merge / merge_parent）或
+  native 命令实现。'
+- 'A2: 非 merge 任务的 allowed_paths 仍 fail-closed，不得放宽普通任务边界。'
+- 'A3: 冲突解决路径可在任务卡声明并被 guard/提交校验识别。'
+- 'A4: 单测覆盖 merge commit（第二父）与非 merge 提交两种路径；记录拒绝原因可审计。'
+testing_plan: 新增 task submit 单测：构造 merge commit（第二父引入 allowed_paths 外文件）应 PASS； 普通
+  commit 引入同样文件应 FAIL。集成验证用 T032/T034 场景（allowed_paths=evidence/R3/**， merge origin/r1）不应再
+  BLOCKED；保留 --strict-paths 回退开关。
+rollback: 新行为加开关/版本条件；默认开启后如误放行可回退到旧 diff 校验；不改变已提交 merge commit。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+lifecycle:
+  dedupe_key: quant-lab:MFP-quant-lab-0025
+  lifecycle_status: submitted
+submitted_at: '2026-12-12T06:01:39.791889+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-lab/MFP-quant-lab-0025.yaml
+digest: sha256:422a223358275f09844041632e14fb455aa39c0d33ce40e28e24aaa8a37c9fd6
