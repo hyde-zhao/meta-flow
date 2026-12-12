@@ -1,0 +1,94 @@
+id: MFP-ptm-team-0087
+title: mf improve cleanup 批量 move-to-drafts 目标编号不递增导致 MFP 覆盖丢失
+status: submitted
+priority: high
+category: feature
+classification: undecided
+source:
+  project: ptm-team
+  role: manager
+  created_by: manager
+  created_at: '2026-12-12T05:00:49.460928+00:00'
+  mf_version: 1.3.5
+  platform: linux
+  agent: manager
+  project_id: ptm-team
+problem: '`mf improve cleanup --apply --move-to-drafts` 在批量迁移多个非空 MFP 时，
+
+  目标编号只在 dry-run 阶段一次性计算：`_next_project_id()` 扫描 drafts 目录取
+
+  max+1，但此时源文件尚未移动、目录未变，所有 entry 得到同一个目标 ID
+
+  （实测 22 个包全部 target=MFP-ptm-team-0065.yaml）。apply 阶段写目标前不做
+
+  「目标已存在」复检或重新编号，`_dump()` 逐个覆盖同一文件，最后一个包胜出，
+
+  其余 21 个非空包内容丢失；源文件已被 `path.unlink()` 删除。随后
+
+  `_ledger_move()` 仍为每个包记录 cleanup 事件，ledger 的 target 与实际文件
+
+  内容不一致（如 MFP-0027→0065 被 MFP-0028 内容覆盖）。
+
+  '
+context:
+  scenario: 2026-12-12 meta-flow 1.3.5 升级后，按项目治理清理生产 contract ptm-contract/improvements/
+    下 29 个历史误创建 MFP（7 个空骨架 + 22 个非空包）， 期望空骨架删除、非空包逐个迁移到 ~/.meta-flow/improvements/drafts/ptm-team/。
+  reproduction:
+  - 在 production contract 的 improvements/ 放置 2 个以上 misplaced 非空 MFP （id 为 MFP-0001
+    形式，source.project=项目 id）
+  - 运行 mf improve cleanup --project-dir <contract> --apply --move-to-drafts --discard-empty
+    --authorized-by user --reason test
+  - 观察所有 move-to-drafts 的 target 相同；drafts 目录只出现一个目标文件， 其余源文件已删除且内容丢失
+  - 检查 contract/state/ledger.ndjson 中 cleanup 事件的 target 与 drafts 实际 文件内容不一致
+  expected: 每个非空包分配到唯一且递增的 MFP-<project>-NNNN；apply 写前复检目标， 已存在且内容不同时按 N2/N7 冲突处理或重新分配，不得覆盖；ledger
+    每条事件的 target 与最终文件一一对应，失败不部分写入。
+  actual: dry-run 预计算的 target 全部相同；apply 无复检直接覆盖；21 个包丢失， 仅最后一个（MFP-0028）保留在 0065；ledger
+    记录 22 条但实际文件不匹配。
+  evidence:
+  - 运行输出：多个 applied move-to-drafts target=/home/hyde/.meta-flow/improvements/drafts/ptm-team/MFP-ptm-team-0065.yaml
+  - drafts 目录仅 MFP-ptm-team-0065.yaml 含 MFP-0028 内容（original_id=MFP-0028）
+  - 丢失内容已由 git HEAD 与全局 inbox 副本人工恢复为 0066-0086（21 个）
+  - improve.py:1948-2023（dry-run 预计算 target）、2033-2080（apply 无复检）
+  affected:
+  - meta_flow/improve.py cleanup_improvements
+  - mf improve cleanup CLI 批量 move-to-drafts 场景
+acceptance:
+- id: A1
+  method: test
+  expect: 自动化用例构造 3 个 misplaced 非空 MFP + 已存在 drafts 文件，apply 后 生成 3 个不同目标文件，内容与原 MFP
+    一 一对应且 id 唯一递增
+- id: A2
+  method: test
+  expect: 负向：目标文件已存在且内容不同时返回 conflict 并保留源文件（不覆盖、 不部分写入）；ledger 无对应 applied 事件
+- id: A3
+  method: test
+  expect: apply 完成后 ledger 每条 cleanup 事件的 target 与 drafts 文件内容 匹配（original_id/id 校验），dry-run
+    计划与 apply 结果一致
+- id: A4
+  method: artifact
+  expect: 修复说明记录到版本 release notes/MFP resolution；受影响的生产项目 批量迁移场景可重跑且幂等
+testing_plan: 'pytest：单测直接调用 cleanup_improvements（或 CLI 子进程）构造批量场景；
+
+  断言目标文件数量、id 唯一性、内容 digest 与源一致、冲突时源文件保留；
+
+  回归 dry-run → apply 一致性与 ledger 事件校验。
+
+  '
+rollback: 不涉及状态迁移；修复后对历史错误 ledger 事件仅在 MFP resolution 中说明， 不回写 ledger。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+lifecycle:
+  dedupe_key: ptm-team:MFP-ptm-team-0087
+  lifecycle_status: submitted
+submitted_at: '2026-12-12T05:01:18.438568+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0087.yaml
+digest: sha256:d77c22070d9662db3c09672ea04ef93b0e3b9fbea5fd418988689e29c126216b

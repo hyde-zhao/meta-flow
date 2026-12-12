@@ -1,0 +1,100 @@
+id: MFP-ptm-team-0019
+title: 任务粒度与评审卡治理缺口：多目标微修复包、超大卡与一卡一评的评审膨胀
+status: submitted
+priority: should
+category: feature
+classification: change
+source:
+  project: ptm-team
+  role: maintainer
+  created_by: user
+  created_at: '2026-12-03T09:30:00+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: maintainer
+problem: "R0-P4 的任务粒度总体合格，但存在以下可改进项：\n\n1. 多目标微修复包：T041 一张卡打包 5 个互不相关 UI 修复\n   （禅道链接、品牌文字、半屏布局/对比度、提交按钮对比度、来源去重）。\n\
+  \   任一子项返工导致整卡重开，随后又补了 T043「源码级复审」。\n   微修复包没有逐项验收，无法定位失败子项。\n\n2. 超大卡：\n   - T081：10\
+  \ 条验收，覆盖版本、RELEASE-NOTES、USER-MANUAL、废弃拓扑标记、\n     dsh/package.json、README、已知问题等；实测约\
+  \ 20h，但 effort 标 S，字段矛盾。\n   - T093：L 级、5vu/20h、6 条验收，跨前端合并与旧布局删除，接近单卡上限。\n   （T088\
+  \ 为用户已确认的 D1 决策例外，不作为本 MFP 的缺陷主张；仅在粒度模板中\n   作为「用户要求的例外」参考。）\n\n3. 评审卡膨胀与配比失当：\n\
+  \   - 63 张交付卡对应 43 张 review 卡（约 1:0.68），任务总数的 40% 是评审卡；\n     多数 review 卡为 S 级、验收模板仅\
+  \ 77 字「结论完整」，却在评审 M/L 实现卡。\n   - 同一实现卡出现双评审：T042 与 T043 均评审 T041，未说明分层范围与必要性。\n\
+  \   - T093（L 级）只配 S 级评审 T094，评审工作量估计与实现风险不匹配。\n   - review 卡 acceptance 模板化，缺少「范围/证据/必须整改项」等最低维度。\n\
+  \n4. 评审交付物命名不统一（与 MFP-ptm-team-0018 的 review 模板问题关联）：\n   39 张 review 卡无 handoff.md/dev-record.md，实际结论在\
+  \ review.md /\n   review-handoff.md；任务卡 handoff: required 与实际交付物不一致。\n"
+context:
+  scenario: '用户 2026-12-03 要求分析 R0-P4 任务分配粒度。分析发现交付卡总体按功能/BUG/
+
+    工作包切片（合理），但 T041/T081/T093 存在粒度过大或多目标混合；评审卡按
+
+    实现卡 1:1 自动生成，导致 43 张评审卡与模板化验收，存在评审成本与风险不匹配。
+
+    用户要求将除 T088 外的问题记录为 MFP。
+
+    '
+  reproduction:
+  - 查看 T041/TASK.yaml：单卡 5 项 UI 修复，acceptance 含多项独立结论。
+  - 查看 T081/TASK.yaml：acceptance A1–A10；effort=S；created→accepted 约 20.2h。
+  - 查看 T093/TASK.yaml：effort=L、5vu/20h、acceptance A1–A6；T094 为 S 级 review。
+  - 统计 kind：implement 34 + fix 11 + document 8 + design 5 + verify 5 = 63 张交付卡； review
+    43 张；多数 review acceptance 仅 77 字。
+  - 查看 T042/T043：同一实现卡 T041 的两张 review 卡。
+  expected: "- `mf task create` 对以下情况给出拆分提示：验收项 >5、allowed_paths >8、\n  跨多个工作包/主题、effort=L\
+    \ 且验收覆盖多个交付物；PLAN 固化单卡上限。\n- review 卡按实现风险分级生成：L 级实现配 M/L 级独立评审；S 级低风险实现允许\n \
+    \ 按 wave 批次或抽样评审；同一实现卡默认只生成一张 review 卡，二次评审需写明\n  范围差异与理由。\n- review 卡 acceptance\
+    \ 至少包含：评审范围、证据要求、结论枚举、必须整改项格式。\n- review 卡交付物命名统一（review.md/review-handoff.md\
+    \ 与 handoff 字段语义一致）。\n- 微修复包（如 T041）要么拆成可独立验收的子卡，要么在单卡内逐项验收并允许\n  子项级返工，不整卡重开。\n"
+  actual: '当前 task create 不检查验收项数、allowed_paths 数量、跨主题或 effort 与验收范围
+
+    的匹配；中高风险自动生成的 review 卡按 1:1 模板生成，不区分实现风险；review
+
+    acceptance 默认模板化；同一实现卡可无理由创建多张 review 卡（T042/T043）。
+
+    '
+  evidence:
+  - roadmap/R0/phases/P4/tasks/T041/TASK.yaml（5 项 UI 修复打包）
+  - roadmap/R0/phases/P4/tasks/T043/TASK.yaml（T041 的第二张评审卡）
+  - roadmap/R0/phases/P4/tasks/T081/TASK.yaml（A1–A10，effort=S，实测约 20.2h）
+  - roadmap/R0/phases/P4/tasks/T093/TASK.yaml、T094/TASK.yaml（L 实现配 S 评审）
+  - roadmap/R0/phases/P4/tasks/T004–T096 的 review 卡：多数 77 字模板验收
+  - 统计：63 张交付卡、43 张 review 卡；review 卡 acceptance 普遍为单条 R1
+  affected:
+  - mf task create / review 自动生成逻辑
+  - manager 提示词/skill、templates/TASK*.md、templates/REVIEW*.md
+  - P4/P5 任务拆分与评审排期
+acceptance:
+- id: A1
+  text: task create 对验收项 >5、allowed_paths >8、跨工作包/多主题、effort=L 多交付物等给出拆分提示，并有 PLAN
+    单卡上限规则。
+- id: A2
+  text: review 卡按实现风险分级生成；L 实现配 M/L 评审；低风险 S 实现支持批次/抽样评审；同一实现卡默认单 review，二次评审需写明范围差异。
+- id: A3
+  text: review 卡 acceptance 模板包含范围、证据、结论枚举、必须整改项；不再使用 77 字空模板。
+- id: A4
+  text: 微修复包支持逐项验收与子项级返工，或创建时提示拆分为可独立验收子卡。
+- id: A5
+  text: 回归用例覆盖 T041 类多目标卡、T081 类 10 验收大卡、T042/T043 双评审、L 实现配 S 评审与 review 模板空验收。
+testing_plan: '构造多目标卡（5 个独立修复）、10 验收大卡、L 实现 + S 评审、同一实现双 review、
+
+  review acceptance 仅模板文本等夹具，执行 task create / review 自动生成 / validate，
+
+  断言拆分提示、评审规模分级、单 review 默认与模板最低维度；对 P4 任务池只读扫描，
+
+  确认能报告 T041/T081/T093/T042/T043 等模式。
+
+  '
+rollback: 新增提示默认告警不阻断；可配置关闭分级评审；不重写既有任务卡。
+privacy:
+  sanitized: true
+  removed: []
+source_record: 用户 2026-12-03 对话要求记录；验收标准由 maintainer 依据用户指示代拟，待提出者确认。
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-12-11T01:13:21.661989+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0019.yaml
+digest: sha256:42d3dbe205a56efe19de20274a023495aacc9b922eba2eb4bd541335f81f76a0

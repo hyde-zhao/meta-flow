@@ -1,0 +1,81 @@
+id: MFP-ptm-team-0062
+title: 验证证据大小上限与超限归档：evidence 不得大于 xxM，超限应归档/降级而非阻塞推送
+status: submitted
+priority: must
+category: bug
+classification: bug
+source:
+  project: ptm-team
+  role: manager
+  created_by: manager
+  created_at: '2026-12-11T01:15:00+00:00'
+  mf_version: 1.3.3
+  platform: linux
+  agent: manager
+problem: meta-flow 的验证证据（task evidence）没有大小上限校验，也没有超限处置流程。 worker 可以把任意大的 `evidence/diff.patch`、全量日志、截图提交到
+  contract； 这些文件进入 Git 历史后，GitHub 100MB 单文件限制会拒绝整条分支推送，且无法通过 删除当前文件解决（历史 blob 仍在）。ptm-team
+  已第二次遇到：T144 196MB、T147 102MB、 T170 89MB、T172 171MB、T185 799MB、T216 1.2GB、T218 历史
+  1.2GB，导致 contract push 被 GitHub pre-receive 拒绝，最后只能用 `git filter-repo` 重写历史。 MFP-ptm-team-0018
+  已覆盖“diff.patch 非空/提交截断”，但**不覆盖大小上限与超限归档**， 两者验收范围不同，故单独立包。
+context:
+  scenario: worker 在 `fix-verify` / `implement-review` 任务中生成大 diff 或全量测试日志， 写入任务 bundle
+    的 `evidence/`；manager 提交/验收时未检查文件大小；contract 提交 并推送 GitHub 时被 100MB 限制拒绝；历史清理需要
+    filter-repo + force-push， 影响所有克隆。
+  reproduction:
+  - 在任务 evidence 写入 >100MB 的 diff.patch 或日志。
+  - '`mf task submit` / `mf task accept` 通过，无大小告警/阻断。'
+  - 提交到 contract 并 `git push` 到 GitHub；pre-receive 以 100MB 上限拒绝。
+  - 删除当前文件后重试仍失败（历史 blob 仍在），只能 filter-repo/LFS。
+  expected: "meta-flow 应在证据落盘/提交/验收/发布四个环节做大小治理： 1) 项目可配 `evidence.max_file_size_mb`（建议默认\
+    \ 10MB）与硬上限\n   `evidence.hard_limit_mb`（建议默认 50MB；GitHub 场景建议 50MB 以下）；\n2) `mf\
+    \ task submit` / `mf task accept` 对 evidence 文件做大小校验：超过硬上限\n   fail-closed；超过软上限提示归档或要求用户显式批准；\n\
+    3) 提供 `mf evidence archive <task> <file>`：把超限原始文件移动到 Git 外\n   （`~/.meta-flow/evidence-archive/<project_id>/<task_id>/`），写\
+    \ manifest\n   （size/sha256/original path/archived_at），任务 bundle 只保留摘要/路径/sha256；\n\
+    4) `mf release check` / `mf doctor` 扫描 Git 跟踪文件，发现 >硬上限时失败并给出\n   归档/filter-repo/LFS\
+    \ 指引；\n5) `mf install` / `mf workspace add-project` 为 contract 安装 pre-commit 或\n\
+    \   pre-push 大小守卫（或生成可执行脚本），避免大文件再次进入历史；\n6) 不得静默截断证据或伪造 sha256；归档后仍可从 manifest\
+    \ 追溯原始证据位置。"
+  actual: T144/T147/T170/T172/T185/T216/T218 的大 evidence 已进入 contract 历史； GitHub push
+    被拒绝；2026-12-11 经用户批准使用 `git filter-repo --strip-blobs-bigger-than 50M` 重写历史并 force-with-lease
+    推送。 大文件已归档到 `/home/hyde/ptm-contract-large-evidence-20261211/`，`.git` 从 1.3GB
+    降至 89MB；但 meta-flow 本身仍未提供大小校验/归档命令/发布检查/安装守卫。
+  evidence:
+  - ptm-contract 远程 pre-receive 错误（T144 195.99MB、T172 170.67MB、T185 798.35MB、T216
+    1201.95MB、T218 1203.21MB）
+  - '`git ls-files` 大小清单：T147 102MB、T170 89MB'
+  - 2026-12-11 filter-repo 清理记录（contract `policies/GIT-REMOTE-POLICY.md` §6.2/§9）
+  - 备份 `/home/hyde/ptm-contract-backup-20261211/git-dir`
+  - 大文件归档 `/home/hyde/ptm-contract-large-evidence-20261211/`
+  affected:
+  - meta-flow 任务证据校验（submit/accept）
+  - '`mf release check` / `mf doctor`'
+  - '`mf install` / `mf workspace add-project` 的 guard/hook'
+  - contract 大文件与 evidence 归档流程
+acceptance:
+- 项目配置支持 evidence.max_file_size_mb（默认 10）与 evidence.hard_limit_mb（默认 50）；无配置时使用默认值。
+- '`mf task submit` 与 `mf task accept` 校验 evidence 文件大小：超过硬上限 fail-closed；软上限提示归档/显式批准；错误信息列出文件、大小、阈值与处理命令。'
+- 提供 `mf evidence archive <task> <file>`：移动到 Git 外归档目录，写 manifest（size/sha256/original
+  path/archived_at），任务 bundle 保留路径/sha256/摘要；归档后证据可追溯。
+- '`mf release check` 与 `mf doctor` 检测 Git 跟踪文件超过硬上限，失败并给出归档/filter-repo/LFS 指引；不静默通过。'
+- '`mf install` / `mf workspace add-project` 为 contract 安装/生成 pre-commit 或 pre-push
+  大小守卫；守卫阈值与项目配置一致。'
+- 测试：大小边界（等于/超过软/硬上限）、archive 命令、release/doctor 检测、guard 拒绝大文件、归档后任务可继续；文档与回归测试齐全。
+testing_plan: L1：大小校验纯函数/CLI、archive manifest、sha256；L2：submit/accept/release check/doctor/
+  install guard 集成；L3：真实任务 evidence 超限→归档→提交→发布检查；负向：伪造 sha256、 静默截断、归档后丢失 manifest、guard
+  未安装。回归 MFP-0018 的非空/截断测试。
+rollback: 回退大小校验/archive/guard 为 opt-in；保留默认 10/50MB 配置项与归档目录，不影响既有任务 状态机；已归档文件可通过
+  manifest 恢复。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-12-11T01:14:40.907002+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0062.yaml
+digest: sha256:10c7334b7a61dab140d1d0f21823c58716a9a2a03a639f52ba33a20767079166

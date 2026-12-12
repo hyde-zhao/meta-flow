@@ -1,0 +1,66 @@
+id: MFP-ptm-team-0057
+title: 任务生命周期：blocked 恢复与 rework_scope 结构化回流
+status: submitted
+priority: should
+category: feature
+classification: undecided
+source:
+  project: ptm-team
+  role: manager
+  created_by: manager
+  created_at: '2026-12-10T05:45:45.062454+00:00'
+  mf_version: 1.3.3
+  platform: linux
+  agent: manager
+problem: blocked 任务当前是终态：不能 release/rework/accept，只能 reject + 创建新卡承接。本次 T224/T231/T235/T237/T239/T241/T255/T259
+  等多次因范围、基线或构建产物问题 blocked，产生新卡、新会话与重复上下文读取；T235 的 review NEEDS_REWORK 声明整改项在原 scope
+  内，但 TASK.yaml 记录 rework.scope=null、requires=[]，rework_scope 解析未触发自动回流，manager 只能
+  reject 并由新卡承接返工。
+context:
+  scenario: worker 在实现/自验完成后因 allowed_paths、基线合并、构建产物或评审返工范围问题被置 blocked；manager 需要保留任务链继续返工，而不是新建卡。
+  reproduction:
+  - '查看 T235/TASK.yaml 的 rework 段：scope=null、requires=[]，reason 为「整改项未声明全部在原 acceptance/scope
+    内（rework_scope: in-scope）」。'
+  - 查看 T231/T255/T259/handoff.md：blocked 后均为 reject + 新卡承接。
+  - 尝试 mf task release/rework/accept blocked 任务，均被状态机拒绝。
+  expected:
+  - 提供 manager 裁决命令：blocked 任务可扩 allowed_paths、重新提交或回到 ready/rework，保留原任务 id、证据与 ledger。
+  - rework_scope/rework_summary 使用结构化 YAML 解析（scope/requires/items）；缺失或格式错误时明确提示并阻断，不静默跳过自动回流。
+  - worker 仍不能自行恢复 blocked；所有恢复动作记录 actor/原因。
+  actual: blocked 只能 reject；rework_scope 文本解析脆弱，T235 未自动回流；新卡承接造成重复任务包与文件读取。
+  evidence:
+  - roadmap/R0/phases/P4/tasks/T235/TASK.yaml（rework.scope=null 与 rejection_reason）
+  - roadmap/R0/phases/P4/tasks/T231/handoff.md、T255/handoff.md、T259/handoff.md（blocked
+    原文）
+  - roadmap/R0/phases/P4/tasks/T224、T237、T239、T241 的 blocked/reject 记录
+  affected:
+  - mf task release/rework/accept 状态机
+  - blocked 任务裁决流程
+  - review-handoff rework_scope/rework_summary 解析
+  - manager/worker 提示词
+acceptance:
+- id: A1
+  text: 提供 manager 裁决命令：blocked 任务可扩 allowed_paths、重新提交或回到 ready/rework，保留任务 id、证据与
+    ledger。
+- id: A2
+  text: rework_scope/rework_summary 按结构化字段解析；缺失/格式错误时明确提示并阻断，不静默跳过自动回流。
+- id: A3
+  text: worker 仍不能自行恢复 blocked；所有恢复动作记录 actor/原因；回归覆盖 blocked 恢复与 rework 自动回流。
+testing_plan: 构造 blocked 任务、错误 rework_scope、合法 rework_scope 三类夹具；执行 manager 恢复命令与
+  review accept；断言任务状态、ledger、自动回流与非法恢复拒绝。
+rollback: 恢复命令仅 manager 可用且记录 ledger；不追溯修改既有任务/证据；默认保持 fail-closed。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+imported_from: /home/hyde/.meta-flow/improvements/drafts/ptm-team/MFP-ptm-team-0057.yaml
+submitted_at: '2026-12-10T05:59:50.278441+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0057.yaml
+digest: sha256:c1f3ed3034c23d3edc038038ce315a6c928e5be7493734cc95b855545fd07e83

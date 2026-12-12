@@ -1,0 +1,66 @@
+id: MFP-ptm-team-0029
+title: review/批次评审 start 要求目标 submitted，与 _check_dependencies 允许 accepted 不一致，目标验收后无法评审
+status: submitted
+priority: should
+category: bug
+classification: meta-flow
+source:
+  project: ptm-team
+  role: manager
+  created_by: manager
+  created_at: '2026-12-04T07:42:43.787371+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: manager
+problem: |
+  `mf task start` 对 kind=review 的任务要求 `reviews` 目标处于 submitted
+  （task.py 1577-1580），但同一工具的 `_check_dependencies` 对 review 依赖允许
+  submitted|accepted（task.py 1372-1374）。当被评审任务在评审卡启动前已被 manager
+  验收（accepted），评审任务无法启动，无法合法写 review bundle，批次/实现评审被卡住。
+context:
+  scenario: |
+    0.0.6 批次实现评审 T139（review_scope=T128/T129/T133/T134/T136/T137）创建时
+    依赖 T137；六张目标卡在评审启动前均已被各线 manager 验收 accepted。
+  reproduction:
+  - 'T139 TASK.yaml: kind=review, reviews=R0-P4-T128（accepted）'
+  - 'worker 执行 mf task start R0-P4-T139'
+  - '报错：被评审任务 R0-P4-T128 尚未 submitted'
+  - 'mf task review dispatch 同样以目标非 submitted 拒绝'
+  expected: |
+    start 门禁与 _check_dependencies 一致：review 任务的 reviews 目标为
+    submitted 或 accepted 时均可启动；accepted 目标应允许评审（批次评审/复审），
+    或提供显式 batch/verify 评审类型承载已验收任务的批次结论。
+  actual: |
+    目标 accepted 时 start 直接拒绝；批次评审卡无法进入 in_progress，
+    worker 只能 BLOCKED 交接。项目临时将 T139 改为 kind=verify 规避。
+  evidence:
+  - ptm-contract/roadmap/R0/phases/P4/tasks/T139/ 的 BLOCKED 结论与会话日志
+  - meta_flow/task.py:1577-1580（start 要求 submitted）
+  - meta_flow/task.py:1372-1374（依赖检查允许 submitted|accepted）
+  affected:
+  - mf task start（review 任务）
+  - mf task review dispatch
+  - 批次实现评审/复审流程
+  - 发布门禁（评审卡未 PASS 无法发布）
+acceptance:
+  - 规则对齐：review 目标 accepted 时 start 允许（含独立性校验）
+  - 负向：目标 ready/draft/blocked 仍拒绝
+  - 单测覆盖 review target submitted/accepted/其他三态
+  - 文档说明批次评审与 accepted 目标的适用场景
+testing_plan: |
+  新增/更新 task start 单测：review 任务 + 目标 accepted → 成功；目标 blocked →
+  拒绝；review dispatch 同步允许 accepted。跑 mf 全量测试。
+rollback: 恢复 start 对 target submitted 的严格检查；批次评审改由 verify 类型承载。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-12-04T07:45:00+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0029.yaml

@@ -1,0 +1,68 @@
+id: MFP-ptm-team-0056
+title: 任务提交范围校验：基线合并与工作区既有改动边界
+status: submitted
+priority: should
+category: feature
+classification: undecided
+source:
+  project: ptm-team
+  role: manager
+  created_by: manager
+  created_at: '2026-12-10T05:45:44.946194+00:00'
+  mf_version: 1.3.3
+  platform: linux
+  agent: manager
+problem: 任务提交范围校验以任务开始时的 worktree 快照为基线，把快照之后工作区的全部变化都视为任务改动。R0-P4 T239/T241 期间，manager
+  裁决执行非快进基线合并（git merge origin/main，仅 skills/case-inventory/** 5 个文件），merge 后 worker
+  submit 被快照差异判定为 skills/case-inventory/** (outside allowed_paths) 而拒绝；这些文件不是任务实现内容，worker
+  无法通过修改任务 allowed_paths 解决，只能 blocked → reject → 新卡承接。开工前已存在的未提交改动同样可能被误归因。构建产物 allowed_paths
+  缺口（T231/T255/T259）属于 verify 与 allowed_paths 自洽问题，已由 MFP-0013 与 MFP-ptm-team-0021
+  覆盖，本 MFP 不重复。
+context:
+  scenario: R0-P4 T239/T241 worker 已完成实现与 L1 自验；manager 在任务进行中裁决合并 origin/main 基线（非
+    ff，仅 skills/case-inventory/**），随后 worker 执行 mf task submit 被范围校验拒绝。
+  reproduction:
+  - 查看 T239/handoff.md「基线合并（manager 裁决执行）」：merge 提交 6b484ec，仅合入 skills/case-inventory/**
+    5 个文件。
+  - 执行 mf task submit R0-P4-T239（或查看 handoff 原文）：变更超出 allowed_paths/forbidden，拒绝提交：skills/case-inventory/...
+    (outside allowed_paths)。
+  - 对照 git status/git diff：被拒文件来自基线合并，不属于任务实现的 diff。
+  expected:
+  - 提交范围按任务自身改动（base..worktree 或等价 diff）校验，或允许 manager 声明 baseline commits / 排除路径并记录
+    ledger。
+  - 基线合并带入的外部文件不再误判为任务越界；真实任务改动越界仍 fail-closed。
+  - 开工前既有未提交改动可被识别/排除，或在 preflight 阶段阻断。
+  actual: 快照比较覆盖整个 worktree，无 baseline 声明/排除通道；worker 无法区分任务改动与基线合并带来的变化。
+  evidence:
+  - roadmap/R0/phases/P4/tasks/T239/handoff.md（基线合并与 outside allowed_paths 原文）
+  - roadmap/R0/phases/P4/tasks/T241/handoff.md
+  - roadmap/R0/phases/P4/tasks/T239/TASK.yaml、T241/TASK.yaml
+  affected:
+  - mf task start/submit 的快照与变更范围校验
+  - manager 基线合并流程与任务卡 baseline 声明
+  - worker 提交失败后的 blocked/reject 处置
+acceptance:
+- id: A1
+  text: submit 范围校验支持任务 base..worktree diff 或 manager baseline 豁免；基线合并的外部文件不被误判为任务越界。
+- id: A2
+  text: 真实越界、未跟踪新文件与内容变更仍 fail-closed；豁免/排除记录 actor、原因与 ledger。
+- id: A3
+  text: 回归覆盖非快进基线合并、开工前未提交改动、真实越界与正常任务。
+testing_plan: 构造任务 A 执行中 manager 非快进合并外部文件，worker 提交并断言不误判；构造任务自身修改 allowed_paths
+  外文件，断言仍拒绝；构造开工前既有未提交改动，断言 preflight/提交行为符合定义。
+rollback: 默认保持现有阻断；baseline 豁免仅 manager 显式声明并可关闭；不追溯历史任务。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+imported_from: /home/hyde/.meta-flow/improvements/drafts/ptm-team/MFP-ptm-team-0056.yaml
+submitted_at: '2026-12-10T05:59:50.140852+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0056.yaml
+digest: sha256:9267d34506d5a77e8cade3ca55aeccbb5470cd38308d982f080b764382f088c8

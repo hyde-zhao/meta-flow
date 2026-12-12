@@ -1,0 +1,91 @@
+id: MFP-ptm-team-0020
+title: 发布检查清单与需求冻结前置缺口：0.0.4 收尾补漏与交互方向反复
+status: submitted
+priority: should
+category: feature
+classification: change
+source:
+  project: ptm-team
+  role: maintainer
+  created_by: user
+  created_at: '2026-12-03T09:30:00+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: maintainer
+problem: "R0-P4 的发布与交互任务暴露出两类前置流程缺口：\n\n1. 发布收尾补漏：\n   - 0.0.4 在 T081（版本准备）、T084（发布）、T086（安装\
+  \ smoke）之后，仍连续出现\n     T097（测试期望同步：workspace role-short 布局/legacy manifest 告警）、\n\
+  \     T098（ptm-team pyproject 版本单源）、T099（ptm-atomic pyproject 版本单源）、\n     T100（新增\
+  \ src/meta_flow/__init__.py 兼容文件）等 S 级修复卡。\n   - 其中 T100 是 MFP-ptm-team-0017（release\
+  \ 版本校验硬编码 src/meta_flow/\n     __init__.py）的 workaround；T097–T099 属发布检查清单缺项。\n \
+  \  - 说明发布准备/发布任务的验收没有固化「版本单源、测试期望、manifest 账本、\n     README/用户手册、废弃标记」等检查项，导致发布后补漏。\n\
+  \n2. 交互方向反复：\n   - T073（U9 组网画布选中 link 并拖动端点）交付后被 T075（U10）整体回退，\n     改为选中对象聚焦属性面板\
+  \ + 双击弹窗；U9 成果作废。\n   - T077（U11 link 标签/端口/IP 显示 + 标签旋转）后，T079（U12）再次调整\n     只读\
+  \ link 信息规则（标签仅端口 ID、布局文案水平/垂直）。\n   - 实现卡在交互方案未经用户确认/原型验证前开工，产生无效或返工任务；\n     任务本身可验证，但规划顺序不合理。\n"
+context:
+  scenario: '用户 2026-12-03 要求分析 R0-P4 任务合理性。分析发现 0.0.4 发布链之后有
+
+    T097–T100 补漏卡，U9→U10、U11→U12 交互方向反复。用户要求除 T088 外的
+
+    问题记录为 MFP。
+
+    '
+  reproduction:
+  - 查看 T081/T084/T086/T097/T098/T099/T100 的创建/验收时间与验收项， 确认 T097–T100 在发布准备之后创建。
+  - 查看 T073/T075：T075 标题为「回退端点拖动」，T075 acceptance 明确回退 U9。
+  - 查看 T077/T079：U12 再次修改 link 标签显示规则。
+  expected: "- 发布准备/发布任务模板包含固定检查清单，至少覆盖：\n  版本单源（pyproject/delivery.yaml/dsh/package.json/RELEASE-NOTES/\n\
+    \  __init__.py 等）、测试期望同步、manifest 账本、README/用户手册、\n  废弃标记、跨子项目版本配套、已知问题与风险接受人。\n\
+    - 发布卡验收逐项引用检查清单；清单未过不得进入 freeze/tag。\n- 交互类实现卡开工前必须有原型/用户确认记录（design 附件或 CHG），\n\
+    \  未确认不得进入 implement；方向变更需开 CHG/新卡并记录回退原因。\n- 与 MFP-ptm-team-0017 分工：0017 修 release\
+    \ 版本校验硬编码；本 MFP 修\n  发布检查清单与需求冻结流程，不重复记录硬编码缺陷。\n"
+  actual: '当前发布任务模板与验收没有统一检查清单，T081/T084/T086 的验收未覆盖
+
+    版本单源、测试期望、manifest 账本等项，导致 T097–T100 补漏；交互类
+
+    实现卡没有强制的原型/用户确认前置，U9→U10、U11→U12 方向反复。
+
+    '
+  evidence:
+  - roadmap/R0/phases/P4/tasks/T097/TASK.yaml（测试期望同步）
+  - roadmap/R0/phases/P4/tasks/T098/TASK.yaml、T099/TASK.yaml（版本单源对齐）
+  - roadmap/R0/phases/P4/tasks/T100/TASK.yaml（src/meta_flow/__init__.py 兼容文件）
+  - roadmap/R0/phases/P4/tasks/T073/TASK.yaml、T075/TASK.yaml（U9 被 U10 回退）
+  - roadmap/R0/phases/P4/tasks/T077/TASK.yaml、T079/TASK.yaml（U11→U12 标签规则调整）
+  - 关联 MFP-ptm-team-0017（release 版本一致性硬编码）
+  affected:
+  - 发布准备/发布任务模板与验收清单（T081/T084/T086/T104/T105/T107）
+  - manager 提示词/skill、P4/P5 发布流程
+  - 交互类实现卡开工前置（组网编辑器 U6–U12 后续迭代）
+acceptance:
+- id: A1
+  text: 发布准备/发布任务模板包含固定检查清单（版本单源、测试期望、manifest 账本、README/手册、废弃标记、跨库配套、已知问题），发布卡验收逐项引用。
+- id: A2
+  text: 检查清单未通过时不得 freeze/tag；清单结果写入发布证据。
+- id: A3
+  text: 交互类 implement 卡开工前必须有原型/用户确认记录；无确认时 task start 或派发给出阻断/提示。
+- id: A4
+  text: 方向变更（回退/重做）需开 CHG 或新卡并记录原因与影响，不静默覆盖已验收交付。
+- id: A5
+  text: 回归用例覆盖 T097–T100 类发布补漏、T073→T075 回退、T077→T079 调整；与 MFP-ptm-team-0017 不重复。
+testing_plan: '用 0.0.4 发布链夹具（T081/T084/T086 + T097–T100）检查清单缺项能否在 freeze 前
+
+  被拦截；构造交互实现卡无原型确认、已验收卡被回退两种场景，断言阻断/提示与 CHG
+
+  要求；验证清单与 MFP-ptm-team-0017 的版本校验分工不重复。
+
+  '
+rollback: 清单默认提示/阻断可配置；不追溯修改已发布 0.0.4 记录；不重写既有任务卡。
+privacy:
+  sanitized: true
+  removed: []
+source_record: 用户 2026-12-03 对话要求记录；验收标准由 maintainer 依据用户指示代拟，待提出者确认。
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-12-03T09:28:03.048715+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0020.yaml
+digest: sha256:bcbb526a37c92a62485bc282e9bf7102fd36ae6c8f918866fd297b5da199edcd

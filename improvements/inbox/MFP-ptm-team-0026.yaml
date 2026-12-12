@@ -1,0 +1,99 @@
+id: MFP-ptm-team-0026
+title: 并行任务共享工作区提交阻塞与 blocked 状态不可恢复（0.0.6 W3 实证）
+status: submitted
+priority: high
+category: feature
+classification: bug
+source:
+  project: ptm-team
+  role: manager
+  created_by: manager
+  created_at: '2026-12-04T04:41:29.113435+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: manager
+problem: "0.0.6 W3 三线并行（M1/M2/M3）在同一交付库工作区同时执行任务时，`mf task submit`\n的作用域校验会互相阻塞：\n\
+  \n1. submit 校验整个工作区的未提交变更；只有“其他 active lease 任务”的路径会被\n   `isolated_from` 归属豁免。任务一旦\
+  \ blocked/rejected/已提交（lease 结束），其未提交\n   改动就变成所有后续提交的越界项，形成 A 提交→B 阻塞→B blocked→A\
+  \ 更阻塞的死锁。\n2. 无任务归属的共享产物（本次 `uv.lock` 版本同步）不属任何 allowed_paths，\n   会让所有并行任务 submit\
+  \ 永久失败。\n3. blocked 状态无法 `mf task start`/`mf task rework`（状态机只允许 ready/rejected/\n\
+  \   in_progress/rework），恢复路径被迫 manager `reject`→worker `start`，\n   丢失 blocked 语义与交接上下文。\n\
+  \n本次 manager 的绕行：把 T126/T128 已完成变更做成一个本地批次检查点 commit，\n再 reject 两张 blocked 卡后重新\
+  \ start/submit，才恢复流水。\n已有 MFP-ptm-team-0004（并行构建产物 mtime 误判）、MFP-ptm-team-0018（任务生命周期）、\n\
+  MFP-ptm-team-0021（开工 preflight）覆盖相邻问题；本 MFP 聚焦“任务状态变化后\n归属失效 + blocked 不可恢复”这一组合根因，不重复上述修复内容。\n"
+context:
+  scenario: '0.0.6 W3：T126（M1，skills/场景页）、T128（M1，dsh 组网编辑）、T130（M2）、
+
+    T133（M3，候选 CLI）并行；共享同一 worktree（worktree.bgIsolation=none）。
+
+    T126 与 T128 几乎同时完成实现与自验，但都无法提交。
+
+    '
+  reproduction:
+  - T126 submit（04:35）→ 越界项仅 uv.lock（其他任务文件被 isolated_from 归属）。
+  - T128 submit（04:37，早于 uv.lock 提交）→ 越界项含 T126 的 skills/*（此时 T126 已 blocked、lease
+    结束，不再被归属）及 uv.lock。
+  - manager 本地提交 uv.lock 后，T126/T128 仍为 blocked；`mf task start` 返回 “当前状态 blocked 不能
+    start”，`mf task rework` 返回“blocked 不能 rework”。
+  - manager `mf task reject` 两卡→rejected 后，worker `start`→`submit` 成功。
+  expected: "- 并行任务 A/B 各自修改 allowed_paths 且未提交时，A、B 均可 submit；对方改动\n  提示但不拒绝；归属跨任务状态（blocked/rejected/submitted）保持。\n\
+    - 无归属共享产物的变更可被显式登记（任务卡 shared_paths 或 release/check 步骤），\n  不阻塞所有任务。\n- blocked\
+    \ 任务有明确恢复路径（start 或 rework 或 manager reset），不被迫 reject。\n- 真实越界（本任务新增、超出 allowed_paths）仍拒绝。\n"
+  actual: "- submit 的 `isolated_from` 只按 active lease 归属；任务 blocked 后其改动转为\n  全局越界项，导致先后提交顺序决定谁能通过。\n\
+    - uv.lock 等无归属变更直接拒绝全部并行任务。\n- blocked 状态机不可恢复，只能 reject（丢失 blocked 交接语义，review\
+    \ 卡被重置）。\n"
+  evidence:
+  - ledger 2026-12-04T04:35:00 task.blocked T126 violations=["uv.lock (outside allowed_paths)"]，
+    isolated 含 T128/T133 文件。
+  - ledger 2026-12-04T04:37:06 task.blocked T128 violations 含 T126 的 skills/checkpoint-manager/*、
+    skills/scenario-discovery/SKILL.md 与 uv.lock。
+  - T126 evidence/blocked.json、ownership.json；T128 evidence/blocked.json、ownership.json。
+  - T126/T128 重提交会话输出：`任务当前状态 blocked 不能 start` / `不能 rework`。
+  - manager 批次检查点 commit（0.0.6 W3 batch）与 reject→start 后两卡 submitted。
+  - worker 本地 MFP-ptm-team-0025（同一事件的 worker 视角）。
+  affected:
+  - 所有并行 wave（W3/W3.1/W3.2）的 worker 提交与评审启动。
+  - BLOCKED 提交无法按流程转 manager；manager 被迫做 git 批次提交裁决。
+  - review 卡在 reject 时被重置，评审链状态丢失。
+acceptance:
+- 两个并行任务各自修改 allowed_paths 且均未提交时，两个任务均可成功 submit。
+- 已 blocked/rejected/submitted 任务的未提交改动不阻塞其他任务 submit（归属保持或 warning）。
+- 仅真正属于本任务且超出 allowed_paths 的内容变更被拒绝（负向用例）。
+- blocked 任务存在非 reject 的恢复路径（start/rework/reset），保留原交接与评审关联。
+- violations 输出区分：本任务变更 / 他任务归属变更 / 基线脏文件 / 无归属共享产物。
+testing_plan: '1) 两 worker 会话并行修改各自 allowed_paths（均不 commit），先后 submit，断言均成功；
+
+  2) 其中一卡 blocked 后，另一卡 submit 不被其文件阻塞；
+
+  3) 本任务真实越界（修改 allowed_paths 外文件）仍被拒绝；
+
+  4) blocked→恢复路径（start 或 rework）可用，且 review 关联不丢失；
+
+  5) 共享产物登记路径不触发全局拒绝。
+
+  '
+rollback: '保留现有严格模式（全工作区校验）作为可选配置；默认使用任务归属/快照/显式 shared_paths
+
+  的组合判定，出问题可回退到严格模式并提示。
+
+  '
+privacy:
+  sanitized: true
+  removed: []
+source_record:
+  worker_mfp: /home/hyde/projects/ptm-team/ptm-team/.meta-flow/improvements/MFP-ptm-team-0025.yaml
+  related_mfps:
+  - MFP-ptm-team-0004
+  - MFP-ptm-team-0018
+  - MFP-ptm-team-0021
+  note: 本地 CLI 生成 id 与全局 inbox 既有 MFP-ptm-team-0012 冲突，改用下一个空闲 id 0026。
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-12-04T04:41:50.003649+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0026.yaml
+digest: sha256:bc1174bb53210d2b39ddda0ddea55dc7b36d153d23daf790ad7cf75b6a9c56cc

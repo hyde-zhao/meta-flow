@@ -1,0 +1,62 @@
+id: MFP-ptm-team-0058
+title: 任务包上下文切片与大型文件地图：must_read 行段/符号锚点
+status: submitted
+priority: should
+category: feature
+classification: undecided
+source:
+  project: ptm-team
+  role: manager
+  created_by: manager
+  created_at: '2026-12-10T05:45:45.177393+00:00'
+  mf_version: 1.3.3
+  platform: linux
+  agent: manager
+problem: 任务包 must_read 只有文件路径，没有行段或符号锚点，worker/reviewer 只能反复全量读取大文件。本次统计 Read 1,256
+  次/约 9.0M 字符，workbench.jsx 被读 140 次/约 982KB、lib/index.js 126 次/约 854KB；为定位局部逻辑反复
+  Read/分段读取，造成上下文膨胀。mf context expand 的超预算放行问题由 MFP-0006 覆盖，本 MFP 只覆盖任务包切片与大型文件地图。
+context:
+  scenario: worker 处理前端任务时，任务包要求阅读 workbench/physical-workspace/lib/index 等大文件；为定位局部逻辑反复
+    Read/context expand。
+  reproduction:
+  - 统计本会话/子会话 JSONL：Read 约 1,256 次、9.0M 字符；workbench.jsx 140 次、lib/index.js 126 次。
+  - 查看任务包 must_read：仅列文件路径，无行段/符号/章节锚点。
+  - 复现大文件局部定位：多次 Read 或分段读取同一文件不同区域。
+  expected:
+  - must_read 支持 {file, start, end} 或符号/章节锚点，worker 只读所需区间。
+  - 可为大型文件生成/维护文件地图（导出、组件、关键函数、阅读锚点），任务包引用地图而非整文件。
+  - reviewer/worker 默认按锚点读取，减少全量读取与重复 cache。
+  actual: 任务包只有文件名；大文件全量 Read；无文件地图/符号锚点，定位成本高。
+  evidence:
+  - 本会话/子会话 JSONL 的 Read 统计（次数与文件 top）
+  - roadmap/R0/phases/P4/tasks/*/packet.md 的 must_read 段
+  - MFP-0006（context expand 超预算放行）、MFP-0007（must_read 读取通道）为相关但不同主题
+  affected:
+  - mf task prompt / packet must_read
+  - worker/reviewer 提示词
+  - templates/TASK-CARD、SPEC-LITE
+  - 大型前端文件阅读策略
+acceptance:
+- id: A1
+  text: 任务包 must_read 支持文件行段/符号锚点；worker/reviewer 默认可只读目标区间。
+- id: A2
+  text: 可为大型文件生成/维护模块地图（导出、组件、关键函数、阅读锚点），任务包引用地图而非整文件。
+- id: A3
+  text: 回归覆盖行段/symbol 解析、地图引用与整文件回退；不改变既有读取边界。
+testing_plan: 构造 >64KB 文件的 must_read 行段、symbol 锚点与文件地图引用；执行 task prompt/packet 生成并断言只包含目标区间/锚点；对无效区间/符号断言明确错误。
+rollback: 新增行段/符号读取为可选；默认保持现有读预算与 fail-closed 边界，不追溯历史任务包。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+imported_from: /home/hyde/.meta-flow/improvements/drafts/ptm-team/MFP-ptm-team-0058.yaml
+submitted_at: '2026-12-10T05:59:50.421467+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0058.yaml
+digest: sha256:9c3d4246324d95a067b07208135626ed36115864437fbe3ee119dfd933cafd0f

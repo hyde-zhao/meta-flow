@@ -1,0 +1,63 @@
+id: MFP-ptm-team-0059
+title: 评审派发最小上下文包：自动 diff stat、关键 hunk 与测试摘要
+status: submitted
+priority: should
+category: feature
+classification: undecided
+source:
+  project: ptm-team
+  role: manager
+  created_by: manager
+  created_at: '2026-12-03T02:21:40.685949+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: manager
+problem: 独立评审任务没有自动生成最小评审上下文包，reviewer 常读取整文件而不是只看变更 hunk、测试摘要与证据指针。本次评审会话中出现 lib/index.js
+  约 77KB、topology-page.jsx 约 62KB、physical-editor.js 约 55KB 的整文件读取；review task packet
+  也未约束最小上下文。MFP-ptm-team-0003 覆盖 review-packet 对无 diff 的 document 任务生成失败，本 MFP 覆盖评审包内容与上下文最小化。
+context:
+  scenario: manager 派发 review 任务；reviewer 需要理解实现，只能 Read 大文件或宽泛 grep；评审会话上下文接近 worker。
+  reproduction:
+  - 统计 reviewer 会话 JSONL：Read 结果 top 为 lib/index.js 约 77KB、topology-page.jsx 约 62KB、physical-editor.js
+    约 55KB。
+  - 查看 review task packet/review-handoff：无 diff stat、关键 hunk、测试摘要或验收项映射。
+  expected:
+  - review dispatch 自动生成评审包：diff stat、变更文件清单、关键 hunk（可配置上下文行数）、测试/构建摘要、证据路径、验收项映射。
+  - reviewer 默认只读评审包与必要局部文件；评审结论可引用 hunk/验收项。
+  - 评审包不复制全量源码/日志，大小受限，并与现有 review.md/review-handoff 模板兼容。
+  actual: 评审包只有任务卡/证据路径；reviewer 自行探索并整文件读取。
+  evidence:
+  - reviewer 会话 JSONL 的 Read 结果 top（lib/index.js 77KB、topology-page.jsx 62KB、physical-editor.js
+    55KB）
+  - roadmap/R0/phases/P4/tasks/T227、T234、T236、T242 的 review-handoff
+  - MFP-ptm-team-0003（review-packet 生成失败）为相关但不同主题
+  affected:
+  - mf task review dispatch
+  - review task packet
+  - reviewer 提示词
+  - review templates
+acceptance:
+- id: A1
+  text: review dispatch 生成评审包：diff stat、文件清单、关键 hunk、测试/构建摘要、证据指针、验收项映射。
+- id: A2
+  text: reviewer 默认只读评审包与必要局部文件；评审结论可引用 hunk/验收项。
+- id: A3
+  text: 评审包不复制全量源码/日志；大小受限；与 review.md/review-handoff 模板兼容。
+testing_plan: 构造多文件 diff、测试日志、验收项的任务；生成评审包并断言包含 diff stat/hunk/摘要/指针且大小受限；reviewer
+  只读评审包完成评审；对无 diff 的 document 任务验证与 MFP-ptm-team-0003 的兼容路径。
+rollback: 评审包为只读派生产物；可随时回退到原 packet，不改变评审结论与回退路径。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+imported_from: /home/hyde/.meta-flow/improvements/drafts/ptm-team/MFP-ptm-team-0059.yaml
+submitted_at: '2026-12-10T05:59:50.563020+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0059.yaml
+digest: sha256:9f8edaad584d1bc405476f3c0878921829cd573344264633dc02a5fd60a0c935

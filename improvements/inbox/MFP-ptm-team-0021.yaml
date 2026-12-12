@@ -1,0 +1,98 @@
+id: MFP-ptm-team-0021
+title: 任务返工根因与开工 preflight 缺口：allowed_paths、worktree、未提交与分支/锚点检查缺失
+status: submitted
+priority: should
+category: feature
+classification: change
+source:
+  project: ptm-team
+  role: maintainer
+  created_by: user
+  created_at: '2026-12-03T09:30:00+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: maintainer
+problem: "R0-P4 的 ledger 记录 18 次 task.reject（涉及 16 张任务卡）、8 次 task.blocked、\n21 张卡发生\
+  \ rework（64 个 rework 事件），约 20% 任务经历返工。按根因分类，多数\n不是实现质量问题，而是开工前置条件未检查：\n\n1. allowed_paths\
+  \ 覆盖不足或写入范围未在开工前确认：\n   - T093 因 worktree 隔离 guard 导致不可写，首轮 BLOCKED；\n   - T101\
+  \ BLOCKED 后需补只读范围 dsh/lib/tde-parsers 等；\n   - T088（用户已确认的例外，不作为 manager 问题）出现 allowed_paths\
+  \ 补齐后重派。\n2. worktree/后台隔离环境问题：\n   - T093 首轮后台 worker 被 worktree 隔离 guard 拒绝写入，需重置后前台执行；\n\
+  \     关联 MFP-0002。\n3. 提交/仓库状态未检查：\n   - T089 因实现未提交到 git（6 modified + 5 untracked）被\
+  \ reject；\n   - ledger 中 405 次 task.branch.mismatch（recorded=null、observed=zhaohaibo），\n\
+  \     显示分支字段与真实分支长期不一致，属于显示/记录层噪音，但掩盖真实分支风险。\n4. 角色锚点/租约：\n   - T093 曾用 reject +\
+  \ resume/fork 恢复会话，恢复会话继承 manager 锚点，\n     产生无租约写入；关联 MFP-ptm-team-0012。\n5. 开工前没有统一\
+  \ preflight 清单/命令：\n   - 分支、base_commit、worktree 可写、allowed_paths 覆盖、git 干净度、\n\
+  \     未提交改动、租约与角色锚点等检查分散在 manager 经验中，失败才暴露。\n\n已有 MFP-0001（guard 目录型 allowed_paths）、MFP-0002（worktree\
+  \ 隔离）、\nMFP-ptm-team-0011（任务 bundle/快照）、MFP-ptm-team-0012（批次边界/会话锚点）\n覆盖部分工具缺陷；本\
+  \ MFP 只记录「统一开工 preflight 检查」这一流程缺口，\n不重复上述修复内容。\n"
+context:
+  scenario: '用户 2026-12-03 要求分析 R0-P4 任务合理性。分析发现约 20% 任务返工，根因多为
+
+    allowed_paths、worktree、未提交、分支/锚点等开工前置问题。用户要求除 T088 外
+
+    的问题记录为 MFP。T088 不作为 manager 问题，仅作为路径检查的历史样本。
+
+    '
+  reproduction:
+  - 统计 state/ledger.ndjson：task.reject 18 次、task.blocked 8 次、rework 事件 64 次（21 张卡）。
+  - 查看 T093/handoff.md 与 T093/evidence/fork-wip.patch：worktree 隔离与恢复会话锚点问题。
+  - 查看 T089 rejection_reason：实现未提交到 git（6 modified + 5 untracked）。
+  - 查看 T101 rejection_reason：BLOCKED 后补只读范围。
+  - 统计 task.branch.mismatch：405 次，recorded=null、observed=zhaohaibo。
+  expected: "- `mf task start` 或派发卡模板提供统一 preflight：\n  1. `mf role --json` 角色与锚点（worker/manager\
+    \ 不匹配时 fail-closed）；\n  2. 当前分支与 base_commit、branch 记录一致性；\n  3. worktree 可写与\
+    \ bgIsolation 状态；\n  4. allowed_paths 覆盖任务计划的写入范围（含目录型与只读范围）；\n  5. git 干净度/未提交改动/未跟踪文件；\n\
+    \  6. lease 有效期与 owner；\n  7. 任务包 packet/inputs 完整。\n- preflight 失败时给出修复命令并阻断\
+    \ start/派发；结果写入 evidence 或派发卡。\n- branch.mismatch 只在真实不一致时告警，消除 recorded=null\
+    \ 的长期噪音。\n"
+  actual: '当前任务开工依赖 manager/worker 手工检查；T093/T089/T101 等在开工后才因
+
+    worktree、未提交、allowed_paths 问题被拒；branch.mismatch 长期刷屏但未
+
+    区分显示层与真实风险；没有统一 preflight 命令或模板。
+
+    '
+  evidence:
+  - state/ledger.ndjson（task.reject 18、task.blocked 8、rework 64 事件）
+  - roadmap/R0/phases/P4/tasks/T093/handoff.md、evidence/fork-wip.patch
+  - roadmap/R0/phases/P4/tasks/T089/TASK.yaml（rejection_reason：未提交）
+  - roadmap/R0/phases/P4/tasks/T101/TASK.yaml（rejection_reason：补只读范围）
+  - 关联 MFP-0001、MFP-0002、MFP-ptm-team-0011、MFP-ptm-team-0012
+  affected:
+  - mf task start / 派发流程 / preflight 校验
+  - manager/worker 提示词、templates/DISPATCH-CARD.md
+  - 后续 R0/R1 任务开工与返工率
+acceptance:
+- id: A1
+  text: task start 或派发模板提供统一 preflight（角色/锚点、分支/base_commit、worktree 可写、allowed_paths、git
+    干净度、lease、packet）。
+- id: A2
+  text: preflight 失败 fail-closed 并给出修复命令；结果写入 evidence 或派发卡。
+- id: A3
+  text: branch.mismatch 区分显示层噪音与真实分支不一致，避免 recorded=null 长期告警。
+- id: A4
+  text: 回归用例覆盖 worktree 隔离、未提交、allowed_paths 缺失、角色锚点不匹配、租约过期。
+- id: A5
+  text: 与 MFP-0001/0002、MFP-ptm-team-0011/0012 分工明确，不重复其修复内容。
+testing_plan: '构造 worktree 只读、git 有未提交改动、allowed_paths 缺目录、manager 锚点会话、
+
+  租约过期、packet 缺失等夹具，执行 preflight 断言阻断与修复提示；对 T093/T089/T101
+
+  的历史场景做回归；验证 branch.mismatch 噪音抑制不掩盖真实分支差异。
+
+  '
+rollback: preflight 默认告警/可配置阻断；不追溯修改既有任务与 ledger；不重写历史证据。
+privacy:
+  sanitized: true
+  removed: []
+source_record: 用户 2026-12-03 对话要求记录；验收标准由 maintainer 依据用户指示代拟，待提出者确认。
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-12-03T09:28:03.197184+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0021.yaml
+digest: sha256:a73bb3240998334f37f7e1715c9d9311edc33d7104dc672444558f88f7509aee

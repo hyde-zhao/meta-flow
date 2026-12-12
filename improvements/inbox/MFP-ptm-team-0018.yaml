@@ -1,0 +1,112 @@
+id: MFP-ptm-team-0018
+title: 任务卡生命周期与字段治理缺口：僵尸/重复/幽灵卡、无需求建卡与 wave/依赖/estimate 失真
+status: submitted
+priority: must
+category: feature
+classification: change
+source:
+  project: ptm-team
+  role: maintainer
+  created_by: user
+  created_at: '2026-12-03T09:30:00+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: maintainer
+problem: "R0-P4 期间出现多类任务卡生命周期与字段治理问题，影响任务池可信度、调度与审计：\n\n1. 重复/僵尸卡：\n   - T005（design，owner_role=manager）与\
+  \ T007（document）标题、交付物相同；\n     T005 自 2026-11-30T08:46 创建后一直 ready，T006（review）一直\
+  \ draft，从未执行；\n     T007 handoff 自述「T005 design 任务受 mf 角色限制未执行；T007 为 document 承载」。\n\
+  \   - 同一交付物未合并、未 withdraw/取消，僵尸卡污染 ready 计数与任务池视图。\n\n2. 无需求建卡后删除无痕：\n   - T109/T110\
+  \ 由 manager 于 2026-12-03T09:03:48 创建（ledger task.create 含 review_task\n     T110），用户明确表示并不需要该任务卡；随后任务目录不存在，ledger\
+  \ 无\n     reject/withdraw/delete 事件，任务池与 ledger 不一致。\n   - T083 缺号、T106 仅剩空 evidence\
+  \ 目录，无 TASK.yaml，无创建/删除记录。\n\n3. 字段失真：\n   - wave：91/106 张卡为 W1，而 PLAN 定义 W1 设计、W2\
+  \ 实现、W3 发布；\n     仅 6 张 W2、9 张 W3，wave 视图失去批次管理意义。\n   - depends_on：26 张卡无依赖；U7a→U7b→U7c→U8→U9→U10→U11→U12\
+  \ 连续迭代链\n     未表达前后依赖（T065/T067/T069/T071/T073/T075/T077/T079），只能靠人工串行。\n   - effort：T101\
+  \ 写成 '4'（非法枚举）；T081 effort=S 但 estimate 约 20h，字段矛盾。\n   - estimate：多数 implement\
+  \ 卡估 5–32h，实际 created→accepted 0.2–3h，偏差 5–50 倍；\n     估时未用于调度，也未记录实际耗时供校准。\n\n\
+  4. review 卡交付物命名不一致：\n   - 39 张 review 卡没有 handoff.md/dev-record.md，结论实际写 review.md\
+  \ /\n     review-handoff.md；TASK.yaml 却声明 handoff: required、dev_record: optional，\n\
+  \     巡检与工具会把「交付物缺失」误报为流程缺失。\n"
+context:
+  scenario: '用户 2026-12-03 要求 maintainer 分析 R0-P4 的 106 张任务卡，重点判断 manager
+
+    任务分配粒度与合理性。分析发现上述生命周期与字段治理缺口；用户要求把除 T088
+
+    （用户已确认的例外，不作为 manager 问题）以外的其他问题记录为 MFP。
+
+    '
+  reproduction:
+  - 查看 roadmap/R0/phases/P4/tasks/T005/TASK.yaml（status=ready、owner_role=manager）与
+    T007/handoff.md（自述 T005 未执行）。
+  - 查看 T006（draft，仅有 TASK.yaml）。
+  - 在 state/ledger.ndjson 搜索 R0-P4-T109：存在 task.create（2026-12-03T09:03:48）与 branch.mismatch
+    事件，但 tasks/T109 不存在，且无后续 reject/withdraw。
+  - ls tasks：T083 不存在；T106 只有空 evidence/ 目录。
+  - 统计 tasks/*/TASK.yaml：wave 字段 91 张 W1；26 张 depends_on 为空；T101 effort='4'；T081 effort=S
+    且 estimate 约 20h。
+  - 统计 created_at→accepted_at：多数 implement 卡 0.2–3h，估时 5–32h。
+  - 统计 review 卡：39 张无 handoff.md/dev-record.md，交付物为 review.md/review-handoff.md。
+  expected: "- 任务删除/取消/重置必须产生 ledger 事件；任务池可由 ledger 重建且一致；\n  空目录、缺号、幽灵记录可被检测并报告。\n\
+    - 同标题/同交付物的重复卡在创建时提示合并；僵尸卡（长期 ready/draft 且无 packet/\n  lease/动作）可被巡检识别并建议 withdraw。\n\
+    - 建卡来源必填并可校验：必须关联 REQ/BUG/CHG/用户指令/发布计划；manager 不得在\n  无用户需求时自行创建实现或发布任务卡；无来源建卡需用户确认。\n\
+    - wave 按 roadmap phase 计划必填并校验；depends_on 对显式声明的连续迭代/顺序交付\n  给出缺失提示；effort 只允许\
+    \ S/M/L；estimate 与实际耗时对照输出。\n- review 卡交付物命名统一（review.md/review-handoff.md 纳入模板与\
+    \ handoff 语义），\n  handoff: required 与实际文件一致。\n"
+  actual: '当前 mf task 生命周期缺少删除留痕、重复检测、来源校验与字段一致性校验；
+
+    wave/effort/depends_on 可自由填写；estimate 不记录实际耗时；review 卡交付物
+
+    命名不统一，导致本次分析需要人工比对 106 张卡与 ledger 才能发现不一致。
+
+    '
+  evidence:
+  - roadmap/R0/phases/P4/tasks/T005/TASK.yaml
+  - roadmap/R0/phases/P4/tasks/T006/TASK.yaml
+  - roadmap/R0/phases/P4/tasks/T007/handoff.md（「T005 ... 未执行；T007 为 document 承载」）
+  - roadmap/R0/phases/P4/tasks/T083（缺目录）、T106（空 evidence）、T109/T110（无目录）
+  - state/ledger.ndjson（R0-P4-T109/T110 的 task.create；T109/T110 无后续状态事件）
+  - roadmap/R0/phases/P4/PLAN.md（W1 设计/W2 实现/W3 发布定义）
+  - 任务卡统计：wave 91/106 W1；depends_on 空 26 张；T101 effort='4'；T081 effort=S/estimate
+    20h
+  affected:
+  - mf task create/start/submit/accept/reject/withdraw/delete 生命周期
+  - 任务池重建、巡检与 ledger 一致性
+  - manager 提示词/skill、templates/TASK*.md、templates/DISPATCH-CARD.md
+  - 后续 R0/R1 的任务调度与审计
+acceptance:
+- id: A1
+  text: 任务删除/取消/重置写入 ledger；任务池可由 ledger 重建一致；空目录、缺号、幽灵记录可检测并报告。
+- id: A2
+  text: 同标题/同交付物重复卡创建时提示合并；长期无动作的 ready/draft 僵尸卡可被巡检识别并建议 withdraw。
+- id: A3
+  text: 建卡来源必填并可校验（REQ/BUG/CHG/用户指令/发布计划）；无用户需求时 manager 无法静默创建实现/发布卡。
+- id: A4
+  text: wave/effort/depends_on 校验；estimate 记录实际耗时并输出偏差；review 卡交付物命名统一且与 handoff 字段一致。
+- id: A5
+  text: 回归用例覆盖 T005/T006 重复僵尸卡、T109/T110 幽灵记录、T083/T106 缺号空目录、wave/effort/依赖/estimate
+    失真与 review 交付物命名。
+testing_plan: '构造任务池夹具：重复卡（同 title/交付物）、僵尸卡（ready/draft 无 lease）、删除卡、
+
+  缺号与空目录、幽灵 ledger 记录、无来源建卡、wave 缺失、effort 非法值、estimate 偏差、
+
+  review 卡仅 review.md。分别执行 task create/start/withdraw/delete、task list 巡检与
+
+  state rebuild，断言提示、ledger 事件与重建一致性；对现有 ptm-team P4 任务池做只读扫描，
+
+  确认能报告 T005/T006/T083/T106/T109/T110 与字段失真。
+
+  '
+rollback: 校验默认告警不阻断；新增 ledger 事件与巡检命令可通过配置关闭；不迁移既有任务数据。
+privacy:
+  sanitized: true
+  removed: []
+source_record: 用户 2026-12-03 对话要求记录；验收标准由 maintainer 依据用户指示代拟，待提出者确认。
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-12-10T13:56:15.591584+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0018.yaml
+digest: sha256:058be4e1dcb4d4f8ffa7af540d535e13ae39012a698dbaf93b5028330a4097f0

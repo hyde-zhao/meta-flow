@@ -1,0 +1,60 @@
+id: MFP-ptm-team-0061
+title: CLI 流程命令开销治理：role/task show/heartbeat/help 重复调用与摘要
+status: submitted
+priority: should
+category: feature
+classification: undecided
+source:
+  project: ptm-team
+  role: manager
+  created_by: manager
+  created_at: '2026-12-10T05:45:49.467564+00:00'
+  mf_version: 1.3.3
+  platform: linux
+  agent: manager
+problem: 流程命令缺少缓存/摘要/静默机制，重复调用消耗上下文：本次主会话约 1,472 次 API 调用、平均约 408k 上下文单位/次，子会话约 9,980
+  次；mf role --json 41 次、mf task heartbeat 192 次，并多次重复 mf context expand --help、mf
+  task submit --help。会话边界/批次收口问题已由 MFP-ptm-team-0012 覆盖，本 MFP 只覆盖 CLI 命令开销。
+context:
+  scenario: manager 在同一会话连续推进多个任务/批次；worker/reviewer 会话重复执行 role/heartbeat/help 命令；输出较长且无摘要。
+  reproduction:
+  - 统计本会话/子会话 JSONL：主会话约 1,472 次 API、平均缓存上下文约 408k；子会话约 9,980 次。
+  - 统计命令：mf role --json 41 次、mf task heartbeat 192 次、mf context expand --help 8 次、mf
+    task submit --help 5 次。
+  expected:
+  - mf role 支持缓存/静默/短输出；task show 提供摘要模式。
+  - heartbeat 支持关键点策略（start/长命令前后/异常/submit 前），减少无差别重复调用。
+  - help 结果可缓存或提供命令速查；重复 role/help 输出可被抑制。
+  actual: 命令重复调用且输出较长；无 role/task show/help 摘要或缓存；heartbeat 靠人工全量执行。
+  evidence:
+  - 本会话/子会话 JSONL 的 API 与命令计数
+  - MFP-ptm-team-0012（批次边界/会话锚点）为相关但不同主题
+  affected:
+  - mf role / task show / heartbeat / help
+  - manager/worker/reviewer 提示词与 skills
+  - 派发卡与任务恢复流程
+acceptance:
+- id: A1
+  text: mf role 支持缓存/静默/短输出；task show 提供摘要模式；help 结果可缓存或提供速查。
+- id: A2
+  text: heartbeat 支持关键点策略并可配置，减少无差别重复调用。
+- id: A3
+  text: 回归覆盖 role 缓存、task show 摘要、heartbeat 策略与 help 复用；不改变职责/评审独立性。
+testing_plan: 模拟重复 role/help/heartbeat 调用；断言缓存/摘要/关键点策略生效；验证 task show 摘要包含 next_owner/状态/证据路径；确认
+  review 独立性不变。
+rollback: 新增摘要/缓存为可选；默认保持现有命令语义；不追溯历史会话，不改变任务状态机。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+imported_from: /home/hyde/.meta-flow/improvements/drafts/ptm-team/MFP-ptm-team-0061.yaml
+submitted_at: '2026-12-10T05:59:50.864795+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0061.yaml
+digest: sha256:b446628e79f91a045adf644dd820ffb224e26adfb64633ad4e62fe82232bc95d

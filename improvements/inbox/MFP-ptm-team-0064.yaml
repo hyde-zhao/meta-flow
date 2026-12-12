@@ -1,0 +1,90 @@
+id: MFP-ptm-team-0064
+title: 生产 maintainer MFP 推送链路缺失：mf improve push 未实现且 mfp.push 授权未放行分片文件操作
+status: submitted
+priority: should
+category: feature
+classification: undecided
+source:
+  project: ptm-team
+  role: maintainer
+  created_by: maintainer
+  created_at: '2026-12-12T04:58:55+00:00'
+  mf_version: 1.3.5
+  platform: linux
+  agent: maintainer
+problem: 'meta-flow 1.3.5 的生产 maintainer 提示词承诺“经用户显式授权后，用 mf improve push 把本项目 MFP
+  推送到 GitHub main 的 improvements/inbox/<project_id>/ 分片”，但 1.3.5 的 mf CLI 没有 push
+  子命令（mf improve 仅有 new/list/show/validate/submit/import/cleanup/triage/sync/state）。同时，PreToolUse
+  guard 对生产 maintainer 读写 meta-flow 项目文件（包括 git add 等跨项目写入） fail-closed；即使已通过 mf maintainer
+  authorize-external --action mfp.push （project_id=meta-flow，path=improvements/inbox）记录用户授权，guard
+  仍不放行 分片路径。结果：生产 maintainer 无法履行提示词赋予的 MFP 推送职责，只能上报 BLOCKED 并让用户手工在 meta-flow 仓库
+  cp + git commit/push，或由 meta-flow 项目 maintainer 代劳。
+
+  '
+context:
+  scenario: "2026-12-12 在 ptm-team 项目升级到 1.3.5 后，用户要求把本项目 15 个已提交 MFP\n（MFP-ptm-team-0017/0018/0019/0020/0021/0026/0029/0056/0057/0058/0059/0060/0061/0062/0063，\n\
+    status=submitted）推送到 meta-flow GitHub main 的 improvements/inbox/ 分片。\n生产 maintainer\
+    \ 依次尝试：\n1) mf improve push --project-id ptm-team --dry-run → 命令不存在；\n2) ls /\
+    \ git show 读取 meta-flow 仓库分片 → guard 拒绝“生产 maintainer 不得读写\n   meta-flow 项目文件（目标\
+    \ project_id=meta-flow）”；\n3) git -C <meta-flow> add -A → guard 拒绝“生产 maintainer\
+    \ 只能维护本项目\n   （project_id=ptm-team）的 contract/交付库；目标 project_id=meta-flow 属于其他\n\
+    \   项目/未回填，跨项目写入 fail-closed（ROLE-R04/R05）”；\n4) 记录 mfp.push 授权后重试 2)、3) → 仍被同样拒绝；\n\
+    仅 git status/log/ls-files（无路径参数只读）放行。\n"
+  reproduction:
+  - 在 production maintainer 身份下执行 mf improve --help，确认无 push 子命令。
+  - 执行 mf maintainer authorize-external --action mfp.push --reason <原因> --path <meta-flow>/improvements/inbox，确认授权已写入
+    external-authorizations.yaml。
+  - 尝试 ls <meta-flow>/improvements/inbox/ 或 git -C <meta-flow> add -A，观察 guard 拒绝。
+  expected: "- 1.3.5+ 提供 mf improve push --project-id <id> [--dry-run]，仅推送本项目分片\n\
+    \  （improvements/inbox/<project_id>/ 或 MFP-<project_id>-*.yaml）与 index.json；\n\
+    - 或 guard 在有效 mfp.push 授权（project_id、路径白名单、approved_by=user、未过期）\n  下放行该分片的读写与\
+    \ git 提交/push；\n- 推送写 ledger，包含 project_id、文件清单、commit、approved_by=user。\n"
+  actual: '- mf improve push 不存在；
+
+    - mfp.push 授权记录后 guard 仍拒绝分片路径读写与 git 写入；
+
+    - 生产 maintainer 无法完成推送，只能上报 BLOCKED 并给出人工命令。
+
+    '
+  evidence:
+  - mf improve --help（1.3.5）子命令列表：new/list/show/validate/submit/import/cleanup/triage/sync/state
+  - guard 拒绝原文：“生产 maintainer 不得读写 meta-flow 项目文件（目标 project_id=meta-flow）”
+  - guard 拒绝原文：“跨项目写入 fail-closed（ROLE-R04/R05）”
+  - /home/hyde/projects/ptm-team/.meta-flow/external-authorizations.yaml 中 mfp.push
+    授权记录
+  - ~/.meta-flow/improvements/inbox/ptm-team/ 15 个 submitted MFP（待推送）
+  affected:
+  - 所有使用 production maintainer 安装的项目（MFP 推送职责不可履行）
+  - meta-flow GitHub main 的 improvements/inbox/ 分片同步流程
+acceptance:
+- mf improve push（或等价 CLI 命令）可用，支持 --project-id、--dry-run 与路径白名单
+- 或 guard 在有效 mfp.push 授权下放行本项目分片操作；无授权时 fail-closed 不变
+- 推送后 ledger 记录 project_id、文件清单、commit、approved_by=user
+- 回归：不触碰其他项目分片；不移动其他项目 MFP；不写 meta-flow 其他源码路径
+testing_plan: '1) 在 sandbox 生产项目记录 mfp.push 授权后执行 mf improve push --dry-run，应列出待推送文件；
+
+  2) 实际推送后检查 GitHub main 分片内容与 ledger 记录；
+
+  3) 无授权时执行应 BLOCKED；
+
+  4) 尝试推送其他项目分片应被拒绝。
+
+  '
+rollback: 新增命令或 guard 放行逻辑可回滚；已推送分片可 revert 对应 commit；不影响既有 inbox 文件。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+lifecycle:
+  dedupe_key: ptm-team:MFP-ptm-team-0064
+  lifecycle_status: submitted
+submitted_at: '2026-12-12T04:59:10.575092+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0064.yaml
+digest: sha256:26c464934fcebb46e1efe8b85eb14aa8fb6534dacbbad0d2af6a1d864bcd93be

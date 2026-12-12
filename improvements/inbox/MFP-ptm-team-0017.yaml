@@ -1,0 +1,64 @@
+id: MFP-ptm-team-0017
+title: release 版本一致性校验硬编码 src/meta_flow/__init__.py，非 meta-flow 交付库需伪造兼容文件
+status: submitted
+priority: should
+category: feature
+classification: undecided
+source:
+  project: ptm-team
+  role: manager
+  created_by: manager
+  created_at: '2026-12-03T06:09:01.458753+00:00'
+  mf_version: 1.3.1
+  platform: linux
+  agent: manager
+problem: '`mf release freeze/check` 的 MFP-0028 版本一致性校验在 verify.py 中硬编码 `SOURCE_VERSION_REL
+  = Path("src/meta_flow/__init__.py")`，该路径是 meta-flow 自身源码位置。 对其他交付库（ptm-team、ptm-atomic
+  等）执行发布校验时，无论项目实际源码版本文件在哪里， 都会要求存在 `src/meta_flow/__init__.py` 且 `__version__` 等于发布版本；缺失即失败，
+  且 verify.py 明确“版本一致性属技术校验，--force 不可绕过”。结果是非 meta-flow 项目 必须伪造一个与自身无关的兼容文件才能发布，或无法发布。'
+context:
+  scenario: ptm-team 0.0.4 发布：delivery.yaml、RELEASE-NOTES.md、pyproject.toml（已对齐 0.0.4）
+    与 script/ptm_team/__init__.py 的 __version__ 均为 0.0.4；ptm-atomic 同样对齐。 但 `mf release
+    check --version 0.0.4 --source-dir ptm-team` 报 `source_version：src/meta_flow/__init__.py
+    不存在`；`mf release freeze --force` 仍以同一原因失败。
+  reproduction:
+  - cd /home/hyde/projects/ptm-team && mf release check --version 0.0.4 --source-dir
+    ptm-team --json
+  - cd /home/hyde/projects/ptm-team && mf release freeze --version 0.0.4 --source-dir
+    ptm-team --task R0-P4-T084 --force --approved-by user
+  expected: release 版本单源校验应使用项目声明的源码版本文件：可从 delivery.yaml 新字段、 pyproject 项目名映射或自动探测（如
+    script/<pkg>/__init__.py、src/<pkg>/__init__.py） 获取；对不存在的路径不应硬失败。meta-flow 自身仍校验
+    src/meta_flow/__init__.py。
+  actual: 硬编码 src/meta_flow/__init__.py；ptm-team 运行时版本在 script/ptm_team/__init__.py，
+    ptm-atomic 在 src/atomic_ops/__init__.py。freeze 的 --force 不绕过该技术校验， 只能新增无业务意义的兼容文件
+    src/meta_flow/__init__.py（当前 workaround）。
+  evidence:
+  - meta_flow/verify.py:425-433（PYPROJECT_REL / SOURCE_VERSION_REL 常量与解析函数）
+  - meta_flow/verify.py:1034-1048（MFP-0028 校验；注释：版本一致性属技术校验，--force 不可绕过）
+  - mf release check 0.0.4 输出：source_version=缺失（期望 0.0.4）
+  - ptm-team R0-P4-T100：新增 src/meta_flow/__init__.py 兼容文件作为 workaround
+  affected:
+  - 所有非 meta-flow 交付库的 mf release freeze/check（当前 ptm-team 0.0.4、ptm-atomic 0.0.4）
+  - release 记录与 tag 前版本门禁
+acceptance:
+- 校验路径可由项目配置（delivery.yaml 字段或等价机制）指定，或按 pyproject 自动探测源码版本文件
+- 对不适用交付库不再硬失败；meta-flow 自身发布仍校验 src/meta_flow/__init__.py
+- 版本不一致时仍必须失败（负向不回归）
+- 兼容已有 release 清单与 MFP-0028 单源语义
+testing_plan: 用 ptm-team/ptm-atomic fixture 跑 freeze/check（配置路径与自动探测两种）； meta-flow
+  自身发布回归；缺失版本文件与版本不一致的负向用例；--force 语义回归。
+rollback: 保留当前硬编码路径作为 fallback；若新探测失败可回退到显式报错，不静默通过。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-12-03T06:09:47.326844+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0013.yaml
+digest: sha256:6cf08552bec43b2a603e47f5677806b1ae23d7ba0975cb1fdf7f6c5d55b8bdca

@@ -1,0 +1,60 @@
+id: MFP-ptm-team-0063
+title: meta-flow 角色提示词与知识术语补充三层次项目定义（开发工具项目/本项目/生产项目）
+status: submitted
+priority: should
+category: feature
+classification: undecided
+source:
+  project: ptm-team
+  role: designer
+  created_by: designer
+  created_at: '2026-12-12T03:45:00.000000+00:00'
+  mf_version: 1.3.3
+  platform: linux
+  agent: designer
+problem: meta-flow 的角色提示词（manager/designer/maintainer/worker）与知识术语只区分“项目/contract/交付库/子项目”，
+  未定义“开发工具项目（meta-flow 自身）/本项目（使用 mf 的项目）/生产项目（本项目安装所在项目）”三层次。 安装在不同项目中的 agent 容易把生产项目的数据问题当作本项目源码问题修复，或把本项目工具缺口
+  报错到错误层级；本次 T284 设计边界确认即出现该问题（影响分析一度聚焦生产项目数据而非规则/工具）。
+context:
+  scenario: 三层次定义：①开发工具项目=meta-flow 自身，工具缺口提交 MFP 由 maintainer 修复；②本项目/该项目= 使用 meta-flow
+    的项目（当前=ptm-team，含 ptm-contract、ptm-team、ptm-atomic、ptm-cases；若 mf 安装在其它项目， 则等于该项目的
+    project_id）；③生产项目=本项目安装/落地所在的项目，例如 tgfw-ptm，生产项目问题由该项目中的 agent（如 ptm-tde）按升级指导/数据处理指导整改。特殊情形：mf
+    安装在 meta-flow 自身时，源项目=本项目=meta-flow， 生产项目=安装所在项目 id（例如 ptm-team）。
+  reproduction:
+  - 在 ptm-team 项目中进行 T284 设计时，用户明确“生产项目 tgfw-ptm 的数据错乱不需要本项目修复，只出规则和升级指导”。
+  - 检查角色提示词与 knowledge 术语，未找到三层次项目定义与问题归属规则。
+  - 设计任务只能把术语写入 contract 设计文档，无法通过 mf knowledge add 写入（knowledge 命令仅限 manager）。
+  expected: '- 角色提示词模板与知识库包含三层次项目定义、示例与问题归属规则； - 生产项目问题只出升级指导/数据处理指导，由生产项目 agent 整改，不由本项目直接修数据；
+    - mf 安装到其它项目时，角色能正确解释源项目/本项目/生产项目； - 工具缺口提交 MFP，不在本项目直接改 meta-flow 源码。'
+  actual: '- 现有角色提示词只区分项目/contract/交付库/子项目，未定义三层次； - 生产项目问题归属没有明确条款，容易越界修复或漏报； - 本次用户决策只能记录在
+    ptm-contract 设计文档与 handoff，待本项目 manager 写入 knowledge。'
+  evidence:
+  - architecture/ptm-tde/DESIGN-TDE-PC-CONTRACT-001.md §2（三层次项目术语与问题归属规则）
+  - roadmap/R0/phases/P4/tasks/T284/handoff.md（用户 2026-12-12 决策记录）
+  - 用户 2026-12-12 对话：术语定义与“生产项目问题由生产项目 agent 整改”
+  affected:
+  - 所有安装 meta-flow 的项目与角色提示词（manager/designer/maintainer/worker）
+  - meta-flow 知识术语与项目身份文档
+acceptance:
+- meta-flow-contract/knowledge/KNOWLEDGE.yaml 增加三条术语：开发工具项目、本项目/该项目、生产项目
+- 角色提示词源模板（CLAUDE.manager/designer/maintainer/worker）加入三层次定义、示例与问题归属规则
+- 项目身份/工作区文档说明三层次含义与“生产项目问题→升级指导书、工具缺口→MFP”的边界
+- 回归：现有单项目、多子项目、contract/交付库语义不变；安装到 sandbox 项目可正确解释三层次
+testing_plan: 1) 检查角色提示词渲染结果包含三层次术语与归属规则； 2) 在 ptm-team 安装后任务包 knowledge 带出三条术语； 3)
+  在 meta-flow-sandbox 项目安装后，确认本项目=该项目 id、生产项目解释正确； 4) 回归现有角色边界规则（designer 不自授权、worker
+  不越界写等）不受影响。
+rollback: 模板与术语变更可回滚到上一版；新增术语条目可置 status=inactive；不影响既有任务包结构。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+submitted_at: '2026-12-12T03:51:28.158377+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0063.yaml
+digest: sha256:9903cec9d50633413985fc9e83770d3cbc31b099a4c8fea5233d0cd57713ac8d

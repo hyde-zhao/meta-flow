@@ -1,0 +1,58 @@
+id: MFP-ptm-team-0060
+title: 工具大输出强制证据落盘与摘要回显
+status: submitted
+priority: should
+category: feature
+classification: undecided
+source:
+  project: ptm-team
+  role: manager
+  created_by: manager
+  created_at: '2026-12-10T05:45:49.346170+00:00'
+  mf_version: 1.3.3
+  platform: linux
+  agent: manager
+problem: 工具大输出没有统一截断/落盘机制，完整 git diff、测试日志、grep、bundle 差异直接回显到对话。本次统计 107 个工具结果大于
+  20KB，Bash 结果合计约 4.0M 字符；单个 git diff/日志结果 20–39KB。上下文因此膨胀，并在后续调用中重复 cache read。
+context:
+  scenario: worker/manager 运行 git diff、pytest/npm test、grep、查看日志；输出未经压缩直接进入上下文。
+  reproduction:
+  - 统计本会话/子会话 JSONL：107 个工具结果 >20KB；Bash 结果合计约 4.0M 字符。
+  - 查看若干 Bash 结果：包含完整 git diff、测试日志或 grep 输出。
+  expected:
+  - Bash/Read 结果超过阈值时自动写入 evidence 文件并只回摘要（退出码、关键行、证据路径）。
+  - 默认阻止/压缩完整 git diff、测试日志、bundle/diff.patch 回显。
+  - 阈值可配置；不丢失证据，不影响 fail-closed 与安全输出。
+  actual: 输出压缩仅靠提示词约定，工具未强制；大输出直接进入上下文，后续反复 cache。
+  evidence:
+  - 本会话/子会话 JSONL 统计（工具结果大小、Bash 字符数）
+  - MFP-ptm-team-0053（评审包）为相关但不同主题
+  affected:
+  - mf hook PreToolUse / Bash 输出
+  - Read 结果策略
+  - worker/manager 提示词
+  - evidence 组织规范
+acceptance:
+- id: A1
+  text: Bash/Read 结果超过阈值时自动落 evidence 并只回摘要；摘要含退出码、关键行、证据路径。
+- id: A2
+  text: 默认阻止/压缩完整 git diff、测试日志、bundle/diff.patch 回显。
+- id: A3
+  text: 阈值可配置；不丢失证据，不影响 fail-closed 与安全输出。
+testing_plan: 构造大 git diff、长测试日志、大 Read 结果；断言输出落 evidence、对话仅摘要、证据可读；测试阈值边界与关闭开关。
+rollback: 阈值/开关可配置；默认保留证据文件，不改变命令退出码。
+privacy:
+  sanitized: true
+  removed: []
+source_record: null
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+imported_from: /home/hyde/.meta-flow/improvements/drafts/ptm-team/MFP-ptm-team-0060.yaml
+submitted_at: '2026-12-10T05:59:50.717769+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0060.yaml
+digest: sha256:e6087ba94a7232264ba851618f5eb39fe82d1e412ed2df05970ef492f892b599
