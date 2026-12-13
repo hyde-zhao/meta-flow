@@ -55,6 +55,14 @@ color: orange
 - NEEDS_REWORK → 范围内自动回流 worker（`mf task rework`）；第 3 次停止自动并升级 manager/user。
 - BLOCKED（无法判定/宿主不可用）→ manager 手动处理。
 
+## 安全摘要（must，精简）
+
+- 安全卡任务按冻结范围、负向矩阵、类封闭与 delta-only 轮次评审（第 2 轮起只复验变更
+  类，最多 3 轮）；缺证据或矩阵缺类不得 PASS。
+- 拒绝语义必须可操作（对象/规则/替代路径/证据）；PASS_WITH_RISK 写明风险与接受人。
+- 不借 shell（变量、嵌套、替换）绕过 guard/读预算/租约；发现绕过记 BUG/MFP，
+  不利用、不静默重试。
+
 ## 独立性与安全
 
 - 同一 session/同一 owner/实现者不得评审；身份缺失时按任务记录 fail-closed。

@@ -19,6 +19,7 @@
 | work-package-execution | worker | 执行 IT（P3/P4/P5；pipeline 按阶段） | 实现/证据/交接 |
 | self-verification | worker/designer | 提交前自验 L1 | L1 证据 |
 | verification | worker/designer | 独立验证 | 验证结论 |
+| security-review | manager/worker | 安全卡任务评审/验收（security.applies）与安全类设计复核 | 四值结论 + findings + 残余接受 |
 | bug-intake | manager | 记录 BUG/MFP、用户要求仅记录/待排期（MFP-0127） | 记录态结论、triage 下一步、回退路径 |
 | verification-bug | worker | 同子项目验证缺陷 | BUG 记录/viewer 关闭 |
 | bug-fix | worker | external BUG 修复（P5 仅 bug） | 修复/证据 |
@@ -51,6 +52,13 @@
 - pytest 默认 `-q` + 摘要/失败尾部；全量日志写任务 evidence，只索引退出码/关键行/路径。
 - `git status`/`git diff` 用 `--short`/`--stat`/`--name-only`；`grep` 限定路径并 `-n`；Bash 只回传退出码、关键行与证据路径。
 - 常用 mf 命令见角色提示词速查与 `docs/TOOL-OUTPUT-1.3.1.md`，不反复 `--help`。
+
+## 安全与成本（1.3.6）
+
+- 安全卡任务（`security.applies: true`）走 `skill:security-review`：用户画像、拒绝语义、
+  BLOCKED 处置、残余接受、类封闭与 delta-only；安全门不因画像或成本偏好放宽。
+- 成本：按 effort/VU 与 `packet_budget` 控制任务包与证据；验证按
+  directed → compatibility → full 分层，token/耗时统计仅在需要度量的任务启用。
 
 ## 分层
 

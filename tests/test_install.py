@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 import yaml
@@ -46,9 +47,62 @@ def test_bootstrap_creates_store(mf_env):
     assert (home / "agents" / "worker.md").is_file()
     assert (home / "agents" / "reviewer.md").is_file()
     assert (home / "templates" / "standards" / "CONTEXT.md").is_file()
+    # T107 A1/A3 + T114/MFP-0151：包内 standards 目录模板文件应被 bootstrap 分发；
+    # 同名内嵌常量不得遮蔽源文件（BUGS.md/CONTEXT.md 分发新内容与版本头）。
+    assert (home / "templates" / "standards" / "SECURITY.md").is_file()
+    source = Path(__file__).resolve().parents[1]
+    bugs_standard = source / "templates" / "standards" / "BUGS.md"
+    context_standard = source / "templates" / "standards" / "CONTEXT.md"
+    bugs_global = home / "templates" / "standards" / "BUGS.md"
+    context_global = home / "templates" / "standards" / "CONTEXT.md"
+    assert bugs_global.read_text(encoding="utf-8") == bugs_standard.read_text(
+        encoding="utf-8"
+    )
+    assert context_global.read_text(encoding="utf-8") == context_standard.read_text(
+        encoding="utf-8"
+    )
+    assert "template_version: 1.3.6" in bugs_standard.read_text(encoding="utf-8")
+    assert "triage" in bugs_standard.read_text(encoding="utf-8")
+    assert "template_version: 1.3.6" in bugs_global.read_text(encoding="utf-8")
+    assert "triage" in bugs_global.read_text(encoding="utf-8")
+    assert "template_version: 1.3.6" in context_standard.read_text(encoding="utf-8")
+    assert "会话角色锚点" in context_standard.read_text(encoding="utf-8")
+    assert "template_version: 1.3.6" in context_global.read_text(encoding="utf-8")
+    assert "会话角色锚点" in context_global.read_text(encoding="utf-8")
     manifest = yaml.safe_load((home / "manifest.yaml").read_text(encoding="utf-8"))
     assert manifest["repo_url"]
     assert manifest["template_version"]
+
+
+def test_bootstrap_source_standard_files_override_embedded_constants(
+    tmp_path, monkeypatch
+):
+    """T114/MFP-0151：同名内嵌常量不得静默遮蔽包内 templates/standards 文件。"""
+    from meta_flow import templates
+
+    home = tmp_path / "global"
+    monkeypatch.setenv("META_FLOW_HOME", str(home))
+    # 模拟旧版内嵌常量：修复前 bootstrap 会分发这些旧内容并遮蔽源模板文件。
+    monkeypatch.setitem(templates.STANDARDS, "BUGS.md", "# 内嵌旧版 BUGS\n")
+    monkeypatch.setitem(templates.STANDARDS, "CONTEXT.md", "# 内嵌旧版 CONTEXT\n")
+
+    bootstrap()
+
+    source = Path(__file__).resolve().parents[1] / "templates" / "standards"
+    expected = {
+        "BUGS.md": ("template_version: 1.3.6", "triage", "内嵌旧版 BUGS"),
+        "CONTEXT.md": (
+            "template_version: 1.3.6",
+            "会话角色锚点",
+            "内嵌旧版 CONTEXT",
+        ),
+    }
+    for name, (version_marker, content_marker, embedded_marker) in expected.items():
+        content = (home / "templates" / "standards" / name).read_text(encoding="utf-8")
+        assert content == (source / name).read_text(encoding="utf-8")
+        assert version_marker in content
+        assert content_marker in content
+        assert embedded_marker not in content
 
 
 def test_install_manager(mf_env):
@@ -455,6 +509,110 @@ def test_upgrade_dry_run_is_idempotent(mf_env):
 
     assert first["plan"]["mutations"] == 0
     assert first["plan"] == second["plan"]
+
+
+def test_upgrade_dry_run_reports_managed_file_states(mf_env):
+    """T107/0145 A2：dry-run 输出 identical/template_newer/customized + 差异摘要
+    + .new 路径，且不写入任何文件。"""
+    home = mf_env["home"]
+    project = mf_env["project"]
+    sub = project / "frontend"
+    install_worker(sub, "frontend", workspace_root=project)
+    upgrade_project(sub, force=True)  # 稳定基线：镜像与安装记录一致
+
+    # template_newer：全局模板更新，项目镜像仍是未定制的旧模板。
+    (home / "agents" / "worker.md").write_text("# 新版 worker\n", encoding="utf-8")
+    # customized：项目镜像被本地修改。
+    reviewer = sub / ".claude" / "agents" / "reviewer.md"
+    reviewer.write_text("本地定制 reviewer\n", encoding="utf-8")
+
+    result = upgrade_project(sub, dry_run=True)
+    plan = result["plan"]
+    states = plan["managed_files"]
+
+    assert ".claude/agents/worker.md" in states["template_newer"]
+    assert ".claude/agents/reviewer.md" in states["customized"]
+    assert ".claude/agents/reviewer.md.new" in states["sidecars"]
+    diff = states["diffs"][".claude/agents/reviewer.md"]
+    assert diff["added"] >= 1 and diff["removed"] >= 1
+    worker_info = next(
+        item for item in plan["agents"] if item["path"].endswith("worker.md")
+    )
+    assert worker_info["template_status"] == "template_newer"
+    assert worker_info["diff_summary"]["added"] >= 1
+
+    # dry-run 只读：定制内容与全局模板均未被写入。
+    assert reviewer.read_text(encoding="utf-8") == "本地定制 reviewer\n"
+    assert not (sub / ".claude" / "agents" / "reviewer.md.new").exists()
+
+
+def test_upgrade_force_writes_sidecar_for_customized_file(mf_env):
+    """T107/0145 A2：--force 刷新定制受管文件时保留 .bak 与新模板 .new 副本。"""
+    from meta_flow import templates
+
+    project = mf_env["project"]
+    sub = project / "frontend"
+    install_worker(sub, "frontend", workspace_root=project)
+    upgrade_project(sub, force=True)
+    reviewer = sub / ".claude" / "agents" / "reviewer.md"
+    custom = "本地定制 reviewer\n"
+    reviewer.write_text(custom, encoding="utf-8")
+
+    result = upgrade_project(sub, force=True)
+
+    assert reviewer.read_text(encoding="utf-8") == templates.AGENT_REVIEWER
+    assert reviewer.with_suffix(".md.bak").read_text(encoding="utf-8") == custom
+    sidecar = reviewer.with_suffix(".md.new")
+    assert sidecar.read_text(encoding="utf-8") == templates.AGENT_REVIEWER
+    assert (
+        ".claude/agents/reviewer.md.new"
+        in result["plan"]["managed_files"]["sidecars"]
+    )
+
+
+def test_upgrade_without_force_refuses_customized_file(mf_env):
+    """T107/0145 A2 负向：定制受管文件在非 --force 时 fail-closed，不静默覆盖。"""
+    from meta_flow.install import InstallError
+
+    project = mf_env["project"]
+    sub = project / "frontend"
+    install_worker(sub, "frontend", workspace_root=project)
+    upgrade_project(sub, force=True)
+    reviewer = sub / ".claude" / "agents" / "reviewer.md"
+    reviewer.write_text("本地定制 reviewer\n", encoding="utf-8")
+
+    with pytest.raises(InstallError):
+        upgrade_project(sub)
+
+    assert reviewer.read_text(encoding="utf-8") == "本地定制 reviewer\n"
+
+
+def test_global_template_version_report_flags_stale_headers(mf_env):
+    """T107/0145 A3：全局模板版本头清单化，缺头/版本落后输出 warning。"""
+    from meta_flow import __version__
+    from meta_flow.install import global_template_version_report
+
+    home = mf_env["home"]
+    standards = home / "templates" / "standards"
+    (standards / "T107-OK.md").write_text(
+        f"<!-- template_version: {__version__} -->\n", encoding="utf-8"
+    )
+    (standards / "T107-STALE.md").write_text(
+        "<!-- template_version: 0.0.1 -->\n", encoding="utf-8"
+    )
+    (standards / "T107-LEGACY.md").write_text("# 无版本头\n", encoding="utf-8")
+
+    report = global_template_version_report()
+
+    assert report["tool_version"] == __version__
+    by_path = {item["path"]: item["template_version"] for item in report["templates"]}
+    assert by_path["templates/standards/T107-OK.md"] == __version__
+    assert by_path["templates/standards/T107-STALE.md"] == "0.0.1"
+    assert by_path["templates/standards/T107-LEGACY.md"] is None
+    assert "templates/standards/T107-STALE.md" in report["stale"]
+    assert "templates/standards/T107-LEGACY.md" in report["stale"]
+    assert any("缺 template_version 头" in item for item in report["warnings"])
+    assert any("0.0.1" in item for item in report["warnings"])
 
 
 def test_upgrade_cli_reports_global_template_backups(mf_env, monkeypatch, capsys):

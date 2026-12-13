@@ -4,7 +4,7 @@
 
 ## 状态
 
-**v1.3.5 / R3 1.3.x（P4：MFP 生命周期、state 投影、归档 VR 与评审读取链）**。当前已实现安装/升级、工作区、MFP、P1–P6 发布列车、WIDP、角色/守卫/状态/发布可用性治理、后台任务心跳/监视与质量/控制闭环：
+**v1.3.6 / R3 1.3.x（P4：安全提示词/证据治理/模板治理与 1.3.6 变更包）**。当前已实现安装/升级、工作区、MFP、P1–P6 发布列车、WIDP、角色/守卫/状态/发布可用性治理、后台任务心跳/监视与质量/控制闭环：
 
 ```text
 mf bootstrap
@@ -41,26 +41,30 @@ mf role --as <role> --reason <text>   # 仅用户终端
 mf hook pretool / mf hook session-start
 ```
 
-1.3.5 聚焦 R3 P4 维护范围（REQ-0030/0031/0032；跳过 1.3.4，用户 2026-12-10
-决定）：MFP 生命周期（生产 new/submit 路径与 ID、导入冲突/重编号、消费去重、
-移动登记、cleanup/reconcile）、state 投影（rejected 不进入 rework/next_action）、
-归档 VR legacy warning 与 doctor P1–P6、评审/验证读取链与 guard 读/写分类
-（CHG-0034 最小门卫）、maintainer-standalone 入口/文档（MFP-0133）；生产
-`project_id` 改为按注册身份解析（BUG-0036，T087/T088 V1b 复验）。
-**已知问题/未交付**：T057 B-push 与 MFP-quant-lab-0023 延后（生产 MFP 仍走
-全局 inbox + meta-flow maintainer 归档）；归档 VR legacy warning（可用
-`mf verify migrate-archive` 显式迁移）；R16 `+` 前缀 shell 选项残余
-（wontfix → R4/1.3.6，接受人 user+manager，`BUG-0034` 跟踪）；BUG-0035
-（open，major，既有观察）launcher chdir（`env -C`/`sudo -D`）不更新读 base；
-1.3.5 独立验证 V1 首轮 NEEDS_REWORK 已由 T087/T088 修复并以 V1b PASS
-（UAT 最终门由发布门确认）。
-1.3.3 为 R3 P4 watch 终态、生产 maintainer 与任务链（REQ-0032；历史），
-1.3.2 为发布/升级链、派发批次与记录模式治理（REQ-0031；历史）。1.3.1 为
-上下文与文档冗余治理（REQ-0030；历史）。1.3.0 为 R3 首发（SP-01..05；历史）。
-1.3.5 非目标：T057 B-push/quant 0023、R4 安全硬化（branch guard/外部动作
-绕过）、成本治理（MFP-0116/0117/0120）、release 工具化。发布门残余风险
-（用户确认）：R16 残余、CHG-0034 门卫只防自家子 agent 误操作/不防第三方/
-不追求完备性、1.3.3 及更早已接受风险不变（preflight 记录非防篡改（R4 签名）、
+1.3.6 聚焦安全提示词/证据治理/模板治理与发布/任务链硬化（R3-P4-T099–T114；
+用户画像 `USER-PROFILE-1.3.6-v1` 只影响协作节奏/证据粒度/成本偏好）：
+安全提示词/skills 与模板（agents 安全摘要、`security-review`、DISPATCH/TASK/
+VERIFICATION 字段、standards SECURITY/AGENT-SKILL-CONTRACT/IMPROVEMENTS/
+SECURITY-CARD v3/NEGATIVE-MATRIX）、证据治理（`evidence_summary`、verify
+evidence bundle 基座、fix 前置 verify evidence）、MFP 分层与 inbox 治理
+（0009/0147）、模板治理（模板版本头、`mf upgrade --dry-run` 三态、
+`mf doctor --global`、`mf bootstrap` 源模板优先，0145/MFP-0151）、发布链
+（release 窗口/聚合门/发布单卡/一次授权）、任务链与并行快照最小隔离、
+archive move 受控授权、跨 PC 路径可移植（0146）、BUG-0035/MFP-0052
+launcher chdir 修复、BUG-0037 submit 快照修复（T113）。
+**已知问题/未交付**：BUG-0034 R16 `+` 前缀 shell 选项残余（wontfix，接受人
+user+manager，目标后续版本）沿用；MFP-0124 按 R3 计划排期、MFP-0146 残余由
+发布门复核；BUG-0037 为 external `pending_user_close`（终关待用户显式确认）；
+T107 不单独声称闭环，以 T114 闭环为准（MFP-0151）；1.3.5 及更早已接受风险
+不变。
+1.3.5 为 MFP 生命周期、state 投影、归档 VR 与评审读取链（历史），1.3.3 为
+watch 终态、生产 maintainer 与任务链（历史），1.3.2 为发布/升级链、派发批次
+与记录模式治理（历史），1.3.1 为上下文与文档冗余治理（历史），1.3.0 为 R3
+首发（历史）。
+1.3.6 非目标：R4 安全硬化（branch guard/外部动作绕过）、成本治理
+（MFP-0116/0117/0120）、release 工具化。发布门残余风险（用户确认）：
+R16 残余、CHG-0034 门卫只防自家子 agent 误操作/不防第三方/不追求完备性、
+1.3.3/1.3.5 及更早已接受风险不变（preflight 记录非防篡改（R4 签名）、
 MFP-0011 并行快照（P5）、宿主 `worktree.bgIsolation` 语义、1.3.1 W4
 PASS_WITH_RISK、BUG-0026/0019/0020 等）。R2 1.2.x（1.2.0 首发 P1–P6/WIDP；
 1.2.1–1.2.3 热修复与增量）、R1 1.1.x 与 R0 1.0.x 历史见
@@ -72,13 +76,14 @@ PASS_WITH_RISK、BUG-0026/0019/0020 等）。R2 1.2.x（1.2.0 首发 P1–P6/WID
 
 ```bash
 UV_NO_CACHE=1 uv tool install --force git+ssh://git@github.com/hyde-zhao/meta-flow@main
-mf --version        # 应为 1.3.5
+mf --version        # 应为 1.3.6
 mf bootstrap
 ```
 
-> 1.3.5 为 R3 P4 维护发布；发布后可用 `@v1.3.5` 安装。1.3.4 已跳过（用户
-> 2026-12-10 决定）。1.3.3 为 R3 P4 维护发布（历史），1.3.2 为 R3 P4 维护发布
-> （历史），1.3.1 为 R3 P4 维护发布（历史），1.3.0 为 R3 首发（历史）。同版本号源码迭代必须带
+> 1.3.6 为 R3 P4 维护发布；发布后可用 `@v1.3.6` 安装。1.3.5 为上一 P4 维护
+> 发布（历史）。1.3.4 已跳过（用户 2026-12-10 决定）。1.3.3 为 R3 P4 维护
+> 发布（历史），1.3.2 为 R3 P4 维护发布（历史），1.3.1 为 R3 P4 维护发布
+> （历史），1.3.0 为 R3 首发（历史）。同版本号源码迭代必须带
 > `UV_NO_CACHE=1` 或 `--reinstall`（MFP-0029）。
 
 生成 `~/.meta-flow/`：

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 
 import pytest
@@ -255,6 +256,93 @@ def test_cli_doctor_global(tmp_path, monkeypatch):
     assert main(["doctor", "--global"]) == 0
 
 
+def test_cli_doctor_global_reports_template_versions(tmp_path, monkeypatch, capsys):
+    """T107/0145 A3：doctor --global 输出模板版本清单与滞后 warning（非 error）。"""
+    home, _ = _prepare(tmp_path, monkeypatch)
+    assert main(["bootstrap"]) == 0
+    stale = home / "templates" / "standards" / "T107-STALE.md"
+    stale.write_text("<!-- template_version: 0.0.1 -->\n", encoding="utf-8")
+    capsys.readouterr()
+
+    assert main(["doctor", "--global", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["ok"] is True
+    assert any("0.0.1" in warning for warning in data["warnings"])
+    assert any(
+        item["path"] == "templates/standards/T107-STALE.md"
+        for item in data["template_versions"]
+    )
+    assert "templates/standards/T107-STALE.md" in data["template_version_stale"]
+
+
+def test_cli_upgrade_dry_run_reports_managed_states(tmp_path, monkeypatch, capsys):
+    """T107/0145 A2：upgrade --dry-run 首行给出三态计数，JSON 计划含 .new 路径。"""
+    from meta_flow.install import upgrade_project
+
+    _, project = _prepare(tmp_path, monkeypatch)
+    assert main(["bootstrap"]) == 0
+    install_root(project)
+    upgrade_project(project, force=True)  # 稳定基线
+    custom = project / ".claude" / "agents" / "reviewer.md"
+    custom.write_text("本地定制 reviewer\n", encoding="utf-8")
+
+    capsys.readouterr()
+    assert main(["upgrade", "--project-dir", str(project), "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    first, payload = out.split("\n", 1)
+    assert "customized=1" in first
+    plan = json.loads(payload)
+    assert ".claude/agents/reviewer.md" in plan["managed_files"]["customized"]
+    assert ".claude/agents/reviewer.md.new" in plan["managed_files"]["sidecars"]
+
+
+def test_cli_doctor_process_flags_evidence_thresholds(
+    tmp_path, monkeypatch, capsys
+):
+    """0143：doctor process 对活动任务原始日志超阈值返回非零并给出证据路径。"""
+    _, project = _prepare(tmp_path, monkeypatch)
+    assert main(["bootstrap"]) == 0
+    assert (
+        main(["install", "claude", "--project-dir", str(project), "--init-contract"])
+        == 0
+    )
+    contract = project / "project-contract"
+    current = json.loads(
+        (contract / "state" / "current.json").read_text(encoding="utf-8")
+    )
+    bundle = (
+        contract
+        / "roadmap"
+        / current["roadmap"]
+        / "phases"
+        / current["phase"]
+        / "tasks"
+        / "T001"
+    )
+    (bundle / "evidence").mkdir(parents=True)
+    (bundle / "TASK.yaml").write_text(
+        "id: R1-P1-T001\nstatus: in_progress\nkind: implement\n",
+        encoding="utf-8",
+    )
+    (bundle / "evidence" / "run.log").write_bytes(b"x" * (300 * 1024))
+    capsys.readouterr()
+    assert main(["doctor", "--path", str(project), "process"]) == 1
+    out = capsys.readouterr().out
+    assert "原始日志/运行产物超阈值" in out
+    assert "run.log" in out
+
+
+def test_ruff_config_does_not_exclude_evidence() -> None:
+    """A4：ruff exclude 不兜底运行产物/证据目录（0143）。"""
+    import tomllib
+
+    project_root = __file__.rsplit("/tests/", 1)[0]
+    with open(f"{project_root}/pyproject.toml", "rb") as handle:
+        data = tomllib.load(handle)
+    exclude = data["tool"]["ruff"].get("extend-exclude") or []
+    assert all("evidence" not in str(item) for item in exclude), exclude
+
+
 def test_cli_role_unbound(tmp_path, monkeypatch):
     _prepare(tmp_path, monkeypatch)
     assert main(["role", "--path", str(tmp_path / "empty")]) == 2
@@ -362,6 +450,47 @@ def test_cli_status_reports_context_boundary(tmp_path, monkeypatch, capsys):
     assert "可读区:" in out
     assert "评审门:" in out
     assert "contract/tasks" not in out
+
+
+def test_cli_status_lists_draft_manager_pending(tmp_path, monkeypatch, capsys):
+    """A2/0044：mf status 显式列出 draft/待 manager 激活任务与激活提示。"""
+    _, project = _prepare(tmp_path, monkeypatch)
+    assert main(["bootstrap"]) == 0
+    install_root(project)
+    workspace_init(project, "Demo")
+    contract = project / "demo-contract"
+    bundle = contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / "T001"
+    bundle.mkdir(parents=True)
+    (bundle / "TASK.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "id": "R1-P1-T001",
+                "title": "待激活草稿",
+                "kind": "implement",
+                "status": "draft",
+                "owner_role": "worker",
+                "executor_role": "worker",
+                "next_owner": "manager",
+                "roadmap": "R1",
+                "phase": "P1",
+                "delivery": None,
+                "allowed_paths": ["src/**"],
+                "acceptance": [{"id": "A1", "method": "artifact", "expect": "完成"}],
+            },
+            sort_keys=False,
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+
+    capsys.readouterr()
+    assert main(["status", "--path", str(project)]) == 0
+    out = capsys.readouterr().out
+    assert "待 manager 激活" in out
+    assert "R1-P1-T001" in out
+    assert "mf task release" in out
+    # next_action 不得误导为“规划下一任务”。
+    assert "规划下一任务" not in out
 
 
 def test_cli_workspace_attach_smoke(tmp_path, monkeypatch, capsys):
@@ -1135,3 +1264,659 @@ def test_cli_release_preflight_reset(tmp_path, monkeypatch, capsys):
     )
     assert "通过状态" in capsys.readouterr().err
     assert record.is_file()
+
+
+def _manager_verify_task(project, monkeypatch):
+    """manager 可执行的 verify 任务（CLI check 只读/受控执行通道）。"""
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("MF_ROLE", "manager")
+    chain = "pytest -q tests/test_cli_chain.py && pytest -q tests/test_cli_other.py"
+    result = create_task(
+        project,
+        "CLI 受控执行",
+        kind="verify",
+        risk="low",
+        owner_role="manager",
+        executor_role="manager",
+        owner_confirmed_by="test",
+        allowed_paths=["tests/**", "evidence/**"],
+        acceptance=[{"id": "A1", "method": "automated", "command": chain}],
+        verify=chain,
+    )
+    task_id = result["task"]
+    start_task(project, task_id)
+    return task_id
+
+
+def test_cli_task_check_robust_no_traceback(tmp_path, monkeypatch, capsys):
+    """A4/0137：CLI check 对 -k 表达式/acceptance 链/非白名单命令不 traceback。"""
+    _, project = _prepare(tmp_path, monkeypatch)
+    assert main(["bootstrap"]) == 0
+    assert main(["install", "claude", "--project-dir", str(project), "--init-contract"]) == 0
+    task_id = _manager_verify_task(project, monkeypatch)
+
+    # acceptance 链第一段：允许执行（临时项目无测试返回非 0），不 traceback。
+    capsys.readouterr()
+    code = main(
+        [
+            "task",
+            "check",
+            task_id,
+            "--project-dir",
+            str(project),
+            "--",
+            "pytest",
+            "-q",
+            "tests/test_cli_chain.py",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    assert "check: exit=" in captured.out
+    assert code != 0
+
+    # 非法 -k 表达式：pytest 自身报错并落证据，CLI 不 traceback。
+    capsys.readouterr()
+    main(
+        [
+            "task",
+            "check",
+            task_id,
+            "--project-dir",
+            str(project),
+            "--",
+            "pytest",
+            "-q",
+            "-k",
+            "a and (b",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    assert "check: exit=" in captured.out
+
+    # 非白名单命令：明确错误、退出码 3、无 traceback。
+    capsys.readouterr()
+    code = main(
+        [
+            "task",
+            "check",
+            task_id,
+            "--project-dir",
+            str(project),
+            "--",
+            "rm",
+            "-rf",
+            "src",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    assert "错误:" in captured.err
+    assert code == 3
+
+
+def test_cli_task_check_docs_readonly_segment(tmp_path, monkeypatch, capsys):
+    """A4/0137：docs 只读段可经 task check 执行；非只读 mf 子命令拒绝。"""
+    if shutil.which("mf") is None:
+        pytest.skip("mf 未安装，跳过只读段子进程检查")
+    _, project = _prepare(tmp_path, monkeypatch)
+    assert main(["bootstrap"]) == 0
+    assert main(["install", "claude", "--project-dir", str(project), "--init-contract"]) == 0
+    contract = project / "project-contract"
+    task_id = _manager_verify_task(project, monkeypatch)
+
+    capsys.readouterr()
+    code = main(
+        [
+            "task",
+            "check",
+            task_id,
+            "--project-dir",
+            str(project),
+            "--",
+            "mf",
+            "docs",
+            "check",
+            "--project-dir",
+            str(contract),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    assert code in {0, 1}
+
+    capsys.readouterr()
+    code = main(
+        [
+            "task",
+            "check",
+            task_id,
+            "--project-dir",
+            str(project),
+            "--",
+            "mf",
+            "task",
+            "submit",
+            "R1-P1-T999",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    assert "错误:" in captured.err
+    assert code == 3
+
+
+def test_cli_docs_doctor_readonly_segment_no_traceback(tmp_path, monkeypatch, capsys):
+    """A4/0137：docs/doctor 只读段异常也转明确错误，不向用户抛 traceback。"""
+    _, project = _prepare(tmp_path, monkeypatch)
+    monkeypatch.chdir(project)
+    assert main(["bootstrap"]) == 0
+    assert main(["install", "claude", "--project-dir", str(project), "--init-contract"]) == 0
+    missing = project / "missing-contract"
+    for argv in (
+        ["docs", "check", "--project-dir", str(missing)],
+        ["doctor", "docs", "--path", str(missing)],
+    ):
+        capsys.readouterr()
+        code = main(argv)
+        captured = capsys.readouterr()
+        assert "Traceback" not in captured.err + captured.out
+        assert code != 0
+
+
+def test_cli_dev_improve_migrate_inbox(tmp_path, monkeypatch, capsys):
+    """A2/0147：mf dev improve migrate-inbox dry-run/apply（maintainer 授权门）。"""
+    home, project = _prepare(tmp_path, monkeypatch)
+    assert main(["bootstrap"]) == 0
+    inbox = home / "improvements" / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    (inbox / "MFP-demo-0001.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "id": "MFP-demo-0001",
+                "title": "历史平铺",
+                "source": {
+                    "project": "demo",
+                    "role": "worker",
+                    "mf_version": "1.3.6",
+                },
+                "problem": "p",
+                "context": {},
+                "acceptance": [{"id": "A1", "method": "artifact", "expect": "ok"}],
+                "testing_plan": "pytest",
+                "privacy": {"sanitized": True, "removed": []},
+            },
+            sort_keys=False,
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("MF_ROLE", "maintainer")
+
+    capsys.readouterr()
+    assert main(["dev", "improve", "migrate-inbox", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["apply"] is False
+    assert (inbox / "MFP-demo-0001.yaml").is_file()
+
+    assert (
+        main(
+            [
+                "dev",
+                "improve",
+                "migrate-inbox",
+                "--apply",
+                "--authorized-by",
+                "user",
+                "--reason",
+                "cli 迁移",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    applied = json.loads(capsys.readouterr().out)
+    assert applied["apply"] is True
+    assert (inbox / "demo" / "MFP-demo-0001.yaml").is_file()
+    assert not (inbox / "MFP-demo-0001.yaml").exists()
+
+
+def test_cli_dev_improve_migrate_inbox_requires_authorization(
+    tmp_path, monkeypatch, capsys
+):
+    """A2/N4：migrate-inbox --apply 缺授权 → 非零退出，不移动文件。"""
+    home, project = _prepare(tmp_path, monkeypatch)
+    assert main(["bootstrap"]) == 0
+    inbox = home / "improvements" / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    legacy = inbox / "MFP-demo-0001.yaml"
+    legacy.write_text(
+        "id: MFP-demo-0001\nsource:\n  project: demo\n", encoding="utf-8"
+    )
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("MF_ROLE", "maintainer")
+
+    capsys.readouterr()
+    assert main(["dev", "improve", "migrate-inbox", "--apply"]) != 0
+    assert legacy.is_file()
+    assert not (inbox / "demo" / "MFP-demo-0001.yaml").exists()
+
+
+def test_cli_dev_improve_migrate_shards(tmp_path, monkeypatch, capsys):
+    """A2/0147：mf dev improve migrate-shards dry-run/apply（maintainer 授权门）。"""
+    home, project = _prepare(tmp_path, monkeypatch)
+    assert main(["bootstrap"]) == 0
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "pyproject.toml").write_text("[project]\nname='meta-flow'\n", encoding="utf-8")
+    shard = source / "improvements" / "inbox" / "demo" / "MFP-demo-0001.yaml"
+    shard.parent.mkdir(parents=True)
+    shard.write_text(
+        yaml.safe_dump(
+            {
+                "id": "MFP-demo-0001",
+                "title": "shard",
+                "source": {"project": "demo", "role": "worker", "mf_version": "1.3.6"},
+                "problem": "p",
+                "context": {},
+                "acceptance": [{"id": "A1", "method": "artifact", "expect": "ok"}],
+                "testing_plan": "pytest",
+                "privacy": {"sanitized": True, "removed": []},
+            },
+            sort_keys=False,
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("MF_ROLE", "maintainer")
+
+    capsys.readouterr()
+    assert main(["dev", "improve", "migrate-shards", "--source", str(source), "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["apply"] is False
+    assert shard.is_file()
+
+    assert (
+        main(
+            [
+                "dev",
+                "improve",
+                "migrate-shards",
+                "--source",
+                str(source),
+                "--apply",
+                "--authorized-by",
+                "user",
+                "--reason",
+                "cli 扁平化",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    applied = json.loads(capsys.readouterr().out)
+    assert applied["apply"] is True
+    assert (source / "improvements" / "inbox" / "MFP-demo-0001.yaml").is_file()
+    assert not shard.exists()
+
+
+def test_cli_dev_improve_archive_reports_shard_warnings(tmp_path, monkeypatch, capsys):
+    """N1：archive CLI 输出 inbox shard 未归类警告（--json 同样可见）。"""
+    home, project = _prepare(tmp_path, monkeypatch)
+    assert main(["bootstrap"]) == 0
+    pid = "demo"
+    data = {
+        "id": "MFP-demo-0001",
+        "title": "cli archive 警告",
+        "priority": "should",
+        "category": "feature",
+        "source": {"project": pid, "role": "worker", "mf_version": "1.3.6"},
+        "problem": "p",
+        "context": {
+            "reproduction": ["r"],
+            "expected": "e",
+            "actual": "a",
+            "evidence": ["ev"],
+            "affected": ["x"],
+        },
+        "acceptance": [{"id": "A1", "method": "artifact", "expect": "ok"}],
+        "testing_plan": "pytest",
+        "privacy": {"sanitized": True, "removed": []},
+    }
+    inbox = home / "improvements" / "inbox" / pid
+    inbox.mkdir(parents=True)
+    (inbox / "MFP-demo-0001.yaml").write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    # 未归类 shard 副本：archive 只警告/报告，不迁移、不改写。
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "pyproject.toml").write_text("[project]\nname='meta-flow'\n", encoding="utf-8")
+    shard = source / "improvements" / "inbox" / pid / "MFP-demo-0001.yaml"
+    shard.parent.mkdir(parents=True)
+    shard.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("MF_ROLE", "maintainer")
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "dev",
+                "improve",
+                "archive",
+                f"{pid}/MFP-demo-0001",
+                "--source",
+                str(source),
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "警告" in out
+    assert str(shard) in out
+    assert (source / "improvements" / "archive" / "MFP-demo-0001.yaml").is_file()
+    assert shard.is_file(), "archive 只报告 shard，不迁移/删除"
+
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "dev",
+                "improve",
+                "archive",
+                f"{pid}/MFP-demo-0001",
+                "--source",
+                str(source),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert report["inbox_shard_warnings"] == [str(shard)]
+
+
+def test_cli_archive_move_dry_run_apply_and_authorization(
+    tmp_path, monkeypatch, capsys
+):
+    """A1/A3：archive move 默认 dry-run；AI 自授权拒绝；用户授权后迁移+ledger。"""
+    _, project = _prepare(tmp_path, monkeypatch)
+    assert main(["bootstrap"]) == 0
+    assert (
+        main(["install", "claude", "--project-dir", str(project), "--init-contract"])
+        == 0
+    )
+    contract = project / "project-contract"
+    sample = contract / "archive" / "R1" / "sample.md"
+    sample.parent.mkdir(parents=True, exist_ok=True)
+    sample.write_text("# sample\n", encoding="utf-8")
+    target = contract / "archive" / "R1" / "legacy" / "sample.md"
+
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("MF_ROLE", "manager")
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "archive",
+                "move",
+                "R1",
+                "--source",
+                "sample.md",
+                "--to",
+                "legacy/sample.md",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    data = json.loads(capsys.readouterr().out)
+    assert data["apply"] is False
+    assert sample.is_file() and not target.exists()
+    ledger = (contract / "state" / "ledger.ndjson").read_text(encoding="utf-8")
+    assert "archive.move.dry_run" in ledger
+
+    # AI 不得自授权：角色词授权人拒绝（fail-closed），文件未移动。
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "archive",
+                "move",
+                "R1",
+                "--source",
+                "sample.md",
+                "--to",
+                "legacy/sample.md",
+                "--apply",
+                "--authorized-by",
+                "AI",
+                "--reason",
+                "自动迁移",
+            ]
+        )
+        == 3
+    )
+    assert "真实用户确认" in capsys.readouterr().err
+    assert sample.is_file() and not target.exists()
+    assert "archive.move.denied" in (
+        contract / "state" / "ledger.ndjson"
+    ).read_text(encoding="utf-8")
+
+    # 真实用户确认后 apply：只迁移 1 个示例，原文不变，写 ledger。
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "archive",
+                "move",
+                "R1",
+                "--source",
+                "sample.md",
+                "--to",
+                "legacy/sample.md",
+                "--apply",
+                "--authorized-by",
+                "user",
+                "--reason",
+                "0036 示例迁移",
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "已迁移" in out
+    assert "archive.move.applied" in out
+    assert target.read_text(encoding="utf-8") == "# sample\n"
+    assert not sample.exists()
+    ledger = (contract / "state" / "ledger.ndjson").read_text(encoding="utf-8")
+    assert "archive.move.applied" in ledger
+    assert "0036 示例迁移" in ledger
+
+
+def test_cli_archive_move_denies_worker_and_designer(
+    tmp_path, monkeypatch, capsys
+):
+    """A3/N2：worker/designer CLI 越界调用 archive move 一律拒绝。"""
+    _, project = _prepare(tmp_path, monkeypatch)
+    assert main(["bootstrap"]) == 0
+    assert (
+        main(["install", "claude", "--project-dir", str(project), "--init-contract"])
+        == 0
+    )
+    contract = project / "project-contract"
+    sample = contract / "archive" / "R1" / "sample.md"
+    sample.parent.mkdir(parents=True, exist_ok=True)
+    sample.write_text("# sample\n", encoding="utf-8")
+
+    # worker：从子项目目录运行，archive move 角色门拒绝。
+    assert (
+        main(
+            [
+                "workspace",
+                "add-project",
+                "--project-dir",
+                str(project),
+                "--name",
+                "frontend",
+                "--path",
+                "frontend",
+            ]
+        )
+        == 0
+    )
+    monkeypatch.chdir(project / "frontend")
+    monkeypatch.setenv("MF_ROLE", "worker")
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "archive",
+                "move",
+                "R1",
+                "--source",
+                "sample.md",
+                "--to",
+                "moved.md",
+                "--apply",
+                "--authorized-by",
+                "user",
+                "--reason",
+                "x",
+            ]
+        )
+        == 3
+    )
+    assert "只允许 manager" in capsys.readouterr().err
+    assert sample.is_file()
+
+    # designer：安装到 contract 后从 contract 运行，同样拒绝。
+    monkeypatch.delenv("MF_ROLE", raising=False)
+    monkeypatch.chdir(project)
+    assert (
+        main(
+            [
+                "install",
+                "designer",
+                "--project-dir",
+                str(contract),
+                "--workspace-root",
+                str(project),
+            ]
+        )
+        == 0
+    )
+    monkeypatch.chdir(contract)
+    monkeypatch.delenv("MF_ROLE", raising=False)
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "archive",
+                "move",
+                "R1",
+                "--source",
+                "sample.md",
+                "--to",
+                "moved.md",
+            ]
+        )
+        == 3
+    )
+    assert "只允许 manager" in capsys.readouterr().err
+    assert sample.is_file()
+
+
+def test_cli_task_rebase_paths_smoke(tmp_path, monkeypatch, capsys):
+    """A3/A4：CLI 默认 dry-run；apply 需用户授权；worker 拒绝；doctor 不 FAIL。"""
+    _, project = _prepare(tmp_path, monkeypatch)
+    assert main(["bootstrap"]) == 0
+    assert (
+        main(["install", "claude", "--project-dir", str(project), "--init-contract"])
+        == 0
+    )
+    monkeypatch.chdir(project)
+    assert (
+        main(
+            [
+                "workspace",
+                "add-project",
+                "--project-dir",
+                str(project),
+                "--name",
+                "frontend",
+                "--path",
+                "frontend",
+            ]
+        )
+        == 0
+    )
+    contract = project / "project-contract"
+    create_task(
+        project,
+        "CLI rebase",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=[{"id": "A1", "method": "artifact", "expect": "ok"}],
+    )
+    card = (
+        contract
+        / "roadmap"
+        / "R1"
+        / "phases"
+        / "P1"
+        / "tasks"
+        / "T001"
+        / "TASK.yaml"
+    )
+    data = yaml.safe_load(card.read_text(encoding="utf-8"))
+    data["project_dir"] = "/old-pc/project/frontend"
+    data["allowed_paths_base"] = "/old-pc/project/frontend"
+    card.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    capsys.readouterr()
+
+    common = [
+        "task",
+        "rebase-paths",
+        "--project-dir",
+        str(project),
+        "--from",
+        "/old-pc/project/frontend",
+        "--to",
+        "workspace:frontend",
+    ]
+    assert main([*common, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["dry_run"] is True
+    assert len(payload["changes"]) == 2
+    assert yaml.safe_load(card.read_text(encoding="utf-8"))["project_dir"] == (
+        "/old-pc/project/frontend"
+    )
+
+    # A2/A4：双根 doctor 只 warning（含 remap 指引），退出码 0。
+    capsys.readouterr()
+    assert main(["doctor", "--path", str(project)]) == 0
+    assert "rebase-paths" in capsys.readouterr().out
+
+    # 未授权 apply 非零；worker 角色拒绝。
+    assert main([*common, "--apply", "--authorized-by", "AI", "--reason", "x"]) != 0
+    monkeypatch.setenv("MF_ROLE", "worker")
+    assert main(common) == 3
+    monkeypatch.delenv("MF_ROLE", raising=False)
+
+    assert (
+        main([*common, "--apply", "--authorized-by", "user", "--reason", "迁移"])
+        == 0
+    )
+    assert yaml.safe_load(card.read_text(encoding="utf-8"))["project_dir"] == (
+        "workspace:frontend"
+    )

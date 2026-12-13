@@ -41,7 +41,9 @@ def _write_task(
         / "roadmap" / "R1" / "phases" / "P1" / "tasks" / f"T{task_id[-3:]}"
     )
     bundle.mkdir(parents=True, exist_ok=True)
-    next_owner = "manager" if status in {"accepted", "submitted"} else "worker"
+    next_owner = (
+        "manager" if status in {"accepted", "submitted", "draft"} else "worker"
+    )
     data = {
         "id": task_id,
         "title": f"任务 {task_id}",
@@ -247,3 +249,59 @@ def test_s7_rebuild_rebuilds_projection_idempotently(state_env):
         event.get("event") == "state.rebuild"
         for event in _ledger_events(contract)
     )
+
+
+def test_0044_draft_task_visible_and_next_action_activates(state_env):
+    """A2/0044：仅剩 draft 任务时 status 投影可见，next_action 指 manager 激活。"""
+    contract = state_env["contract"]
+    _write_task(contract, "R1-P1-T001", "draft")
+
+    summary = state.task_summary(contract)
+    assert summary["draft_tasks"] == ["R1-P1-T001"]
+
+    current = state.refresh_current(contract)
+    assert current["draft_tasks"] == ["R1-P1-T001"]
+    action = current["next_action"]
+    assert action["type"] == "activate_task"
+    assert action["task"] == "R1-P1-T001"
+    assert "激活" in action["text"]
+    assert action["type"] != "plan"
+    assert state.reconcile(contract) == []
+
+
+def test_0044_ready_task_keeps_execute_priority_over_draft(state_env):
+    """A2/0044：存在 ready 任务时 next_action 仍执行 ready；draft 只展示不抢占。"""
+    contract = state_env["contract"]
+    _write_task(contract, "R1-P1-T001", "draft")
+    _write_task(contract, "R1-P1-T002", "ready")
+
+    current = state.refresh_current(contract)
+    assert current["draft_tasks"] == ["R1-P1-T001"]
+    assert current["next_action"]["type"] == "execute"
+    assert current["next_action"]["task"] == "R1-P1-T002"
+    assert state.reconcile(contract) == []
+
+
+def test_0044_rebuild_backfills_draft_projection(state_env):
+    """A2/0044：旧 current.json 缺 draft_tasks 时 rebuild 补齐且幂等。"""
+    contract = state_env["contract"]
+    _write_task(contract, "R1-P1-T001", "draft")
+    state.refresh_current(contract)
+
+    current_path = contract / "state" / "current.json"
+    raw = json.loads(current_path.read_text(encoding="utf-8"))
+    raw.pop("draft_tasks", None)
+    current_path.write_text(
+        json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+    first = state.rebuild(contract)
+    assert first["draft_tasks"] == ["R1-P1-T001"]
+    assert first["next_action"]["type"] == "activate_task"
+    assert state.reconcile(contract) == []
+
+    first_snapshot = current_path.read_text(encoding="utf-8")
+    second = state.rebuild(contract)
+    assert second["draft_tasks"] == ["R1-P1-T001"]
+    assert current_path.read_text(encoding="utf-8") == first_snapshot
+    assert state.reconcile(contract) == []

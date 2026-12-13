@@ -375,3 +375,117 @@ def test_expired_grant_not_active(env):
         yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
     )
     assert identity.active_grants(root) == []
+
+
+def test_launcher_wrapped_external_action_denied(env, monkeypatch):
+    """MFP-0052/N4：launcher 包装外部动作 deny-with-hint；授权后仅直接形式。
+
+    sudo/env/command/nohup/time/nice/stdbuf/xargs/setsid/timeout 等包装
+    git push/install/网络动作：无论是否取得用户授权都拒绝，并提示直接形式；
+    直接形式在用户授权后放行，不因本卡放宽既有门。
+    """
+    monkeypatch.setenv("MF_ROLE", "manager")
+    monkeypatch.chdir(env["root"])
+    wrapped = [
+        "sudo git push origin main",
+        "env FOO=bar git push origin main",
+        "env -C sub git push origin main",
+        "command -p git push origin main",
+        "nohup git push origin main",
+        "time git push origin main",
+        "nice -n 5 git push origin main",
+        "stdbuf -oL git push origin main",
+        "xargs git push",
+        "xargs -n1 git push",
+        "setsid git push origin main",
+        "timeout 5 git push origin main",
+        "timeout -s KILL -k 1 5 git push origin main",
+        "sudo -D sub git push origin main",
+        "sudo env -i timeout 5 git push origin main",
+    ]
+    for command in wrapped:
+        decision = guard.pretool_decision(_bash_payload(env["root"], command))
+        assert decision is not None, command
+        reason = decision["hookSpecificOutput"]["permissionDecisionReason"]
+        assert "launcher" in reason, (command, reason)
+        assert "直接形式" in reason, (command, reason)
+
+    # 只读白名单不因 launcher 误伤（N6）。
+    assert (
+        guard.pretool_decision(_bash_payload(env["root"], "env pip list")) is None
+    )
+    assert (
+        guard.pretool_decision(_bash_payload(env["root"], "sudo pip --version"))
+        is None
+    )
+
+    # 用户授权后：直接形式放行；包装形式仍拒绝（MFP-0052 INV-2）。
+    roles.authorize_external(
+        "git push", "T102 launcher 直接形式授权", cwd=env["root"], tty=True
+    )
+    assert (
+        guard.pretool_decision(
+            _bash_payload(env["root"], "git push origin main")
+        )
+        is None
+    )
+    for command in (
+        "sudo git push origin main",
+        "env -C sub git push origin main",
+        "timeout 5 git push origin main",
+        "xargs git push",
+    ):
+        decision = guard.pretool_decision(_bash_payload(env["root"], command))
+        assert decision is not None, command
+        reason = decision["hookSpecificOutput"]["permissionDecisionReason"]
+        assert "launcher" in reason and "直接形式" in reason, (command, reason)
+
+
+def test_sudo_reset_timestamp_wrapped_external_action_denied(env, monkeypatch):
+    """F1（T102 返工）：sudo -k/--reset-timestamp 不吞后续命令。
+
+    - 未授权 manager：`sudo -k|--reset-timestamp git push` → launcher deny；
+    - 已授权 manager：包装形式仍 deny（授权只覆盖直接形式）；
+    - `sudo -k` 单独调用与只读白名单不回归。
+    """
+    monkeypatch.setenv("MF_ROLE", "manager")
+    monkeypatch.chdir(env["root"])
+    wrapped = [
+        "sudo -k git push origin main",
+        "sudo --reset-timestamp git push origin main",
+        "sudo -k git push origin feature-x",
+        "sudo --reset-timestamp git push origin feature-x",
+    ]
+    for command in wrapped:
+        decision = guard.pretool_decision(_bash_payload(env["root"], command))
+        assert decision is not None, command
+        reason = decision["hookSpecificOutput"]["permissionDecisionReason"]
+        assert "launcher" in reason, (command, reason)
+        assert "直接形式" in reason, (command, reason)
+
+    # 单独调用 / 只读白名单：不因 -k 被当作 no-exec 或外部动作误伤。
+    for command in (
+        "sudo -k",
+        "sudo --reset-timestamp",
+        "sudo -k pip list",
+        "sudo --reset-timestamp pip --version",
+    ):
+        assert guard.pretool_decision(_bash_payload(env["root"], command)) is None, command
+
+    # 用户授权后：直接形式放行，包装形式仍 deny（MFP-0052 INV-2）。
+    roles.authorize_external(
+        "git push", "T102 sudo -k 授权", cwd=env["root"], tty=True
+    )
+    assert (
+        guard.pretool_decision(_bash_payload(env["root"], "git push origin main"))
+        is None
+    )
+    for command in (
+        "sudo -k git push origin main",
+        "sudo --reset-timestamp git push origin feature-x",
+    ):
+        decision = guard.pretool_decision(_bash_payload(env["root"], command))
+        assert decision is not None, command
+        reason = decision["hookSpecificOutput"]["permissionDecisionReason"]
+        assert "launcher" in reason and "直接形式" in reason, (command, reason)
+

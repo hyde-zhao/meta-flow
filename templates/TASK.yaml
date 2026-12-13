@@ -44,6 +44,13 @@ inputs:
   specs: [SPEC-T033-BASE-CAPABILITIES]
   design: [architecture/DESIGN.md]
   standards: [TASK-CARD, DEVELOPMENT, VERIFICATION, ACCEPTANCE]
+  must_read: []            # 任务包 must_read 契约基线（相对 contract/交付库）
+  evidence: []             # 设计/输入证据（DP/SPEC/安全卡/画像）
+  packet_budget: {files: 50, bytes: 524288}  # 按 effort；超预算用 expand 或拆任务
+test_impact:               # 定向清单（1.3.6）：验收/回归/全量触发
+  directed: []             # 与 acceptance/失败直接相关的测试
+  compatibility: []        # 受影响模块回归
+  full: []                 # 触发全量的条件或清单
 security:                  # 安全/guard/权限/白名单类任务必填
   applies: false
   threat_model:

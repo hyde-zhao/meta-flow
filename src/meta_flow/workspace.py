@@ -1,4 +1,11 @@
-"""工作区初始化、contract 仓、子项目、链接与校验。"""
+"""工作区初始化、contract 仓、子项目、链接与校验。
+
+0146/跨 PC 可移植路径：任务卡 ``project_dir``/``allowed_paths_base`` 支持
+``workspace:<子项目 id>`` 引用与 workspace 根相对路径；legacy 绝对路径保持可读，
+本机不可用时按 delivery 注册回退；与本机注册不一致/失效的路径由 doctor 给
+warning + ``mf task rebase-paths`` remap 指引（不改写任务卡）。详见
+``resolve_task_path_field`` / ``task_path_warnings``。
+"""
 
 from __future__ import annotations
 
@@ -27,10 +34,18 @@ LOCAL_WORKSPACE = LOCAL_META / "workspace.yaml"
 WORKSPACE_MANIFEST = "mf.workspace.yaml"
 CONTRACT_ROLE = LOCAL_META / "role.yaml"
 _IMPROVEMENTS_README = (
-    "# MFP 改进包\n\n"
-    "存放针对 meta-flow 工具本身的改进包 `MFP-*.yaml`。\n"
-    "manager 创建并 `mf improve submit`；worker 在子项目创建本地 MFP，由 manager 导入。\n"
-    "规范见 `standards/IMPROVEMENTS.md`。\n"
+    "# MFP 改进包（契约/提案层）\n\n"
+    "本目录只存 MFP 契约字段（id/title/source/priority/acceptance + inbox_ref/映射）；"
+    "问题、上下文、测试计划等实施细节与 status/lifecycle/resolution 只在全局 inbox "
+    "传输快照和 meta-flow 源码实施层保存，不写本目录。\n"
+    "- manager 创建并 `mf improve submit` 提交到全局 inbox："
+    "`~/.meta-flow/improvements/inbox/<project_id>/`；submit 只回写契约字段与 inbox_ref；\n"
+    "- worker 用 `mf improve new --local` 创建本地草稿，由 manager 导入；\n"
+    "- 生产项目本地队列 `.meta-flow/improvements/` 由**生产 maintainer** 负责清理/提交；"
+    "生产 contract 历史副本用 `mf improve cleanup` 治理；\n"
+    "- meta-flow 源码实施层（`improvements/inbox` 扁平）的 shard/重复/索引由"
+    " **meta maintainer** 负责（`mf dev improve reconcile` / `migrate-shards`）；\n"
+    "- 规范见 `standards/IMPROVEMENTS.md`（字段分层、ID、inbox 布局与生命周期）。\n"
 )
 _TEMPLATES_README = "# 项目模板\n\n本目录由 manager 维护，worker 只读。\n"
 _ID_RE = re.compile(r"^[a-z][a-z0-9-]*$")
@@ -313,6 +328,194 @@ def delivery_project_dir(contract: str | Path, delivery: str | None) -> Path | N
             if path.is_dir():
                 return path
     return None
+
+
+# ---------------------------------------------------------------------------
+# 0146/跨 PC 可移植路径引用（R3-P4-T108）
+#
+# 任务卡 project_dir/allowed_paths_base 的可移植存贮形态：
+# - ``workspace:<id>``：按本机 workspace 注册（.meta-flow/workspace.yaml 或
+#   contract/workspace/mf.workspace.yaml）解析子项目绝对路径；
+# - ``workspace:<相对路径>``：按 workspace 根解析（注册 id 未命中时的路径形态）；
+# - 裸相对路径（project_id+相对路径）：同样按 workspace 根解析；
+# - 绝对路径：legacy 兼容（可读）；本机不可用时按 delivery 注册回退（start 可执行），
+#   doctor 只给 warning + remap 指引，不改写任务卡（改写必须显式 rebase-paths）。
+# 解析统一 fail-closed：.. 逃逸、绝对路径包裹在引用内、symlink 逃出 workspace
+# 根一律返回 None，不放宽 guard 边界。
+# ---------------------------------------------------------------------------
+WORKSPACE_REF_PREFIX = "workspace:"
+TASK_PATH_FIELDS = ("project_dir", "allowed_paths_base")
+
+
+def _registration_base(contract: str | Path) -> Path | None:
+    """workspace 引用解析基座：优先工作区根，否则 contract 父目录（manifest 口径）。"""
+    contract_path = Path(contract).expanduser().resolve()
+    root = find_workspace_root(contract_path)
+    if root is not None:
+        return root
+    if (contract_path / "workspace" / WORKSPACE_MANIFEST).is_file():
+        return contract_path.parent
+    return None
+
+
+def _safe_relative(value: str) -> Path | None:
+    """校验引用中的相对路径：非绝对、无 .. / 空段、无 NUL/换行。"""
+    text = value.strip()
+    if not text or "\x00" in text or "\n" in text:
+        return None
+    candidate = Path(text)
+    if candidate.is_absolute():
+        return None
+    if any(part in {"", ".."} for part in candidate.parts):
+        return None
+    return candidate
+
+
+def _workspace_ref_target(contract: str | Path, ref: str) -> Path | None:
+    """解析 ``workspace:`` 后的引用：先按注册 id/delivery，再按 workspace 相对路径。"""
+    relative = _safe_relative(ref)
+    if relative is None:
+        return None
+    contract_path = Path(contract).expanduser().resolve()
+    base = _registration_base(contract_path)
+    for item in registered_subprojects(contract_path):
+        matched = ref.strip() in {
+            str(item.get("id") or ""),
+            str(item.get("delivery") or ""),
+        }
+        if not matched:
+            continue
+        path = Path(item["path"]).expanduser().resolve()
+        if base is not None and not path.is_relative_to(base.resolve()):
+            return None
+        return path
+    if base is None:
+        return None
+    resolved = (base / relative).resolve()
+    if not resolved.is_relative_to(base.resolve()):
+        return None
+    return resolved
+
+
+def resolve_portable_ref(contract: str | Path, raw: Any) -> Path | None:
+    """解析任务路径字段引用为本地绝对路径；无法安全解析返回 None（fail-closed）。"""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.startswith(WORKSPACE_REF_PREFIX):
+        return _workspace_ref_target(contract, text[len(WORKSPACE_REF_PREFIX):])
+    path = Path(text).expanduser()
+    if path.is_absolute():
+        # legacy 绝对路径：保持可读（本机不存在时由 resolve_task_path_field
+        # 按 delivery 注册回退）。
+        return path.resolve()
+    relative = _safe_relative(text)
+    if relative is None:
+        return None
+    base = _registration_base(contract)
+    if base is None:
+        return None
+    resolved = (base / relative).resolve()
+    if not resolved.is_relative_to(base.resolve()):
+        return None
+    return resolved
+
+
+def portable_project_ref(contract: str | Path, path: Path | None) -> str | None:
+    """把本地子项目路径转换为可移植引用（workspace:<id> 或 workspace:<相对路径>）。"""
+    if path is None:
+        return None
+    resolved = Path(path).expanduser().resolve()
+    for item in registered_subprojects(contract):
+        if resolved == Path(item["path"]).expanduser().resolve():
+            return f"{WORKSPACE_REF_PREFIX}{item['id']}"
+    base = _registration_base(contract)
+    if base is None:
+        return None
+    base_resolved = base.resolve()
+    if resolved.is_relative_to(base_resolved):
+        relative = resolved.relative_to(base_resolved).as_posix()
+        if relative and ".." not in Path(relative).parts:
+            return f"{WORKSPACE_REF_PREFIX}{relative}"
+    return None
+
+
+def resolve_task_path_field(
+    contract: str | Path, data: dict[str, Any], field: str = "project_dir"
+) -> Path | None:
+    """解析任务卡路径字段（A1/A2）：引用/相对路径/legacy 绝对路径 + 本机注册回退。"""
+    contract_path = Path(contract).expanduser().resolve()
+    delivery = str(data.get("delivery") or "").strip() or None
+    raw = str(data.get(field) or "").strip()
+    if raw:
+        resolved = resolve_portable_ref(contract_path, raw)
+        if resolved is not None and resolved.is_dir():
+            return resolved
+        # legacy 绝对路径在本机不存在/不可用时，按 delivery 的本机注册回退，
+        # 保证另一台 PC 上的 ready 任务可 start（任务卡本身不改写）。
+        if Path(raw).expanduser().is_absolute():
+            fallback = delivery_project_dir(contract_path, delivery)
+            if fallback is not None:
+                return fallback
+        return resolved
+    other = "allowed_paths_base" if field == "project_dir" else "project_dir"
+    other_raw = str(data.get(other) or "").strip()
+    if other_raw:
+        resolved = resolve_portable_ref(contract_path, other_raw)
+        if resolved is not None:
+            return resolved
+    return delivery_project_dir(contract_path, delivery)
+
+
+def task_path_warnings(contract: str | Path, data: dict[str, Any]) -> list[str]:
+    """legacy/失效路径的 doctor warning + remap 指引（A2；不 FAIL、不改写任务卡）。"""
+    contract_path = Path(contract).expanduser().resolve()
+    task_id = str(data.get("id") or "?")
+    delivery = str(data.get("delivery") or "").strip() or None
+    local = delivery_project_dir(contract_path, delivery)
+    target = portable_project_ref(contract_path, local) if local is not None else None
+    warnings: list[str] = []
+    for field in TASK_PATH_FIELDS:
+        raw = str(data.get(field) or "").strip()
+        if not raw:
+            continue
+        resolved = resolve_portable_ref(contract_path, raw)
+        usable = resolved is not None and resolved.is_dir()
+        legacy_absolute = not raw.startswith(
+            WORKSPACE_REF_PREFIX
+        ) and Path(raw).expanduser().is_absolute()
+        suggestion = (
+            f"mf task rebase-paths --task {task_id} --from {raw} "
+            f"--to {target or 'workspace:<子项目 id>'} --dry-run"
+            "（确认后 --apply --authorized-by <用户> --reason <原因>）"
+        )
+        if usable and not legacy_absolute:
+            continue
+        if usable and legacy_absolute:
+            # 本机绝对路径与 delivery 注册解析一致时无需 remap（工作树可用）；
+            # 只对外来/过期绝对路径给 warning，避免历史可用卡持续噪声。
+            if local is not None and resolved is not None:
+                try:
+                    if resolved.resolve() == local.resolve():
+                        continue
+                except OSError:
+                    pass
+            warnings.append(
+                f"任务 {task_id} {field} 使用 legacy 绝对路径 {raw}（本机可用）；"
+                f"建议 {suggestion}"
+            )
+            continue
+        if local is not None:
+            warnings.append(
+                f"任务 {task_id} {field} 路径 {raw} 无法在本机解析；"
+                f"本机注册 delivery={delivery} 解析为 {local}；建议 {suggestion}"
+            )
+        else:
+            warnings.append(
+                f"任务 {task_id} {field} 路径 {raw} 无法在本机解析且 delivery 未注册；"
+                "先 mf workspace add-project 注册子项目，再 mf task rebase-paths 受控改写"
+            )
+    return list(dict.fromkeys(warnings))
 
 
 def load_current_state(contract: str | Path) -> dict[str, Any]:
@@ -1002,6 +1205,116 @@ def ensure_contract_gitignore(
     }
 
 
+def _mfp_queue_side_guide() -> dict[str, str]:
+    """MFP 队列升级两侧角色边界（MFP-0147；生产 maintainer / meta maintainer）。"""
+    return {
+        "production_side": (
+            "生产 maintainer：负责生产子项目 `.meta-flow/improvements/` 本地队列与"
+            " `<project>-contract/improvements/` 历史副本的只读检查、清理/提交；"
+            "迁移/清理默认 dry-run，--apply 需用户授权与 reason，不自动删除。"
+        ),
+        "meta_side": (
+            "meta maintainer：负责 meta-flow 源码 `improvements/` 实施层（inbox 扁平、"
+            "shard/重复/索引）；`mf dev improve migrate-shards`/`reconcile` 默认 dry-run，"
+            "--apply 需 --authorized-by/--reason 并写 mfp.moved ledger。"
+        ),
+    }
+
+
+def _scan_local_queue(base: Path) -> list[str]:
+    directory = base / ".meta-flow" / "improvements"
+    if not directory.is_dir():
+        return []
+    return sorted(path.name for path in directory.glob("MFP-*.yaml"))
+
+
+def _scan_source_inbox_shards(base: Path) -> list[str]:
+    """源码实施层 inbox shard 文件（`improvements/inbox/<dir>/...`，MFP-0147）。"""
+    inbox = base / "improvements" / "inbox"
+    if not inbox.is_dir():
+        return []
+    files: list[str] = []
+    for path in sorted(inbox.rglob("*.yaml")):
+        if path.parent == inbox:
+            continue  # 扁平 canonical
+        files.append(str(path))
+    return files
+
+
+def _improvements_upgrade_report(
+    contract: Path, *, root: Path, project_kind: str | None
+) -> dict[str, Any]:
+    """升级时检查 MFP 队列（MFP-0009/0147）。
+
+    - 生产 contract 误创建 MFP 正文：只提示 cleanup 命令，不自动删除/迁移；
+    - 生产项目本地队列 `.meta-flow/improvements/`：生产 maintainer 负责清理/提交；
+    - meta-flow 源码实施层 inbox shard：meta maintainer 负责扁平迁移/对账。
+    默认只读；不自动改写任何 MFP。
+    """
+    directory = contract / "improvements"
+    proposal_files = (
+        sorted(path.name for path in directory.glob("MFP-*.yaml"))
+        if directory.is_dir()
+        else []
+    )
+    misplaced = proposal_files if project_kind == "production" else []
+    local_queue: list[dict[str, Any]] = []
+    bases: list[tuple[str, Path]] = [("workspace-root", root)]
+    for item in registered_subprojects(contract):
+        bases.append((str(item["id"]), Path(item["path"])))
+    for label, base in bases:
+        files = _scan_local_queue(base)
+        if files:
+            local_queue.append(
+                {
+                    "project": label,
+                    "path": str(base / ".meta-flow" / "improvements"),
+                    "files": files,
+                    "count": len(files),
+                }
+            )
+    shard_bases: list[dict[str, Any]] = []
+    for label, base in bases:
+        files = _scan_source_inbox_shards(base)
+        if files:
+            shard_bases.append(
+                {
+                    "project": label,
+                    "path": str(base / "improvements" / "inbox"),
+                    "files": files,
+                    "count": len(files),
+                }
+            )
+    shard_file_count = sum(item["count"] for item in shard_bases)
+    report: dict[str, Any] = {
+        "proposal_files": len(proposal_files),
+        "misplaced_mfp": misplaced,
+        "cleanup_command": None,
+        "local_queue": local_queue,
+        "local_queue_count": sum(item["count"] for item in local_queue),
+        "source_inbox_shards": shard_bases,
+        "shard_file_count": shard_file_count,
+        "flatten_command": None,
+        "boundaries": _mfp_queue_side_guide(),
+    }
+    if misplaced:
+        report["cleanup_command"] = (
+            f"mf improve cleanup --project-dir {contract} --move-to-drafts"
+            "（默认 dry-run；--apply 需 --authorized-by 与 --reason）"
+        )
+    if local_queue:
+        report["local_queue_command"] = (
+            "生产 maintainer 检查后逐项 `mf improve submit <MFP>`（补交）或移除草稿；"
+            "默认只读，不自动删除"
+        )
+    if shard_file_count:
+        report["flatten_command"] = (
+            "mf dev improve migrate-shards --source <meta-flow-source>"
+            "（默认 dry-run；--apply 需 --authorized-by 与 --reason）"
+        )
+    return report
+
+
 def workspace_upgrade(
     root: str | Path, *, force: bool = False, dry_run: bool = False
 ) -> dict[str, Any]:
@@ -1018,6 +1331,12 @@ def workspace_upgrade(
         dry_run=dry_run,
     )
     gitignore_info = ensure_contract_gitignore(contract, dry_run=dry_run)
+    project_kind = str(local.get("project_kind") or "").strip()
+    if not project_kind:
+        project_kind = _derive_project_kind(str(local.get("project_id") or ""))
+    improvements_report = _improvements_upgrade_report(
+        contract, root=root, project_kind=project_kind
+    )
     if dry_run:
         return {
             "root": str(root),
@@ -1027,6 +1346,7 @@ def workspace_upgrade(
             "distribution": distribution,
             "skeleton_skipped": True,
             "gitignore": gitignore_info,
+            "improvements_report": improvements_report,
         }
     improvements = contract / "improvements"
     improvements.mkdir(parents=True, exist_ok=True)
@@ -1126,6 +1446,7 @@ def workspace_upgrade(
         "dry_run": dry_run,
         "distribution": distribution,
         "gitignore": gitignore_info,
+        "improvements_report": improvements_report,
     }
 
 
@@ -1412,6 +1733,9 @@ def doctor_warnings(root: str | Path) -> list[str]:
             )
         for message in task_security_warnings(data):
             warnings.append(f"任务 {task_id} {message}")
+        # 0146/A2：活跃任务的 legacy 绝对路径/失效引用只给 warning + remap 指引。
+        if data.get("status") in ACTIVE_STATUSES:
+            warnings.extend(task_path_warnings(contract, data))
     # REQ-0020：文档模型/SPEC P2 兼容/版本隔离提示（非阻断，不破坏 doctor 退出码）
     from . import docmodel
 
@@ -1458,6 +1782,33 @@ def doctor_warnings(root: str | Path) -> list[str]:
                 "mf install worker <子项目> --delivery <id> "
                 "--workspace-root <根> --contract-dir <contract> 修复"
             )
+    # MFP-0009/0147：MFP 契约层误创建、生产本地队列与源码 inbox shard 的升级指导
+    # （非阻断 warning；与 workspace_upgrade 使用同一 project_kind 派生口径）。
+    report = _improvements_upgrade_report(
+        contract,
+        root=root,
+        project_kind=(
+            str(local_data.get("project_kind") or "").strip()
+            or _derive_project_kind(str(local_data.get("project_id") or ""))
+        ),
+    )
+    if report["misplaced_mfp"]:
+        warnings.append(
+            "production contract improvements 含 "
+            f"{len(report['misplaced_mfp'])} 个 MFP 正文；{report['cleanup_command']}"
+        )
+    if report.get("local_queue"):
+        warnings.append(
+            f"生产项目本地 MFP 队列 {report['local_queue_count']} 个文件"
+            "（生产 maintainer 负责清理/提交；路径见 mf upgrade --dry-run "
+            "improvements_report.local_queue）"
+        )
+    if report.get("shard_file_count"):
+        warnings.append(
+            "meta-flow 源码 improvements/inbox 存在 "
+            f"{report['shard_file_count']} 个 shard 未归类条目；"
+            f"meta maintainer 运行 {report['flatten_command']}"
+        )
     # A7：READ-LOG 未忽略会让普通读取 dirty 工作树，提示升级迁移
     gitignore_path = contract / ".gitignore"
     gitignore_text = (
@@ -1471,6 +1822,248 @@ def doctor_warnings(root: str | Path) -> list[str]:
     # DP §3.3C：归档 VR legacy layer 只 warning，不改变 doctor 退出码。
     warnings.extend(archive_vr_legacy_warnings(contract))
     return warnings
+
+
+# T106/0036：archive move 命令级用户授权。角色侧只允许 manager/maintainer；
+# apply 必须由真实用户确认（--authorized-by 不得是角色/AI/系统身份）。
+ARCHIVE_MOVE_ROLES = frozenset({"manager", "maintainer"})
+ARCHIVE_MOVE_AUTHORIZATION_DENY = frozenset(
+    {
+        "ai",
+        "agent",
+        "assistant",
+        "bot",
+        "claude",
+        "claude-code",
+        "system",
+        "mf",
+        "meta-flow",
+        "metaflow",
+        "worker",
+        "designer",
+        "manager",
+        "maintainer",
+    }
+)
+
+
+def _archive_move_ledger(contract: Path, record: dict[str, Any]) -> None:
+    """追加 archive move 审计记录到 contract ledger（不用于普通写路径）。"""
+    path = contract / "state" / "ledger.ndjson"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"ts": _now(), **record}
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+
+
+def _archive_move_relative(raw: str, label: str) -> str:
+    """校验来源/目标为 archive/<roadmap>/ 内相对路径（拒绝绝对路径与 ..）。"""
+    text = str(raw or "").strip().replace("\\", "/")
+    if not text:
+        raise WorkspaceError(f"archive move {label}不能为空", 3)
+    candidate = Path(text)
+    if candidate.is_absolute():
+        raise WorkspaceError(
+            f"archive move {label}必须是相对 archive/<roadmap>/ 的路径: {raw}", 3
+        )
+    parts = candidate.parts
+    if not parts or any(part in {"", ".", ".."} for part in parts):
+        raise WorkspaceError(
+            f"archive move {label}不能包含 . 或 ..: {raw}", 3
+        )
+    return "/".join(parts)
+
+
+def _archive_move_digest(path: Path) -> dict[str, Any]:
+    """计算文件/目录内容摘要；symlink 一律拒绝（只迁移，不改原文）。"""
+    if path.is_symlink():
+        raise WorkspaceError(f"archive move 不接受 symlink: {path}", 3)
+    if path.is_file():
+        return {"kind": "file", "sha256": _digest_file(path), "files": 1}
+    if not path.is_dir():
+        raise WorkspaceError(f"archive move 来源必须是文件或目录: {path}", 3)
+    entries: list[list[str]] = []
+    for root_dir, dirnames, filenames in os.walk(path, followlinks=False):
+        root_path = Path(root_dir)
+        for name in sorted(dirnames) + sorted(filenames):
+            child = root_path / name
+            if child.is_symlink():
+                raise WorkspaceError(
+                    f"archive move 目录含 symlink，fail-closed: {child}", 3
+                )
+            if name in filenames:
+                entries.append(
+                    [child.relative_to(path).as_posix(), _digest_file(child)]
+                )
+    digest = "sha256:" + hashlib.sha256(
+        json.dumps(entries, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return {"kind": "dir", "sha256": digest, "files": len(entries)}
+
+
+def archive_move(
+    project: str | Path,
+    roadmap_id: str,
+    *,
+    source: str,
+    target: str,
+    apply: bool = False,
+    authorized_by: str | None = None,
+    reason: str | None = None,
+    actor_role: str | None = None,
+) -> dict[str, Any]:
+    """在 archive/<roadmap>/ 内受控迁移文件/目录（0036；默认 dry-run）。
+
+    - 角色：仅 manager/maintainer；worker/designer 不得调用（fail-closed）。
+    - 授权：apply 需要真实用户确认 ``--authorized-by``（不得为角色/AI/系统
+      身份）与 ``--reason``，并写 ledger；AI 不得自授权，无授权 apply 拒绝。
+    - 边界：来源/目标都必须是 archive/<roadmap>/ 内相对路径；symlink、
+      ``..`` 逃逸、目标已存在（覆盖）一律拒绝；只迁移不改原文，移动前后
+      digest 必须一致，否则回滚并拒绝。
+    - guard 的 archive 写路径不放宽：本函数是唯一的受控迁移通道，
+      1.3.6 只迁移 1 个示例，其余按需。
+    """
+    role = str(actor_role or "").strip()
+    if role not in ARCHIVE_MOVE_ROLES:
+        raise WorkspaceError(
+            "archive move 只允许 manager/maintainer（命令级用户授权）；"
+            f"当前角色 {role or '-'} 不得迁移归档",
+            3,
+        )
+    contract = resolve_contract(project)
+    roadmap = str(roadmap_id or "").strip()
+    if not re.fullmatch(r"R\d+", roadmap):
+        raise WorkspaceError(f"archive roadmap 非法: {roadmap_id}", 3)
+    archive_root = (contract / "archive" / roadmap).resolve()
+    if not archive_root.is_dir():
+        raise WorkspaceError(f"归档不存在: archive/{roadmap}", 3)
+    source_rel = _archive_move_relative(source, "来源")
+    target_rel = _archive_move_relative(target, "目标")
+    if source_rel == target_rel:
+        raise WorkspaceError("archive move 来源与目标相同", 3)
+
+    source_raw = archive_root / source_rel
+    target_raw = archive_root / target_rel
+    if source_raw.is_symlink():
+        raise WorkspaceError(
+            f"archive move 不接受 symlink 来源: {source_rel}", 3
+        )
+    source_path = source_raw.resolve()
+    target_path = target_raw.resolve()
+    if not source_path.is_relative_to(archive_root):
+        raise WorkspaceError(f"archive move 来源越出 archive/{roadmap}: {source}", 3)
+    if not target_path.is_relative_to(archive_root):
+        raise WorkspaceError(f"archive move 目标越出 archive/{roadmap}: {target}", 3)
+    if not source_path.exists():
+        raise WorkspaceError(
+            f"archive move 来源不存在: archive/{roadmap}/{source_rel}", 3
+        )
+    if target_raw.exists() or target_raw.is_symlink():
+        raise WorkspaceError(
+            f"archive move 目标已存在，拒绝覆盖: archive/{roadmap}/{target_rel}", 3
+        )
+    if source_path.is_dir() and target_path.is_relative_to(source_path):
+        raise WorkspaceError("archive move 目标不能位于来源目录内部", 3)
+
+    digest = _archive_move_digest(source_path)
+    result: dict[str, Any] = {
+        "roadmap": roadmap,
+        "source": source_rel,
+        "target": target_rel,
+        "source_path": str(source_path),
+        "target_path": str(target_path),
+        "digest": digest,
+        "apply": bool(apply),
+    }
+    if not apply:
+        _archive_move_ledger(
+            contract,
+            {
+                "event": "archive.move.dry_run",
+                "roadmap": roadmap,
+                "source": source_rel,
+                "target": target_rel,
+                "digest": digest["sha256"],
+                "actor": role,
+            },
+        )
+        return result
+
+    user = str(authorized_by or "").strip()
+    why = str(reason or "").strip()
+    if not user or user.lower() in ARCHIVE_MOVE_AUTHORIZATION_DENY:
+        _archive_move_ledger(
+            contract,
+            {
+                "event": "archive.move.denied",
+                "roadmap": roadmap,
+                "source": source_rel,
+                "target": target_rel,
+                "reason": why or None,
+                "requested_by": user or None,
+                "actor": role,
+                "detail": "缺少真实用户授权（authorized_by 不得为角色/AI 身份）",
+            },
+        )
+        raise WorkspaceError(
+            "archive move --apply 需要真实用户确认：--authorized-by <用户>"
+            "（不得为角色/AI/系统身份）与 --reason <原因>；AI 不得自授权",
+            3,
+        )
+    if not why:
+        _archive_move_ledger(
+            contract,
+            {
+                "event": "archive.move.denied",
+                "roadmap": roadmap,
+                "source": source_rel,
+                "target": target_rel,
+                "requested_by": user,
+                "actor": role,
+                "detail": "缺少 --reason",
+            },
+        )
+        raise WorkspaceError(
+            "archive move --apply 需要 --reason <原因>（写 ledger）", 3
+        )
+
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        shutil.move(str(source_path), str(target_path))
+        moved_after = _archive_move_digest(target_path)
+    except OSError as exc:
+        raise WorkspaceError(f"archive move 失败: {exc}", 3) from exc
+    if moved_after["sha256"] != digest["sha256"]:
+        # 原文必须不变：内容不一致时回滚并拒绝（fail-closed）。
+        try:
+            shutil.move(str(target_path), str(source_path))
+        except OSError:
+            pass
+        raise WorkspaceError(
+            "archive move 校验失败：移动前后内容 digest 不一致，已回滚（fail-closed）",
+            3,
+        )
+    _archive_move_ledger(
+        contract,
+        {
+            "event": "archive.move.applied",
+            "roadmap": roadmap,
+            "source": source_rel,
+            "target": target_rel,
+            "digest": digest["sha256"],
+            "reason": why,
+            "authorized_by": user,
+            "actor": role,
+        },
+    )
+    result.update(
+        {
+            "authorized_by": user,
+            "reason": why,
+            "digest_after": moved_after,
+        }
+    )
+    return result
 
 
 def _has_install_gitignore(path: Path) -> bool:
@@ -1863,7 +2456,13 @@ def _doctor_planning_data(contract: Path, errors: list[str]) -> None:
         }:
             from .task import task_scope_errors, task_security_errors
 
+            path_prefixes = tuple(f"{field} " for field in TASK_PATH_FIELDS)
             for message in task_scope_errors(contract, data):
+                # 0146/A2：project_dir/allowed_paths_base 无法本机解析时，doctor
+                # 只给 warning + remap 指引（doctor_warnings），不改变退出码；
+                # start/validate 仍 fail-closed。
+                if message.startswith(path_prefixes):
+                    continue
                 errors.append(f"任务 {task_id} {message}")
             if data.get("kind") != "review":
                 for message in task_security_errors(data):

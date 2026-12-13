@@ -1370,7 +1370,9 @@ def release_preflight(
         '在用户终端运行 mf role --as maintainer --reason "发布" 后重新执行 mf release preflight',
     )
 
-    required_actions = ("release", "git push", "git tag")
+    # 0141 A4：一次 release 授权覆盖 freeze/tag/push/install-smoke/upgrade；
+    # 单动作授权仍保留（guard 兼容），但 preflight 只要求 release scope 一次确认。
+    required_actions = ("release",)
     if workspace_root is None:
         add(
             "external_authorization",
@@ -1387,11 +1389,16 @@ def release_preflight(
         add(
             "external_authorization",
             not missing,
-            "已具备 release/git push/git tag 用户授权"
+            "已具备 release scope 用户授权（覆盖 freeze/tag/push/install-smoke/upgrade）"
             if not missing
             else "缺少外部动作授权: " + ", ".join(missing),
-            '在用户终端运行 mf maintainer authorize-external --action "<动作>" '
-            '--reason "发布"（release/git push/git tag 各一次，短时有效）',
+            '在用户终端运行 mf maintainer authorize-external --action "release" '
+            '--reason "发布"（一次 release 授权覆盖该版本 '
+            "freeze/tag/push/install-smoke/upgrade）",
+            extra={
+                "scope": "release",
+                "actions": ["freeze", "tag", "push", "install-smoke", "upgrade"],
+            },
         )
 
     global_errors: list[str] = []
@@ -1601,6 +1608,13 @@ def release_preflight(
         "version": version,
         "ok": not errors,
         "role": role,
+        # 0141 A4：一次 release 授权的审计回执（单动作授权仍由 guard 保留）。
+        "authorization": {
+            "scope": "release",
+            "version": version,
+            "actions": ["freeze", "tag", "push", "install-smoke", "upgrade"],
+            "checked_action": "release",
+        },
         "checked_at": checked_at,
         "expires_at": (datetime.now(UTC) + PREFLIGHT_TTL).isoformat(),
         "tool_version": __version__,
@@ -1784,27 +1798,109 @@ def _roadmap_minor(roadmap: dict[str, Any], roadmap_id: str) -> tuple[int | None
     return None, "default"
 
 
+MANAGER_CARD_KINDS = frozenset({"review", "verify", "document", "decision"})
+
+
+def _release_pipeline_state(task: dict[str, Any]) -> dict[str, Any]:
+    """release pipeline 发布窗口（0140）：template=release 且 S3 publish 已 start。
+
+    legacy（无 pipeline）或 ``pipeline.disabled: true`` 回退同卡时走
+    accepted|submitted 旧门；pipeline:release 额外允许 S3 publish 阶段
+    in_progress，但必须已通过 S2 review（PASS/PASS_WITH_RISK）。
+    """
+    pipeline = task.get("pipeline")
+    pipeline = pipeline if isinstance(pipeline, dict) else None
+    state: dict[str, Any] = {
+        "pipeline": pipeline,
+        "disabled": bool((pipeline or {}).get("disabled")),
+        "template": str((pipeline or {}).get("template") or ""),
+        "stage_id": None,
+        "stage_kind": None,
+        "stage_status": None,
+        "review_status": None,
+        "review_verdict": None,
+        "review_passed": False,
+        "publish_window": False,
+    }
+    if pipeline is None:
+        return state
+    stages = [item for item in pipeline.get("stages") or [] if isinstance(item, dict)]
+    current_id = str(pipeline.get("current_stage") or "")
+    current = next(
+        (item for item in stages if str(item.get("id") or "") == current_id), None
+    )
+    if current is None and stages:
+        current = stages[0]
+    if current is not None:
+        state.update(
+            {
+                "stage_id": str(current.get("id") or ""),
+                "stage_kind": str(current.get("kind") or ""),
+                "stage_status": str(current.get("status") or ""),
+            }
+        )
+    review = next(
+        (item for item in stages if str(item.get("kind") or "") == "review"), None
+    )
+    if review is not None:
+        verdict = str(review.get("verdict") or "")
+        state["review_status"] = str(review.get("status") or "")
+        state["review_verdict"] = verdict or None
+        state["review_passed"] = (
+            state["review_status"] == "passed" and verdict in {"PASS", "PASS_WITH_RISK"}
+        )
+    state["publish_window"] = bool(
+        not state["disabled"]
+        and state["template"] == "release"
+        and state["stage_kind"] == "publish"
+        and state["stage_status"] == "in_progress"
+        and state["review_passed"]
+    )
+    return state
+
+
 def _release_task_error(contract: Path, roadmap_id: str, task_id: str, version: str) -> str | None:
-    """校验 release task 链接：存在、status=accepted|submitted、release_version 匹配。"""
+    """校验 release task 链接（0140）。
+
+    - release_version 必须匹配；
+    - legacy（无 pipeline 或 ``pipeline.disabled: true``）：accepted|submitted；
+    - ``pipeline: release``：额外允许 status=in_progress 且当前阶段 S3 publish
+      已 start，且 S2 review 已 accept（PASS/PASS_WITH_RISK）；
+    - 其他状态/阶段 fail-closed，错误信息给出合法窗口与下一步命令。
+    """
     task = next(
         (item for item in _tasks(contract, roadmap_id) if str(item.get("id")) == task_id),
         None,
     )
     if task is None:
         return f"release task 不存在: {task_id}"
-    status = str(task.get("status") or "")
-    if status not in {"accepted", "submitted"}:
-        return (
-            f"release task {task_id} status={status or 'missing'}；"
-            "发布前必须是 accepted 或 submitted"
-        )
     recorded = str(task.get("release_version") or "")
     if recorded != version:
         return (
             f"release task {task_id} release_version={recorded or '缺失'} "
             f"与冻结版本 {version} 不一致"
         )
-    return None
+    status = str(task.get("status") or "")
+    if status in {"accepted", "submitted"}:
+        return None
+    pipeline = _release_pipeline_state(task)
+    if status == "in_progress" and pipeline["publish_window"]:
+        return None
+    stage_text = (
+        f"{pipeline['stage_id'] or '-'}/{pipeline['stage_kind'] or '-'}/"
+        f"{pipeline['stage_status'] or '-'}"
+    )
+    review_text = (
+        f"{pipeline['review_status'] or '-'}/{pipeline['review_verdict'] or '-'}"
+    )
+    return (
+        f"release task {task_id} status={status or 'missing'}（stage={stage_text}，"
+        f"S2 review={review_text}）；合法窗口：accepted 或 submitted"
+        "（legacy），或 pipeline:release 的 S3 publish 阶段 in_progress 且 "
+        "S2 review 已 PASS/PASS_WITH_RISK。下一步：mf task show "
+        f"{task_id} --stages 查看阶段；S3 由 maintainer 在阶段会话 start/submit，"
+        "不得手工改任务状态或拆分发布卡"
+    )
 
 
 def _git_observation(path: Path | None) -> dict[str, Any]:
@@ -2094,23 +2190,78 @@ def release_freeze(
         and bug.get("roadmap") in {None, roadmap_id}
     ]
     tasks = _tasks(contract, roadmap_id)
-    unfinished = [
-        item
-        for item in tasks
-        if item.get("status") not in {"accepted", "cancelled"}
-        and not (
-            task is not None
-            and str(item.get("id")) == str(task)
-            and item.get("status") == "submitted"
-        )
-    ]
+    # 0141 聚合门去噪（REL-R14）：draft/superseded/管理卡/其他版本卡不阻断，
+    # 记录 manifest.gate_relaxed + ledger。INV-6：无 release_version 的同 roadmap
+    # 未完成任务仍按"发布相关"保持严格（不得以"非发布相关"放宽）。
+    linked_id = str(task) if task is not None else None
+    gate_relaxed: list[dict[str, Any]] = []
+    unfinished: list[dict[str, Any]] = []
+    for item in tasks:
+        item_id = str(item.get("id") or "")
+        status = str(item.get("status") or "")
+        if status in {"accepted", "cancelled"}:
+            continue
+        if item_id == linked_id:
+            pipeline_state = _release_pipeline_state(item)
+            if status == "submitted" or (
+                status == "in_progress" and pipeline_state["publish_window"]
+            ):
+                continue
+        if status == "draft" or bool(item.get("superseded")):
+            gate_relaxed.append(
+                {"task": item_id, "status": status, "reason": "draft_or_superseded"}
+            )
+            continue
+        if (
+            str(item.get("kind") or "") in MANAGER_CARD_KINDS
+            and (
+                str(item.get("executor_role") or "") == "manager"
+                or str(item.get("owner_role") or "") == "manager"
+            )
+        ):
+            gate_relaxed.append(
+                {"task": item_id, "status": status, "reason": "manager_card"}
+            )
+            continue
+        item_version = str(item.get("release_version") or "")
+        if item_version and item_version != str(version):
+            gate_relaxed.append(
+                {"task": item_id, "status": status, "reason": "other_version"}
+            )
+            continue
+        # INV-6：release_version 为空或等于目标版本 → 发布相关，保持严格。
+        unfinished.append(item)
+    if task is not None:
+        conflicts = [
+            item
+            for item in tasks
+            if str(item.get("id")) != linked_id
+            and str(item.get("release_version") or "") == str(version)
+            and str(item.get("status") or "") not in {"cancelled", "draft"}
+            and not item.get("superseded")
+        ]
+        if conflicts:
+            raise VerifyError(
+                "发布单卡（REL-R12）：版本 "
+                f"{version} 存在未取消的其他发布卡: "
+                + ", ".join(str(item.get("id")) for item in conflicts)
+                + "；先 mf task cancel 或标记 superseded 后重试，不得拆分发布授权"
+            )
     errors = []
     if bad_reqs:
         errors.append(f"{len(bad_reqs)} 个需求未达到 verified/released/deferred/rejected")
     if blockers:
         errors.append(f"{len(blockers)} 个 blocker/critical BUG 未关闭")
     if unfinished:
-        errors.append(f"{len(unfinished)} 个任务未验收")
+        errors.append(
+            f"{len(unfinished)} 个发布相关任务未验收: "
+            + ", ".join(str(item.get("id")) for item in unfinished)
+        )
+    for item in gate_relaxed:
+        warnings.append(
+            "发布聚合门放宽（不阻断，需审计）: "
+            f"{item['task']} status={item['status']} reason={item['reason']}"
+        )
     if errors and not force:
         raise VerifyError("；".join(errors) + "；确认后用 --force")
 
@@ -2215,6 +2366,9 @@ def release_freeze(
         manifest["release_task_override"] = release_task_override
     if contract_override is not None:
         manifest["contract_override"] = contract_override
+    if gate_relaxed:
+        # 0141：聚合门放宽必须显式、可审计（manifest + ledger）。
+        manifest["gate_relaxed"] = gate_relaxed
     if warnings:
         manifest["warnings"] = warnings
     path = contract / "release" / f"RELEASE-{version}.yaml"
@@ -2248,6 +2402,16 @@ def release_freeze(
             "approved_by": approved_by if has_override else None,
         },
     )
+    if gate_relaxed:
+        ledger_append(
+            contract,
+            {
+                "event": "release.gate.relaxed",
+                "version": version,
+                "tasks": gate_relaxed,
+                "reason": "REL-R14 聚合门去噪（仅记录，不阻断）",
+            },
+        )
     return {
         "version": version,
         "roadmap": roadmap_id,

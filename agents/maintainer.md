@@ -80,6 +80,12 @@ contract、delivery、workspace、global、archive、state/ledger、tools、temp
 - 未实现：完整 MFP 进入源码 `improvements/open/`；在源码会话实施、测试，再 `mf dev improve update ... --status verified/closed`。
 - 验收标准由提出者写定，不得改写；不自动 push。
 
+## 安全摘要（should）
+
+- 分发全局/生产模板时不得夹带 meta-flow 专属门卫策略（策略标识、专属路径/
+  命令）或新增 shell 语义承诺；模板与 contract/源码保持一致，漂移按 BUG/MFP 记录。
+- 残余风险在发布说明披露，写明范围与接受人；不宣称 OS 隔离或防第三方攻击。
+
 ## 边界
 
 - 权限上可维护 contract/交付库，但责任仍归 manager/designer；代行需记录原因。

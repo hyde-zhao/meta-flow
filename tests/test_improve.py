@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 import yaml
@@ -499,6 +500,9 @@ def test_import_same_digest_noop_and_renumber(mfp_env):
     root = mfp_env["root"]
     pid = mfp_env["project_id"]
     data = _package(root)
+    # 清理 new 生成的草稿，模拟外部导入（目标从不存在到写入再幂等）。
+    for draft in (mfp_env["home"] / "improvements" / "drafts" / pid).glob("*.yaml"):
+        draft.unlink()
     incoming = _write_yaml(mfp_env["tmp"] / "incoming.yaml", data)
     first = import_improvement(root, incoming, reason="merge")
     assert first == mfp_env["home"] / "improvements" / "drafts" / pid / f"{data['id']}.yaml"
@@ -507,7 +511,15 @@ def test_import_same_digest_noop_and_renumber(mfp_env):
     assert second == first
     assert first.read_bytes() == before, "同 ID 同 digest 必须 no-op，不改原 bytes"
 
-    changed = dict(data, problem="另一个完全不同的缺陷描述")
+    # MFP-0009：实施细节（problem/context）不在契约层校验/保存；契约视图相同按幂等
+    # no-op（完整包以全局 inbox 传输快照为准），不覆盖目标 bytes。
+    impl_only = dict(data, problem="另一个完全不同的缺陷描述")
+    incoming_impl = _write_yaml(mfp_env["tmp"] / "incoming-impl.yaml", impl_only)
+    assert import_improvement(root, incoming_impl) == first
+    assert first.read_bytes() == before, "实施细节变化不改写契约层（N2 目标 bytes 不变）"
+
+    # 契约字段变化（title）才构成同 ID 冲突：默认拒绝，--renumber 重编号。
+    changed = dict(data, title="契约标题变更")
     incoming2 = _write_yaml(mfp_env["tmp"] / "incoming2.yaml", changed)
     with pytest.raises(ImproveError):
         import_improvement(root, incoming2)
@@ -1249,3 +1261,714 @@ def test_cli_import_renumber_and_cleanup_negative(mfp_env, capsys):
         == 0
     )
     assert not (contract / "improvements" / "MFP-0001.yaml").exists()
+
+
+# ---------------------------------------------------------------- 1.3.6 M1：字段分层与 inbox 治理
+
+
+def test_new_proposal_package_only_has_contract_fields(meta_env):
+    """A1/0009：new 只写契约字段；实施细节不落契约层。"""
+    from meta_flow.improve import (
+        CONTRACT_FIELDS,
+        IMPLEMENTATION_FIELDS,
+        split_mfp_fields,
+    )
+
+    path = new_improvement(meta_env["root"], "字段分层")
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert set(data) <= set(CONTRACT_FIELDS)
+    for key in (
+        "problem",
+        "context",
+        "testing_plan",
+        "rollback",
+        "privacy",
+        "status",
+        "lifecycle",
+        "digest",
+        "inbox_ref",
+    ):
+        assert key not in data
+    contract, implementation = split_mfp_fields(data)
+    assert contract == data
+    assert implementation == {}
+    assert "problem" in IMPLEMENTATION_FIELDS
+    assert "status" in IMPLEMENTATION_FIELDS
+    assert "inbox_ref" in CONTRACT_FIELDS
+    assert "acceptance" in CONTRACT_FIELDS
+
+
+def test_submit_writes_full_inbox_snapshot_and_contract_pointer(meta_env):
+    """A1/0009：submit 写完整 inbox 快照；契约层只回写契约字段 + inbox_ref。"""
+    from meta_flow.improve import CONTRACT_FIELDS, split_mfp_fields
+
+    root = meta_env["root"]
+    path = new_improvement(root, "提交分层")
+    _fill(path)
+    inbox_path = submit_improvement(root, "MFP-0001")
+    contract_data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert set(contract_data) <= set(CONTRACT_FIELDS)
+    assert contract_data["inbox_ref"] == str(inbox_path)
+    for key in ("problem", "context", "status", "lifecycle", "digest"):
+        assert key not in contract_data
+    submitted = yaml.safe_load(inbox_path.read_text(encoding="utf-8"))
+    assert submitted["status"] == "submitted"
+    assert submitted["lifecycle"]["lifecycle_status"] == "submitted"
+    assert submitted["inbox_ref"] == str(inbox_path)
+    assert submitted["problem"], "inbox 快照保留完整实施细节"
+    assert submitted["digest"]
+    contract_part, implementation = split_mfp_fields(submitted)
+    assert "lifecycle" in implementation and "problem" in implementation
+
+    # 收敛后再次 submit：从 inbox 快照补齐实施细节，幂等且不丢字段。
+    before = inbox_path.read_bytes()
+    submit_improvement(root, "MFP-0001")
+    assert inbox_path.read_bytes() == before
+    still = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert set(still) <= set(CONTRACT_FIELDS)
+    assert still["inbox_ref"] == str(inbox_path)
+
+
+def test_import_draft_is_proposal_layer(mfp_env):
+    """A1/0009：导入到生产 drafts 只写契约字段；来自全局 inbox 时记录 inbox_ref。"""
+    from meta_flow.improve import CONTRACT_FIELDS
+
+    root = mfp_env["root"]
+    pid = mfp_env["project_id"]
+    data = _package(root)
+    incoming_data = {**data, "id": f"MFP-{pid}-0002", "title": "外部导入"}
+    incoming = _write_yaml(mfp_env["tmp"] / "proposal.yaml", incoming_data)
+    target = import_improvement(root, incoming)
+    loaded = yaml.safe_load(target.read_text(encoding="utf-8"))
+    assert set(loaded) <= set(CONTRACT_FIELDS)
+    for key in ("problem", "context", "status", "lifecycle", "digest", "imported_from"):
+        assert key not in loaded
+    assert loaded["id"] == incoming_data["id"]
+
+    inbox_data = {**data, "id": f"MFP-{pid}-0003", "title": "来自 inbox"}
+    inbox_file = _write_yaml(
+        mfp_env["home"] / "improvements" / "inbox" / pid / f"MFP-{pid}-0003.yaml",
+        inbox_data,
+    )
+    from_inbox = import_improvement(root, inbox_file)
+    linked = yaml.safe_load(from_inbox.read_text(encoding="utf-8"))
+    assert linked["inbox_ref"] == str(inbox_file)
+
+
+def test_validate_levels_and_legacy_compatibility(meta_env):
+    """A1/A3：分层 validate；存量实施字段只读兼容。"""
+    data = _package(meta_env["root"])
+    legacy = {
+        **data,
+        "status": "accepted",
+        "classification": "requirement",
+        "source_record": None,
+        "resolution": {"version": None},
+        "lifecycle": {"lifecycle_status": "accepted", "dedupe_key": "demo:MFP-0001"},
+    }
+    assert validate_improvement(legacy) == []
+    assert validate_improvement(legacy, level="contract") == []
+
+    summary = {
+        key: data[key]
+        for key in ("id", "title", "priority", "acceptance", "source", "category")
+    }
+    assert validate_improvement(summary, level="contract") == []
+    errors = validate_improvement(summary)
+    assert any("problem" in error for error in errors)
+
+    with pytest.raises(ImproveError):
+        validate_improvement(summary, level="unknown")
+
+
+def test_triage_writes_only_proposal_evaluation(meta_env):
+    """A1/0009：triage 不向提案层写 status/lifecycle/digest，只写评估记录。"""
+    from meta_flow.improve import CONTRACT_FIELDS, triage_improvement
+
+    root = meta_env["root"]
+    path = new_improvement(root, "评估记录")
+    _fill(path)
+    data = triage_improvement(
+        root,
+        "MFP-0001",
+        decision="accepted",
+        next_step="design",
+        reason="进入设计",
+        actor_role="manager",
+    )
+    assert data["triage"]["decision"] == "accepted"
+    # 返回视图可读评估状态；文件仍只有契约字段（不落 status/lifecycle）。
+    assert data["status"] == "accepted"
+    assert data["lifecycle"]["lifecycle_status"] == "accepted"
+    loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert set(loaded) <= set(CONTRACT_FIELDS)
+    assert "status" not in loaded and "lifecycle" not in loaded and "digest" not in loaded
+    assert loaded["triage"]["next_step"] == "design"
+    events = [item for item in _ledger(meta_env["contract"]) if item.get("event") == "mfp.triaged"]
+    assert events and events[-1]["decision"] == "accepted"
+
+
+def test_source_import_writes_flat_inbox_from_legacy_global_flat(mfp_env):
+    """A2/0147：全局 inbox 历史平铺只读兼容；源码导入写扁平 inbox。"""
+    pid = mfp_env["project_id"]
+    data = _package(mfp_env["root"])
+    data["id"] = "MFP-0009"
+    legacy = mfp_env["home"] / "improvements" / "inbox" / "MFP-0009.yaml"
+    _write_yaml(legacy, data)
+    source = _source(mfp_env["tmp"])
+    result = source_import(
+        f"{pid}/MFP-0009",
+        source=source,
+        kind="requirement",
+        contract=mfp_env["contract"],
+    )
+    assert result["mfp"] == "MFP-0009"
+    assert (source / "improvements" / "inbox" / "MFP-0009.yaml").is_file()
+    assert not (source / "improvements" / "inbox" / pid).exists()
+
+
+def test_migrate_inbox_dry_run_apply_and_conflicts(tmp_path, monkeypatch):
+    """A2/0147：平铺 → <project>/ 迁移；默认 dry-run，冲突/未授权 fail-closed。"""
+    from meta_flow.improve import migrate_inbox
+
+    home = tmp_path / "global"
+    monkeypatch.setenv("META_FLOW_HOME", str(home))
+    bootstrap()
+    inbox = home / "improvements" / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    data = {
+        "id": "MFP-demo-0001",
+        "title": "平铺",
+        "source": {"project": "demo", "role": "worker", "mf_version": "1.3.6"},
+        "problem": "p",
+        "context": {},
+        "acceptance": [{"id": "A1", "method": "artifact", "expect": "ok"}],
+        "testing_plan": "pytest",
+        "privacy": {"sanitized": True, "removed": []},
+    }
+    _write_yaml(inbox / "MFP-demo-0001.yaml", data)
+    _write_yaml(
+        inbox / "MFP-0002.yaml",
+        {**data, "id": "MFP-0002", "source": {**data["source"], "project": ""}},
+    )
+
+    dry = migrate_inbox()
+    assert dry["apply"] is False
+    assert (inbox / "MFP-demo-0001.yaml").is_file()
+    assert any(item["status"] == "planned" for item in dry["moves"])
+    assert any("无法确定 project_id" in item["error"] for item in dry["conflicts"])
+    with pytest.raises(ImproveError):
+        migrate_inbox(apply=True)
+    with pytest.raises(ImproveError):
+        migrate_inbox(apply=True, authorized_by="user", reason="x", actor_role="worker")
+
+    applied = migrate_inbox(apply=True, authorized_by="user", reason="测试迁移")
+    assert (inbox / "demo" / "MFP-demo-0001.yaml").is_file()
+    assert not (inbox / "MFP-demo-0001.yaml").exists()
+    assert any(item["status"] == "applied" for item in applied["moves"])
+    again = migrate_inbox(apply=True, authorized_by="user", reason="测试迁移")
+    assert not [item for item in again["moves"] if item["status"] == "applied"]
+
+
+def test_migrate_inbox_conflict_does_not_overwrite(tmp_path, monkeypatch):
+    """A2/N6：同 ID shard 不同内容 → conflict，平铺与目标都保留。"""
+    from meta_flow.improve import migrate_inbox
+
+    home = tmp_path / "global"
+    monkeypatch.setenv("META_FLOW_HOME", str(home))
+    bootstrap()
+    inbox = home / "improvements" / "inbox"
+    data = {
+        "id": "MFP-demo-0001",
+        "title": "平铺",
+        "source": {"project": "demo", "role": "worker", "mf_version": "1.3.6"},
+        "problem": "p",
+        "context": {},
+        "acceptance": [{"id": "A1", "method": "artifact", "expect": "ok"}],
+        "testing_plan": "pytest",
+        "privacy": {"sanitized": True, "removed": []},
+    }
+    _write_yaml(inbox / "MFP-demo-0001.yaml", data)
+    _write_yaml(inbox / "demo" / "MFP-demo-0001.yaml", {**data, "title": "不同内容"})
+
+    result = migrate_inbox(apply=True, authorized_by="user", reason="冲突测试")
+    assert result["conflicts"]
+    assert (inbox / "MFP-demo-0001.yaml").is_file()
+    kept = yaml.safe_load((inbox / "demo" / "MFP-demo-0001.yaml").read_text(encoding="utf-8"))
+    assert kept["title"] == "不同内容"
+
+    # 同内容时按 dedupe 合并平铺副本
+    _write_yaml(inbox / "MFP-demo-0001.yaml", data)
+    _write_yaml(inbox / "demo" / "MFP-demo-0001.yaml", data)
+    deduped = migrate_inbox(apply=True, authorized_by="user", reason="去重测试")
+    assert any(item["status"] == "deduped" for item in deduped["moves"])
+    assert not (inbox / "MFP-demo-0001.yaml").exists()
+
+
+def test_source_import_writes_flat_inbox(mfp_env):
+    """A2/0147：源码实施队列 inbox 新导入写扁平 MFP 文件，禁止 project 子目录。"""
+    pid = mfp_env["project_id"]
+    mfp_id = _submit_one(mfp_env, mfp_env["root"])
+    source = _source(mfp_env["tmp"])
+    result = source_import(
+        f"{pid}/{mfp_id}", source=source, kind="requirement", contract=mfp_env["contract"]
+    )
+    assert result["decision"] == "write"
+    assert (source / "improvements" / "inbox" / f"{mfp_id}.yaml").is_file()
+    assert not (source / "improvements" / "inbox" / pid).exists()
+    assert result["inbox"] == str(
+        source / "improvements" / "inbox" / f"{mfp_id}.yaml"
+    )
+    assert (source / "improvements" / "open" / f"{mfp_id}.yaml").is_file()
+
+
+def test_reconcile_flattens_source_inbox_shards(mfp_env):
+    """A2/0147：reconcile 报告并迁移源码 inbox shard → 扁平（方向纠正）。"""
+    source = _source(mfp_env["tmp"])
+    data = {
+        "id": "MFP-demo-0001",
+        "title": "历史 shard",
+        "source": {"project": "demo", "role": "worker", "mf_version": "1.3.6"},
+        "problem": "p",
+        "context": {},
+        "acceptance": [{"id": "A1", "method": "artifact", "expect": "ok"}],
+        "testing_plan": "pytest",
+        "privacy": {"sanitized": True, "removed": []},
+    }
+    shard = source / "improvements" / "inbox" / "demo" / "MFP-demo-0001.yaml"
+    _write_yaml(shard, data)
+
+    dry = reconcile_source(source, contract=mfp_env["contract"])
+    assert [item["id"] for item in dry["inbox_shards"]] == ["MFP-demo-0001"]
+    assert dry["inbox_shards"][0]["target"] == str(
+        source / "improvements" / "inbox" / "MFP-demo-0001.yaml"
+    )
+    assert shard.is_file(), "dry-run 不改写"
+
+    applied = reconcile_source(
+        source,
+        apply=True,
+        authorized_by="user",
+        reason="迁移历史 shard",
+        contract=mfp_env["contract"],
+    )
+    flat = source / "improvements" / "inbox" / "MFP-demo-0001.yaml"
+    assert flat.is_file()
+    assert not shard.exists()
+    assert any(
+        item["action"] == "inbox-flatten" and item["status"] == "applied"
+        for item in applied["actions"]
+    )
+    assert applied["inbox_shards"] == [], "N3：apply 后按重扫结果报告剩余 shard"
+    assert any(item.get("action") == "cleanup" for item in _moves(mfp_env["contract"]))
+
+
+def test_migrate_shards_dedupe_conflict_and_authorization(mfp_env):
+    """A2/A5：shard→扁平去重、冲突不覆盖、默认 dry-run、apply 授权门。"""
+    from meta_flow.improve import migrate_source_inbox_shards
+
+    source = _source(mfp_env["tmp"])
+    inbox = source / "improvements" / "inbox"
+    data = {
+        "id": "MFP-quant-lab-0001",
+        "title": "同内容",
+        "source": {"project": "quant-lab", "role": "worker", "mf_version": "1.3.6"},
+        "problem": "p",
+        "context": {},
+        "acceptance": [{"id": "A1", "method": "artifact", "expect": "ok"}],
+        "testing_plan": "pytest",
+        "privacy": {"sanitized": True, "removed": []},
+    }
+    _write_yaml(inbox / "MFP-quant-lab-0001.yaml", data)
+    shard_same = _write_yaml(inbox / "quant-lab" / "MFP-quant-lab-0001.yaml", data)
+    conflict = {**data, "id": "MFP-quant-lab-0002", "title": "不同内容"}
+    flat_conflict = _write_yaml(inbox / "MFP-quant-lab-0002.yaml", conflict)
+    shard_conflict = _write_yaml(
+        inbox / "quant-lab" / "MFP-quant-lab-0002.yaml",
+        {**conflict, "title": "不同内容-分叉"},
+    )
+
+    dry = migrate_source_inbox_shards(source=source, contract=mfp_env["contract"])
+    assert dry["apply"] is False
+    assert shard_same.is_file() and shard_conflict.is_file()
+    with pytest.raises(ImproveError):
+        migrate_source_inbox_shards(source=source, apply=True)
+    with pytest.raises(ImproveError):
+        migrate_source_inbox_shards(
+            source=source, apply=True, authorized_by="user", reason="x", actor_role="worker"
+        )
+
+    flat_bytes = (inbox / "MFP-quant-lab-0001.yaml").read_bytes()
+    conflict_bytes = flat_conflict.read_bytes()
+    applied = migrate_source_inbox_shards(
+        source=source,
+        apply=True,
+        authorized_by="user",
+        reason="测试迁移",
+        contract=mfp_env["contract"],
+    )
+    assert not shard_same.exists(), "同内容 shard 按 dedupe 合并"
+    assert (inbox / "MFP-quant-lab-0001.yaml").read_bytes() == flat_bytes
+    assert shard_conflict.is_file(), "不同内容 shard 保留，不覆盖"
+    assert flat_conflict.read_bytes() == conflict_bytes
+    assert any(item["status"] == "deduped" for item in applied["moves"])
+    assert any("不同内容" in str(item.get("error")) for item in applied["conflicts"])
+    ledger = [item for item in _moves(mfp_env["contract"]) if item.get("action") == "cleanup"]
+    assert ledger, "迁移写 mfp.moved ledger"
+
+
+def test_migrate_shards_partial_failure_keeps_other_moves(mfp_env):
+    """A5：单文件失败（坏 YAML/symlink）报告 conflict，其他 shard 仍可迁移。"""
+    from meta_flow.improve import migrate_source_inbox_shards
+
+    source = _source(mfp_env["tmp"])
+    inbox = source / "improvements" / "inbox"
+    good = _write_yaml(
+        inbox / "demo" / "MFP-demo-0001.yaml",
+        {
+            "id": "MFP-demo-0001",
+            "title": "可迁移",
+            "source": {"project": "demo", "role": "worker", "mf_version": "1.3.6"},
+            "problem": "p",
+            "context": {},
+            "acceptance": [{"id": "A1", "method": "artifact", "expect": "ok"}],
+            "testing_plan": "pytest",
+            "privacy": {"sanitized": True, "removed": []},
+        },
+    )
+    (inbox / "demo" / "MFP-demo-0002.yaml").write_text("not: [valid", encoding="utf-8")
+    outside = mfp_env["tmp"] / "outside.yaml"
+    outside.write_text("original", encoding="utf-8")
+    (inbox / "demo" / "MFP-demo-0003.yaml").symlink_to(outside)
+
+    report = migrate_source_inbox_shards(
+        source=source, apply=True, authorized_by="user", reason="部分失败"
+    )
+    assert (inbox / "MFP-demo-0001.yaml").is_file()
+    assert not good.exists()
+    assert (inbox / "demo" / "MFP-demo-0002.yaml").is_file()
+    assert (inbox / "demo" / "MFP-demo-0003.yaml").is_symlink()
+    assert outside.read_text(encoding="utf-8") == "original"
+    assert report["conflicts"]
+
+
+def test_migrate_shards_does_not_touch_archive(mfp_env):
+    """A6：不改变已归档 MFP 的 ID/digest/lifecycle；迁移只动 inbox shard。"""
+    from meta_flow.improve import migrate_source_inbox_shards
+
+    source = _source(mfp_env["tmp"])
+    archived = _write_yaml(
+        source / "improvements" / "archive" / "MFP-0001.yaml",
+        {
+            "id": "MFP-0001",
+            "title": "已归档",
+            "status": "archived",
+            "source": {"project": "demo", "role": "worker", "mf_version": "1.3.6"},
+            "lifecycle": {"lifecycle_status": "closed", "consumed_by": "archive"},
+            "digest": "sha256:old",
+        },
+    )
+    before = archived.read_bytes()
+    _write_yaml(
+        source / "improvements" / "inbox" / "demo" / "MFP-demo-0009.yaml",
+        {
+            "id": "MFP-demo-0009",
+            "title": "shard",
+            "source": {"project": "demo", "role": "worker", "mf_version": "1.3.6"},
+            "problem": "p",
+            "context": {},
+            "acceptance": [{"id": "A1", "method": "artifact", "expect": "ok"}],
+            "testing_plan": "pytest",
+            "privacy": {"sanitized": True, "removed": []},
+        },
+    )
+    migrate_source_inbox_shards(
+        source=source, apply=True, authorized_by="user", reason="A6"
+    )
+    assert archived.read_bytes() == before, "归档 MFP bytes/digest/lifecycle 不变"
+
+
+def test_source_list_marks_inbox_shard_layout(mfp_env):
+    """A2：list 可发现 inbox shard 未归类条目。"""
+    from meta_flow.improve import source_list
+
+    source = _source(mfp_env["tmp"])
+    shard = _write_yaml(
+        source / "improvements" / "inbox" / "demo" / "MFP-demo-0001.yaml",
+        {"id": "MFP-demo-0001", "title": "shard"},
+    )
+    flat = _write_yaml(
+        source / "improvements" / "inbox" / "MFP-0001.yaml",
+        {"id": "MFP-0001", "title": "flat"},
+    )
+    data = source_list(source=source, scope="inbox")["inbox"]
+    by_id = {item["id"]: item for item in data}
+    assert by_id["MFP-demo-0001"]["_layout"] == "shard"
+    assert by_id["MFP-0001"]["_layout"] == "flat"
+    assert shard.is_file() and flat.is_file()
+
+
+def test_reconcile_reports_dangling_consumed_path(mfp_env):
+    """A3：悬空引用（consumed_path 指向不存在文件）报告不静默改写。"""
+    source = _source(mfp_env["tmp"])
+    missing = mfp_env["tmp"] / "missing.json"
+    data = {
+        "id": "MFP-demo-0001",
+        "title": "悬空引用",
+        "status": "accepted",
+        "source": {"project": "demo", "role": "worker", "mf_version": "1.3.6"},
+        "problem": "p",
+        "context": {},
+        "acceptance": [{"id": "A1", "method": "artifact", "expect": "ok"}],
+        "testing_plan": "pytest",
+        "privacy": {"sanitized": True, "removed": []},
+        "lifecycle": {
+            "lifecycle_status": "accepted",
+            "consumed_by": "import",
+            "consumed_path": str(missing),
+        },
+    }
+    _write_yaml(source / "improvements" / "open" / "MFP-demo-0001.yaml", data)
+
+    report = reconcile_source(source, contract=mfp_env["contract"])
+    assert [item["consumed_path"] for item in report["dangling_refs"]] == [str(missing)]
+    assert (source / "improvements" / "open" / "MFP-demo-0001.yaml").is_file()
+
+
+def test_reconcile_reports_dangling_inbox_ref(mfp_env):
+    """F3：悬空 inbox_ref（契约层指针/实施层引用）只报告，不静默改写。"""
+    source = _source(mfp_env["tmp"])
+    missing = mfp_env["tmp"] / "missing-inbox.yaml"
+    open_path = _write_yaml(
+        source / "improvements" / "open" / "MFP-demo-0001.yaml",
+        {
+            "id": "MFP-demo-0001",
+            "title": "悬空 inbox_ref",
+            "source": {"project": "demo", "role": "worker", "mf_version": "1.3.6"},
+            "inbox_ref": str(missing),
+            "problem": "p",
+            "context": {},
+            "acceptance": [{"id": "A1", "method": "artifact", "expect": "ok"}],
+            "testing_plan": "pytest",
+            "privacy": {"sanitized": True, "removed": []},
+        },
+    )
+    proposal = _write_yaml(
+        mfp_env["contract"] / "improvements" / "MFP-0002.yaml",
+        {
+            "id": "MFP-0002",
+            "title": "契约层悬空指针",
+            "priority": "should",
+            "acceptance": [{"id": "A1", "method": "artifact", "expect": "ok"}],
+            "source": {"project": "demo", "role": "manager", "mf_version": "1.3.6"},
+            "inbox_ref": str(missing),
+        },
+    )
+    report = reconcile_source(source, contract=mfp_env["contract"])
+    dangling = {(item["id"], item["kind"]) for item in report["dangling_refs"]}
+    assert ("MFP-demo-0001", "inbox_ref") in dangling
+    assert ("MFP-0002", "inbox_ref") in dangling
+    assert open_path.is_file() and proposal.is_file()
+
+
+# ------------------------------------------------ 1.3.6 M1 round2（B1/B2/B3/N2）
+
+
+def test_source_import_already_implemented_new_snapshot(mfp_env):
+    """B1：新式 submit 快照无 resolution 骨架时 --already-implemented 不崩溃。"""
+    root = mfp_env["root"]
+    pid = mfp_env["project_id"]
+    data = _fill(new_improvement(root, "已实现补登记"))
+    inbox = submit_improvement(root, data["id"])
+    submitted = yaml.safe_load(inbox.read_text(encoding="utf-8"))
+    assert "resolution" not in submitted, "回归前提：字段分层后的快照无 resolution 骨架"
+
+    source = _source(mfp_env["tmp"])
+    result = source_import(
+        f"{pid}/{data['id']}",
+        source=source,
+        kind="bug",
+        already_implemented=True,
+        version="1.3.6",
+        commit="abc123",
+        note="已实现补登记",
+        contract=mfp_env["contract"],
+    )
+    assert result["record"] == "BUG-0001"
+    closed = source / "improvements" / "closed" / f"{data['id']}.yaml"
+    loaded = yaml.safe_load(closed.read_text(encoding="utf-8"))
+    assert loaded["status"] == "closed"
+    assert loaded["resolution"]["version"] == "1.3.6"
+    assert loaded["resolution"]["commit"] == "abc123"
+    assert loaded["resolution"]["verified_by"] == "maintainer-record"
+    assert loaded["lifecycle"]["lifecycle_status"] == "closed"
+
+
+def test_cleanup_move_to_drafts_writes_contract_view_only(mfp_env):
+    """B2：cleanup --move-to-drafts 的 drafts 只写契约视图；完整包留在传递层。"""
+    from meta_flow.improve import CONTRACT_FIELDS
+
+    contract = mfp_env["contract"]
+    pid = mfp_env["project_id"]
+    non_empty = _skeleton(pid)
+    non_empty.update(
+        {
+            "id": "MFP-0002",
+            "priority": "should",
+            "category": "feature",
+            "problem": "非空包需要迁移",
+            "context": {
+                "scenario": "s",
+                "reproduction": ["r"],
+                "expected": "e",
+                "actual": "a",
+                "evidence": ["ev"],
+                "affected": ["x"],
+            },
+            "acceptance": [{"id": "A1", "method": "artifact", "expect": "ok"}],
+            "testing_plan": "pytest",
+            "rollback": "回滚到旧实现",
+            "privacy": {"sanitized": True, "removed": []},
+        }
+    )
+    _write_yaml(contract / "improvements" / "MFP-0002.yaml", non_empty)
+
+    report = cleanup_improvements(
+        contract,
+        apply=True,
+        move_to_drafts=True,
+        authorized_by="user",
+        reason="B2 分层迁移",
+    )
+    assert [item["status"] for item in report["actions"]] == ["applied"]
+    target = mfp_env["home"] / "improvements" / "drafts" / pid / "MFP-demo-0001.yaml"
+    moved = yaml.safe_load(target.read_text(encoding="utf-8"))
+    assert set(moved) <= set(CONTRACT_FIELDS)
+    for key in (
+        "problem",
+        "context",
+        "testing_plan",
+        "rollback",
+        "privacy",
+        "status",
+        "lifecycle",
+        "digest",
+    ):
+        assert key not in moved, f"drafts 不得含实施字段 {key}"
+    assert moved["id"] == f"MFP-{pid}-0001"
+    assert moved["original_id"] == "MFP-0002"
+    inbox_path = Path(report["actions"][0]["inbox"])
+    assert moved["inbox_ref"] == str(inbox_path)
+    transfer = yaml.safe_load(inbox_path.read_text(encoding="utf-8"))
+    assert transfer["problem"] == "非空包需要迁移"
+    assert transfer["context"]["scenario"] == "s"
+    assert transfer["testing_plan"] == "pytest"
+    assert transfer["rollback"] == "回滚到旧实现"
+    assert transfer["status"] == "submitted"
+    assert transfer["lifecycle"]["lifecycle_status"] == "submitted"
+    assert transfer["inbox_ref"] == str(inbox_path)
+
+    # 迁移后的契约草稿可幂等 submit（实施细节从传递层快照补齐）。
+    before = inbox_path.read_bytes()
+    submit_improvement(contract, moved["id"])
+    assert inbox_path.read_bytes() == before
+    still = yaml.safe_load(target.read_text(encoding="utf-8"))
+    assert set(still) <= set(CONTRACT_FIELDS)
+    assert still["inbox_ref"] == str(inbox_path)
+
+
+def test_submit_resubmit_idempotent_with_extension_fields(meta_env):
+    """B3：白名单外扩展字段随快照保留；收敛后 re-submit 幂等不误判冲突。"""
+    from meta_flow.improve import CONTRACT_FIELDS
+
+    root = meta_env["root"]
+    path = new_improvement(root, "扩展字段幂等")
+    _fill(path, custom_owner={"team": "platform", "ticket": "X-1"})
+    inbox = submit_improvement(root, "MFP-0001")
+    submitted = yaml.safe_load(inbox.read_text(encoding="utf-8"))
+    assert submitted["custom_owner"] == {"team": "platform", "ticket": "X-1"}
+    contract_data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert "custom_owner" not in contract_data
+    assert set(contract_data) <= set(CONTRACT_FIELDS)
+
+    before = inbox.read_bytes()
+    submit_improvement(root, "MFP-0001")  # 修复前：扩展字段导致 false N2 冲突
+    assert inbox.read_bytes() == before
+    still = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert set(still) <= set(CONTRACT_FIELDS)
+
+
+def test_backfill_contract_mapping_updates_only_pointers(meta_env):
+    """N2：回填契约层只追加 source_record/resolution，其他字段不变。"""
+    from meta_flow.improve import _backfill_contract_mapping
+
+    contract = meta_env["contract"]
+    proposal = _write_yaml(
+        contract / "improvements" / "MFP-0002.yaml",
+        {
+            "id": "MFP-0002",
+            "title": "回填指针",
+            "priority": "should",
+            "acceptance": [{"id": "A1", "method": "artifact", "expect": "ok"}],
+            "source": {
+                "project": meta_env["project_id"],
+                "role": "manager",
+                "mf_version": "1.3.6",
+            },
+            "legacy_note": "历史字段应保留",
+        },
+    )
+    before = yaml.safe_load(proposal.read_text(encoding="utf-8"))
+    updated = _backfill_contract_mapping(
+        contract,
+        "MFP-0002",
+        source_record="BUG-0007",
+        resolution={"version": "1.3.6", "commit": "abc123"},
+    )
+    assert updated == proposal
+    loaded = yaml.safe_load(proposal.read_text(encoding="utf-8"))
+    assert loaded["source_record"] == "BUG-0007"
+    assert loaded["resolution"] == {"version": "1.3.6", "commit": "abc123"}
+    assert loaded["legacy_note"] == "历史字段应保留"
+    for key in ("id", "title", "priority", "acceptance", "source"):
+        assert loaded[key] == before[key]
+    assert (
+        _backfill_contract_mapping(
+            contract,
+            "MFP-0002",
+            source_record="BUG-0007",
+            resolution={"version": "1.3.6", "commit": "abc123"},
+        )
+        is None
+    ), "同值重复回填不写文件"
+    assert (
+        _backfill_contract_mapping(contract, "MFP-9999", source_record="BUG-0008")
+        is None
+    ), "无提案副本时返回 None"
+
+
+def test_source_import_backfills_contract_mapping(meta_env):
+    """N2：source_import 完成后把 source_record 回填到契约提案副本。"""
+    root = meta_env["root"]
+    path = new_improvement(root, "回填端到端")
+    _fill(path)
+    submit_improvement(root, "MFP-0001")
+    source = _source(meta_env["tmp"])
+    result = source_import(
+        f"{meta_env['project_id']}/MFP-0001",
+        source=source,
+        kind="requirement",
+        contract=meta_env["contract"],
+    )
+    assert result["contract_backfill"] == str(path)
+    loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert loaded["source_record"] == "REQ-0001"
+    assert loaded["inbox_ref"] == str(
+        meta_env["home"]
+        / "improvements"
+        / "inbox"
+        / meta_env["project_id"]
+        / "MFP-0001.yaml"
+    )
+    assert loaded["title"] == "回填端到端"
+

@@ -9,6 +9,21 @@ spec_ids: []
 work_items: []
 method: automated          # automated|artifact|demonstration|metric
 result: PASS               # PASS|PASS_WITH_RISK|FAIL|BLOCKED
+receipt:                   # 定向执行回执（1.3.6）
+  command: ...
+  exit_code: null
+  log: evidence/<场景>.log
+  digest: null
+evidence_layers:           # 证据分层（1.3.6）
+  directed: []             # acceptance/失败直接相关
+  compatibility: []        # 受影响模块回归
+  full: []                 # 全量/发布门
+directed_checklist:        # acceptance → 定向命令映射
+  - id: A1
+    command: ...
+    expect: ...
+    actual: ...
+    status: pending        # pending|pass|fail
 evidence: []
 bugs: []
 verifier: ...

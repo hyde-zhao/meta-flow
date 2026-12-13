@@ -26,6 +26,7 @@
 - [ ] `pyproject.toml`/源码 `__version__`/`delivery.yaml`/`RELEASE-NOTES.md` 一致
 - [ ] `mf release freeze --version <version>` / `mf release check --require-tag` 通过
 - [ ] smoke/回归证据；`mf doctor` 0 error
+- [ ] 全局模板校验：`mf bootstrap --force` 后 `~/.meta-flow/agents/*.md`、`templates/CLAUDE.*.md`、skills/standards 与源码一致（重点角色提示词）；生产项目 `mf upgrade` 后抽查 `.claude/agents/` 与 `CLAUDE.md` 受管块
 - [ ] 用户发布授权（`--approved-by`）
 - [ ] MFP/BUG resolution 记录（如适用）
 

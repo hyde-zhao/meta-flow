@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 from datetime import UTC, datetime
@@ -59,6 +61,141 @@ def _digest_text(content: str) -> str:
 
 def _digest_file(path: Path) -> str:
     return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+# T107/0145：全局模板版本头。包内 standards/skills/artifacts 模板以
+# ``<!-- template_version: x.y.z -->`` 声明版本；doctor --global 据此检测
+# “全局模板滞后于当前工具版本”并给出 warning（只读，不自动覆盖）。
+GLOBAL_TEMPLATE_VERSION_RE = re.compile(r"template_version:\s*([0-9][^\s>]*)")
+GLOBAL_TEMPLATE_DIRS = ("templates/standards", "templates/skills", "templates/artifacts")
+MANAGED_FILE_STATES = ("identical", "template_newer", "customized")
+
+
+def _template_version_header(content: str) -> str | None:
+    """读取模板头部声明的 template_version；缺失返回 None（旧版模板）。"""
+    match = GLOBAL_TEMPLATE_VERSION_RE.search(content[:2048])
+    return match.group(1) if match else None
+
+
+def _global_home() -> Path:
+    """全局安装根：显式 META_FLOW_HOME 优先，否则 ~/.meta-flow（与 bootstrap 同源）。"""
+    value = os.environ.get("META_FLOW_HOME") or "~/.meta-flow"
+    return Path(value).expanduser()
+
+
+def global_template_version_report() -> dict[str, Any]:
+    """只读检查全局受管模板的 template_version 头与工具版本一致性（0145）。
+
+    返回 ``templates`` 清单（按文件记录声明版本）、``stale``（缺头或版本落后
+    的文件）与 ``warnings``（可直接由 ``mf doctor --global`` 输出）。不写任何
+    文件；旧版模板缺头按“滞后”处理，提示运行 ``mf bootstrap`` 刷新。
+    """
+    home = _global_home()
+    tool_version = __version__
+    entries: list[dict[str, Any]] = []
+    missing: list[str] = []
+    mismatched: list[dict[str, str]] = []
+    for directory in GLOBAL_TEMPLATE_DIRS:
+        base = home / directory
+        if not base.is_dir():
+            continue
+        for path in sorted(base.glob("*.md")):
+            relative = f"{directory}/{path.name}"
+            try:
+                content = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                missing.append(relative)
+                continue
+            version = _template_version_header(content)
+            entries.append({"path": relative, "template_version": version})
+            if version is None:
+                missing.append(relative)
+            elif version != tool_version:
+                mismatched.append(
+                    {"path": relative, "template_version": version, "tool_version": tool_version}
+                )
+    warnings: list[str] = []
+    if missing:
+        preview = ", ".join(missing[:5]) + (" 等" if len(missing) > 5 else "")
+        warnings.append(
+            f"全局模板缺 template_version 头: {len(missing)} 个（旧版模板，"
+            f"运行 mf bootstrap 刷新）: {preview}"
+        )
+    for item in mismatched:
+        warnings.append(
+            f"全局模板版本 {item['template_version']} 与工具 {tool_version} 不一致: "
+            f"{item['path']}（运行 mf bootstrap 刷新）"
+        )
+    return {
+        "tool_version": tool_version,
+        "templates": entries,
+        "stale": missing + [item["path"] for item in mismatched],
+        "warnings": warnings,
+    }
+
+
+def _diff_summary(old: str, new: str, *, limit: int = 20) -> dict[str, Any]:
+    """受管文件新旧内容的只读差异摘要（行级 unified diff 统计 + 预览）。"""
+    lines = list(
+        difflib.unified_diff(
+            old.splitlines(),
+            new.splitlines(),
+            fromfile="installed",
+            tofile="template",
+            lineterm="",
+        )
+    )
+    added = sum(1 for line in lines[2:] if line.startswith("+"))
+    removed = sum(1 for line in lines[2:] if line.startswith("-"))
+    return {"added": added, "removed": removed, "preview": lines[:limit]}
+
+
+def _managed_template_status(
+    current: str, new: str, recorded_digest: str | None
+) -> str:
+    """受管文件三态：identical / template_newer / customized（0145/A2）。
+
+    - ``identical``：当前内容与新模板一致。
+    - ``template_newer``：当前内容仍等于安装记录（未被本地修改），只是模板更新。
+    - ``customized``：当前内容与安装记录不一致（本地定制），升级不得静默覆盖。
+    """
+    if current == new:
+        return "identical"
+    if recorded_digest and recorded_digest == _digest_text(current):
+        return "template_newer"
+    return "customized"
+
+
+def _managed_block_body(text: str, role: str) -> str | None:
+    """提取 CLAUDE.md 受管块正文；缺失返回 None（无受管块视为定制）。"""
+    start = templates.MANAGED_BLOCK_START.format(role=role)
+    end = templates.MANAGED_BLOCK_END.format(role=role)
+    if start not in text or end not in text:
+        return None
+    return text.split(start, 1)[1].split(end, 1)[0].strip()
+
+
+def _summarize_managed_files(
+    agents: list[dict[str, Any]], claude: dict[str, Any] | None
+) -> dict[str, Any]:
+    """汇总受管文件三态、``.new`` 旁路与差异摘要（upgrade 计划的一等字段）。"""
+    summary: dict[str, Any] = {state: [] for state in MANAGED_FILE_STATES}
+    sidecars: list[str] = []
+    diffs: dict[str, Any] = {}
+    entries = list(agents) + ([claude] if isinstance(claude, dict) else [])
+    for item in entries:
+        status = str(item.get("template_status") or "")
+        path = str(item.get("path") or "")
+        if status in summary and path:
+            summary[status].append(path)
+        sidecar = item.get("sidecar")
+        if sidecar:
+            sidecars.append(str(sidecar))
+        if status in {"template_newer", "customized"} and item.get("diff_summary"):
+            diffs[path] = item["diff_summary"]
+    summary["sidecars"] = sidecars
+    summary["diffs"] = diffs
+    return summary
 
 
 def _managed_block(role: str, body: str) -> str:
@@ -152,29 +289,73 @@ def _workspace_claude_import(project: Path) -> str | None:
 
 
 def _install_file(
-    project: Path, relative: Path, content: str, force: bool, *, dry_run: bool = False
+    project: Path,
+    relative: Path,
+    content: str,
+    force: bool,
+    *,
+    dry_run: bool = False,
+    recorded_digest: str | None = None,
 ) -> dict[str, Any]:
+    """安装/刷新单个受管文件。
+
+    T107/0145：内容不同时区分 ``template_newer``（未定制的旧模板，可安全刷新）
+    与 ``customized``（本地定制，不静默覆盖）；计划中给出差异摘要与 ``.new``
+    旁路路径，``--force`` 实际刷新时写 ``.bak`` 并为定制文件保留 ``.new`` 副本。
+    """
     target = project / relative
     if target.exists():
         current = target.read_text(encoding="utf-8")
         if current == content:
-            return {"path": str(relative), "digest": _digest_text(current), "action": "unchanged"}
+            return {
+                "path": str(relative),
+                "digest": _digest_text(current),
+                "action": "unchanged",
+                "template_status": "identical",
+            }
+        status = _managed_template_status(current, content, recorded_digest)
+        info: dict[str, Any] = {
+            "path": str(relative),
+            "template_status": status,
+            "diff_summary": _diff_summary(current, content),
+        }
+        sidecar_relative = str(Path(str(relative) + ".new"))
+        sidecar = project / sidecar_relative
+        if status == "customized":
+            info["sidecar"] = sidecar_relative
         if not force:
             if dry_run:
-                return {
-                    "path": str(relative),
-                    "action": "conflict",
-                    "reason": "已存在且内容不同；使用 --force 覆盖",
-                }
+                info.update(
+                    {
+                        "action": "conflict",
+                        "reason": "已存在且内容不同；定制内容不会被静默覆盖，"
+                        "确认差异后用 --force 刷新（旧内容写 .bak）",
+                    }
+                )
+                return info
             raise InstallError(f"{target} 已存在且内容不同；使用 --force 覆盖")
         if dry_run:
-            return {"path": str(relative), "action": "update", "backup": True}
+            info.update({"action": "update", "backup": True})
+            return info
         (target.with_suffix(target.suffix + ".bak")).write_text(current, encoding="utf-8")
+        if status == "customized":
+            # 定制文件刷新前先保留新模板副本，供人工合并；原文件旧内容在 .bak。
+            sidecar.write_text(content, encoding="utf-8")
+        target.write_text(content, encoding="utf-8")
+        info.update(
+            {"action": "update", "backup": True, "digest": _digest_text(content)}
+        )
+        return info
     elif dry_run:
-        return {"path": str(relative), "action": "create"}
+        return {"path": str(relative), "action": "create", "template_status": "create"}
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
-    return {"path": str(relative), "digest": _digest_text(content), "action": "create"}
+    return {
+        "path": str(relative),
+        "digest": _digest_text(content),
+        "action": "create",
+        "template_status": "create",
+    }
 
 
 def _ensure_hook(data: dict[str, Any]) -> None:
@@ -1414,6 +1595,12 @@ def upgrade_project(
             )
 
     updated: list[str] = []
+    # T107/0145：安装记录里的文件 digest 是区分“旧模板”与“本地定制”的依据。
+    recorded_files = {
+        str(item.get("path")): item.get("digest")
+        for item in manifest.get("files") or []
+        if isinstance(item, dict)
+    }
     for name in agents:
         if name == "maintainer" and maintainer_agent_content is not None:
             content = maintainer_agent_content
@@ -1424,8 +1611,14 @@ def upgrade_project(
                 plan=plan,
                 dry_run=dry_run,
             )
+        relative = Path(".claude/agents") / f"{name}.md"
         info = _install_file(
-            project, Path(".claude/agents") / f"{name}.md", content, force, dry_run=dry_run
+            project,
+            relative,
+            content,
+            force,
+            dry_run=dry_run,
+            recorded_digest=recorded_files.get(str(relative)),
         )
         plan["agents"].append(info)
         if info.get("action") == "conflict":
@@ -1476,12 +1669,28 @@ def upgrade_project(
     current = claude_path.read_text(encoding="utf-8") if claude_path.exists() else ""
     new_claude = _replace_managed_block(current, role, body)
     action = "unchanged" if current == new_claude else ("create" if not current else "update")
+    # T107/0145：CLAUDE.md 按受管块判三态；块外内容不参与覆盖判断（升级只替换块）。
+    block_current = _managed_block_body(current, role) if current else None
+    recorded_claude = recorded_files.get(str(CLAUDE_REL))
+    if current == new_claude or block_current == body.strip():
+        claude_status = "identical"
+    elif recorded_claude and recorded_claude == _digest_text(current):
+        claude_status = "template_newer"
+    else:
+        claude_status = "customized"
     plan["claude"] = {
         "path": str(CLAUDE_REL),
         "action": action,
         "managed_role": role,
         "digest": _digest_text(body),
+        "template_status": claude_status,
     }
+    if claude_status != "identical":
+        plan["claude"]["diff_summary"] = _diff_summary(block_current or "", body)
+    if claude_status == "customized":
+        # 块级更新：受管块被本地改过时不静默覆盖；块外内容始终保留。
+        plan["claude"]["sidecar"] = str(Path(str(CLAUDE_REL) + ".new"))
+    plan["managed_files"] = _summarize_managed_files(plan["agents"], plan["claude"])
     if role == "maintainer" and maintainer_kind is not None:
         plan["maintainer"] = {
             "project_kind": maintainer_kind,
@@ -1492,6 +1701,9 @@ def upgrade_project(
         }
     if not dry_run:
         claude_path.write_text(new_claude, encoding="utf-8")
+        if claude_status == "customized" and action != "unchanged":
+            # 受管块被本地改过：刷新后保留新模板块副本，便于人工核对合并。
+            (project / (str(CLAUDE_REL) + ".new")).write_text(body, encoding="utf-8")
 
     contract_sync: dict[str, Any] | None = None
     if role == "manager" and (project / ".meta-flow" / "workspace.yaml").is_file():

@@ -1931,3 +1931,429 @@ def test_guard_read_option_value_files_denied_fail_closed(env, monkeypatch):
         assert decision is not None, command
         reason = decision["hookSpecificOutput"]["permissionDecisionReason"]
         assert reason, command
+
+
+def test_blocked_task_handoff_report_only(env, monkeypatch):
+    """A1/0134：blocked 无 lease 可写 handoff 上报；其他流程文件/越界仍拒绝。"""
+    from meta_flow.task import load_task, submit_task
+
+    root, contract, sub = env
+    monkeypatch.setenv("MF_ROLE", "worker")
+    create_task(
+        root,
+        "阻断上报",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    task_id = "R1-P1-T001"
+    start_task(sub, task_id)
+    bundle = _write_worker_bundle(contract, task_id)
+    (bundle / "handoff.md").write_text(
+        "# handoff\n结论: BLOCKED\n需要 manager 裁决\n", encoding="utf-8"
+    )
+    submit_task(sub, task_id)
+    _, task = load_task(sub, task_id)
+    assert task["status"] == "blocked"
+    assert task["lease"] is None
+
+    # contract bundle 与本地副本的 handoff 均可读/写（上报通道）。
+    assert guard.pretool_decision(_payload("Read", sub, bundle / "handoff.md")) is None
+    assert guard.pretool_decision(_payload("Write", sub, bundle / "handoff.md")) is None
+    local_handoff = sub / ".meta-flow" / "handoffs" / f"{task_id}.md"
+    assert guard.pretool_decision(_payload("Read", sub, local_handoff)) is None
+    assert guard.pretool_decision(_payload("Write", sub, local_handoff)) is None
+    assert (
+        guard.pretool_decision(
+            _bash_payload(f"cat {bundle / 'handoff.md'}", sub)
+        )
+        is None
+    )
+
+    # 边界：dev-record/evidence、交付源码、其他任务 handoff 仍拒绝。
+    boundary = [
+        _payload("Write", sub, bundle / "dev-record.md"),
+        _payload("Write", sub, bundle / "evidence" / "probe.log"),
+        _payload("Write", sub, sub / "src" / "main.py"),
+        _payload("Write", sub, sub / ".meta-flow" / "dev-records" / f"{task_id}.md"),
+        _payload(
+            "Write", sub, _task_bundle(contract, "R1-P1-T999") / "handoff.md"
+        ),
+    ]
+    for payload in boundary:
+        decision = guard.pretool_decision(payload)
+        assert decision is not None, payload
+
+
+def test_blocked_report_denied_for_other_session(env, monkeypatch):
+    """A1/0134：blocked handoff 上报按实现会话绑定；其他会话 fail-closed。"""
+    from meta_flow import roles
+    from meta_flow.task import submit_task
+
+    root, contract, sub = env
+    monkeypatch.setattr(
+        roles, "current_session_id", lambda *args, **kwargs: "worker-session"
+    )
+    create_task(
+        root,
+        "阻断会话",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    task_id = "R1-P1-T001"
+    start_task(sub, task_id)
+    bundle = _write_worker_bundle(contract, task_id)
+    (bundle / "handoff.md").write_text(
+        "# handoff\n结论: BLOCKED\n待 manager 裁决\n", encoding="utf-8"
+    )
+    submit_task(sub, task_id)
+    monkeypatch.setenv("MF_ROLE", "worker")
+    # 同实现会话：放行上报。
+    assert guard.pretool_decision(_payload("Write", sub, bundle / "handoff.md")) is None
+    # 其他会话：不得代写 blocked 任务 handoff。
+    monkeypatch.setattr(
+        roles, "current_session_id", lambda *args, **kwargs: "other-session"
+    )
+    decision = guard.pretool_decision(_payload("Write", sub, bundle / "handoff.md"))
+    assert decision is not None
+
+
+def test_guard_launcher_readonly_whitelist_not_denied(env, monkeypatch):
+    """MFP-0052/N6：launcher 包装只读白名单不误拒；install 等外部动作拒绝。"""
+    _root, _contract, sub = _write_form_env(env)
+    monkeypatch.setenv("MF_ROLE", "worker")
+    allowed = [
+        "pip list",
+        "pip list --outdated",
+        "pip --version",
+        "pip show requests",
+        "env pip list",
+        "env -i pip --version",
+        "sudo pip list",
+    ]
+    for command in allowed:
+        decision = guard.pretool_decision(_bash_payload(command, sub))
+        reason = (
+            decision["hookSpecificOutput"]["permissionDecisionReason"]
+            if decision is not None
+            else None
+        )
+        assert decision is None, (command, reason)
+
+    denied = [
+        "pip install requests",
+        "pip download requests",
+        "pip uninstall requests",
+        "python -m pip install requests",
+        "env pip install requests",
+        "sudo pip install requests",
+        "timeout 5 pip install requests",
+        "xargs pip install requests",
+    ]
+    for command in denied:
+        decision = guard.pretool_decision(_bash_payload(command, sub))
+        assert decision is not None, command
+
+
+def test_verify_task_evidence_base_not_delivery(env, monkeypatch):
+    """0142/N2：standalone verify 的 evidence 只写任务 bundle，不写交付库。"""
+    root, contract, sub = env
+    result = create_task(
+        root,
+        "独立验证",
+        kind="verify",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["evidence/**", "tests/**"],
+        acceptance=_acceptance(),
+        verify="pytest -q tests/test_probe.py",
+    )
+    task_id = result["task"]
+    start_task(sub, task_id)
+    monkeypatch.setenv("MF_ROLE", "worker")
+    bundle = _task_bundle(contract, task_id)
+    (bundle / "evidence").mkdir(parents=True, exist_ok=True)
+
+    assert (
+        guard.pretool_decision(_payload("Write", sub, sub / "evidence" / "x.log"))
+        is not None
+    )
+    assert (
+        guard.pretool_decision(
+            _payload("Write", sub, bundle / "evidence" / "x.log")
+        )
+        is None
+    )
+    (sub / "tests").mkdir(parents=True, exist_ok=True)
+    assert (
+        guard.pretool_decision(
+            _payload("Write", sub, sub / "tests" / "test_probe.py")
+        )
+        is None
+    )
+    assert (
+        guard.pretool_decision(_bash_payload("echo x > evidence/x.log", sub))
+        is not None
+    )
+    assert (
+        guard.pretool_decision(
+            _bash_payload(f"echo x > {bundle / 'evidence' / 'x.log'}", sub)
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "evidence/**",
+        "{sub}/evidence/**",
+        "**",
+        "eviden?e/**",
+        "evidence*/**",
+        "**/evidence/**",
+    ],
+)
+def test_verify_task_delivery_evidence_denied_for_any_allowed_shape(
+    env, monkeypatch, pattern
+):
+    """F2/N2：verify 交付库 evidence 写入不因绝对/通配 allowed_paths 形态放行。"""
+    root, contract, sub = env
+    result = create_task(
+        root,
+        "独立验证通配",
+        kind="verify",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=[pattern.format(sub=sub.as_posix())],
+        acceptance=_acceptance(),
+        verify="pytest -q tests/test_probe.py",
+    )
+    task_id = result["task"]
+    start_task(sub, task_id)
+    bundle = _task_bundle(contract, task_id)
+    (bundle / "evidence").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("MF_ROLE", "worker")
+
+    assert (
+        guard.pretool_decision(_payload("Write", sub, sub / "evidence" / "x.log"))
+        is not None
+    )
+    assert (
+        guard.pretool_decision(
+            _payload("Edit", sub, sub / "evidence" / "nested" / "x.log")
+        )
+        is not None
+    )
+    assert (
+        guard.pretool_decision(_bash_payload("echo x > evidence/x.log", sub))
+        is not None
+    )
+    # bundle evidence 仍由 process paths 授权（基座不受影响）。
+    assert (
+        guard.pretool_decision(
+            _payload("Write", sub, bundle / "evidence" / "x.log")
+        )
+        is None
+    )
+
+
+def test_fix_task_reads_only_declared_verify_evidence(env, monkeypatch):
+    """0133/N3：fix 任务只能读前置 verify 任务 must_read 中列出的 evidence。"""
+    root, contract, sub = env
+    verify_bundle = _task_bundle(contract, "R1-P1-T001")
+    (verify_bundle / "evidence").mkdir(parents=True, exist_ok=True)
+    declared = verify_bundle / "evidence" / "check.log"
+    declared.write_text("exit=1\nassert failed\n", encoding="utf-8")
+    (verify_bundle / "TASK.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "id": "R1-P1-T001",
+                "kind": "verify",
+                "status": "accepted",
+                "roadmap": "R1",
+                "phase": "P1",
+                "delivery": "frontend",
+                "allowed_paths": ["tests/**"],
+            },
+            sort_keys=False,
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    fix = create_task(
+        root,
+        "修复验证失败",
+        kind="fix",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+        depends_on=["R1-P1-T001"],
+    )["task"]
+    start_task(sub, fix)
+    monkeypatch.setenv("MF_ROLE", "worker")
+    assert guard.pretool_decision(_payload("Read", sub, declared)) is None
+    assert guard.pretool_decision(_bash_payload(f"cat {declared}", sub)) is None
+    unrelated = verify_bundle / "evidence" / "unrelated.log"
+    unrelated.write_text("unrelated\n", encoding="utf-8")
+    assert guard.pretool_decision(_payload("Read", sub, unrelated)) is not None
+    assert (
+        guard.pretool_decision(_bash_payload(f"cat {unrelated}", sub)) is not None
+    )
+
+
+def test_guard_archive_write_remains_denied(env, monkeypatch):
+    """A2/N2：archive 写路径仍 fail-closed（archive move 不放开 guard）。"""
+    root, contract, sub = env
+    archive_file = contract / "archive" / "R1" / "INDEX.md"
+    archive_file.parent.mkdir(parents=True, exist_ok=True)
+    archive_file.write_text("# archive\n", encoding="utf-8")
+    create_task(
+        root,
+        "前端任务",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    start_task(sub, "R1-P1-T001")
+
+    for role, cwd in (("manager", root), ("worker", sub)):
+        monkeypatch.setenv("MF_ROLE", role)
+        for tool in ("Write", "Edit"):
+            decision = guard.pretool_decision(_payload(tool, cwd, archive_file))
+            assert decision is not None, (role, tool)
+            reason = decision["hookSpecificOutput"]["permissionDecisionReason"]
+            assert "archive 只读" in reason
+
+    # Bash 直接 mv/重定向写 archive 同样 deny（不得借 move 绕过 guard）。
+    monkeypatch.setenv("MF_ROLE", "worker")
+    moved = contract / "archive" / "R1" / "moved.md"
+    for command in (f"mv {archive_file} {moved}", f"echo x > {archive_file}"):
+        decision = guard.pretool_decision(_bash_payload(command, sub))
+        assert decision is not None, command
+        assert (
+            "archive 只读"
+            in decision["hookSpecificOutput"]["permissionDecisionReason"]
+        )
+    assert not moved.exists()
+    assert archive_file.read_text(encoding="utf-8") == "# archive\n"
+
+    # maintainer root 保持既有 archive 维护能力（角色 root，不属 move 通道）。
+    monkeypatch.setenv("MF_ROLE", "maintainer")
+    assert guard.pretool_decision(_payload("Write", sub, archive_file)) is None
+
+
+def test_guard_worker_archive_move_command_denied(env, monkeypatch):
+    """N2：worker 经 Bash 调用 mf archive move 一律 deny 并记审计。"""
+    root, contract, sub = env
+    create_task(
+        root,
+        "前端任务",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    start_task(sub, "R1-P1-T001")
+    move_cmd = (
+        "mf archive move R1 --source INDEX.md --to moved.md "
+        "--apply --authorized-by user --reason 0036"
+    )
+
+    monkeypatch.setenv("MF_ROLE", "worker")
+    decision = guard.pretool_decision(_bash_payload(move_cmd, sub))
+    assert decision is not None
+    reason = decision["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "archive move 只允许 manager/maintainer" in reason
+    log = (contract / "state" / "READ-LOG.ndjson").read_text(encoding="utf-8")
+    assert '"decision": "deny"' in log
+    assert "archive move" in log
+
+    # manager 的同一命令不在 guard 层拒绝：命令级 --authorized-by/--reason
+    # 由 CLI 授权门校验（guard 不放宽 archive 写路径，只增加角色防线）。
+    monkeypatch.setenv("MF_ROLE", "manager")
+    assert guard.pretool_decision(_bash_payload(move_cmd, root)) is None
+
+
+def test_portable_workspace_ref_guard_scope(env, monkeypatch):
+    """A4/N5：新任务卡 project_dir 用 workspace 引用；guard 写域仍 fail-closed。"""
+    root, contract, sub = env
+    create_task(
+        root,
+        "便携守卫",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src" + SEP + "**"],
+        acceptance=_acceptance(),
+    )
+    stored = yaml.safe_load(
+        (_task_bundle(contract, "R1-P1-T001") / "TASK.yaml").read_text(encoding="utf-8")
+    )
+    assert stored["project_dir"] == "workspace:frontend"
+    start_task(sub, "R1-P1-T001")
+    monkeypatch.setenv("MF_ROLE", "worker")
+
+    assert (
+        guard.pretool_decision(
+            _payload("Write", sub, sub / "src" / ("main" + DOT + "py"))
+        )
+        is None
+    )
+    assert (
+        guard.pretool_decision(
+            _payload("Write", sub, sub.parent / ("outside" + DOT + "txt"))
+        )
+        is not None
+    )
+    link = sub / "link-scope"
+    link.symlink_to(sub.parent, target_is_directory=True)
+    assert (
+        guard.pretool_decision(_payload("Write", sub, link / ("x" + DOT + "py")))
+        is not None
+    )
+
+
+def test_legacy_foreign_project_dir_guard_still_fail_closed(env, monkeypatch):
+    """A2/N5：legacy 外来绝对路径任务 start 后，guard 仍按本机交付库拒绝越界。"""
+    root, contract, sub = env
+    create_task(
+        root,
+        "外来守卫",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src" + SEP + "**"],
+        acceptance=_acceptance(),
+    )
+    card = _task_bundle(contract, "R1-P1-T001") / "TASK.yaml"
+    data = yaml.safe_load(card.read_text(encoding="utf-8"))
+    data["project_dir"] = "/other-pc/demo/frontend"
+    data["allowed_paths_base"] = "/other-pc/demo/frontend"
+    card.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    start_task(sub, "R1-P1-T001")
+    monkeypatch.setenv("MF_ROLE", "worker")
+
+    assert (
+        guard.pretool_decision(
+            _payload("Write", sub, sub / "src" / ("main" + DOT + "py"))
+        )
+        is None
+    )
+    assert (
+        guard.pretool_decision(
+            _payload("Write", sub, sub / ("outside" + DOT + "txt"))
+        )
+        is not None
+    )
+    assert (
+        guard.pretool_decision(
+            _payload("Write", sub, sub.parent / ("outside" + DOT + "txt"))
+        )
+        is not None
+    )

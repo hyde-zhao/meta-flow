@@ -1,4 +1,9 @@
-"""任务卡、评审任务、提示词与验收状态机。"""
+"""任务卡、评审任务、提示词与验收状态机。
+
+0146：任务卡路径字段存 ``workspace:<子项目 id>`` 可移植引用（或 workspace
+根相对路径），由本地注册解析；legacy 绝对路径可读，doctor 只 warning，
+``mf task rebase-paths`` 默认 dry-run、apply 需真实用户授权并写 ledger。
+"""
 
 from __future__ import annotations
 
@@ -19,12 +24,17 @@ from typing import Any
 import yaml
 
 from . import bug, identity, knowledge, roles, widp
+from . import doctor as process_doctor
 from .state import ledger_append, refresh_current, review_needs_rework, task_summary
 from .workspace import (
     delivery_project_dir,
     load_current_state,
+    portable_project_ref,
     registered_subprojects,
     resolve_contract,
+    resolve_portable_ref,
+    resolve_task_path_field,
+    task_path_warnings,
 )
 
 TASK_ID_RE = re.compile(r"^(R\d+)-(P\d+)-T(\d{3})$")
@@ -442,7 +452,14 @@ def _pipeline_sequence_errors(data: dict[str, Any]) -> list[str]:
 
 
 def _pipeline_scope_errors(data: dict[str, Any]) -> list[str]:
-    """INV-1：阶段不得扩大任务 allowed_paths/security。"""
+    """INV-1/0139：阶段不得扩大任务 allowed_paths；写阶段必须声明或显式继承。
+
+    写阶段（prepare/publish/smoke/implement/fix/design）缺 ``allowed_paths`` 且
+    未声明 ``inherit_task_paths: true`` 时 fail-closed；显式空 ``allowed_paths``
+    在 executor=worker/designer 时同样 fail-closed（会被全拒），maintainer/manager
+    写阶段允许空写域；只读阶段（review/verify/final-review）不要求路径，也不得
+    声明写路径。
+    """
     pipeline = _pipeline_of(data)
     if pipeline is None:
         return []
@@ -450,21 +467,51 @@ def _pipeline_scope_errors(data: dict[str, Any]) -> list[str]:
     errors: list[str] = []
     for stage in _pipeline_stages(pipeline):
         stage_id = stage.get("id")
+        stage_kind = str(stage.get("kind") or "")
         paths = _stage_allowed_paths(stage)
         if _stage_readonly(stage):
             if paths:
                 errors.append(f"阶段 {stage_id} 只读但声明 allowed_paths")
             continue
-        if not paths and task_allowed:
-            # 空阶段路径不扩大任何写权限（阶段只能写空集）。
+        inherit = stage.get("inherit_task_paths") is True
+        if paths:
+            # 显式/物化路径都必须不超出任务级 allowed_paths（inherit 也不豁免）。
+            for path in paths:
+                if task_allowed and _matches(path, task_allowed):
+                    continue
+                errors.append(
+                    f"阶段 {stage_id} allowed_paths={path} 超出任务 allowed_paths"
+                )
+                break
             continue
-        for path in paths:
-            if task_allowed and _matches(path, task_allowed):
-                continue
-            errors.append(
-                f"阶段 {stage_id} allowed_paths={path} 超出任务 allowed_paths"
-            )
-            break
+        if inherit:
+            if (
+                not task_allowed
+                and _stage_executor(stage) in {"worker", "designer"}
+            ):
+                errors.append(
+                    f"阶段 {stage_id}（{stage_kind}，写阶段）声明 "
+                    "inherit_task_paths=true 但任务 allowed_paths 为空；"
+                    "worker 会被全拒。请补充任务级 allowed_paths（或在阶段显式声明）"
+                )
+            continue
+        if "allowed_paths" in stage:
+            # 显式空列表 = 该阶段不写交付库：maintainer/manager 写阶段允许空写域；
+            # worker/designer 写阶段会被 guard 全拒，按 0139 fail-closed。
+            if _stage_executor(stage) in {"worker", "designer"}:
+                errors.append(
+                    f"阶段 {stage_id}（{stage_kind}，写阶段）显式声明空 "
+                    "allowed_paths；executor="
+                    f"{_stage_executor(stage)} 会被全拒（0139 fail-closed）。"
+                    "请声明实际写路径，或加 inherit_task_paths: true 继承"
+                    "任务级路径（仅 maintainer/manager 写阶段允许空写域）"
+                )
+            continue
+        errors.append(
+            f"阶段 {stage_id}（{stage_kind}，写阶段）缺少 allowed_paths 且未声明 "
+            "inherit_task_paths: true（0139 fail-closed）；修复：在阶段声明 "
+            "allowed_paths，或加 inherit_task_paths: true 继承任务级路径"
+        )
     return errors
 
 
@@ -513,6 +560,8 @@ def _build_pipeline(
             "executor_role": executor,
             "status": "ready" if index == 0 else "planned",
             "allowed_paths": allowed,
+            # 0139：写阶段默认继承任务级 allowed_paths；只读阶段不写。
+            "inherit_task_paths": not readonly,
             "review_scope": (
                 list(task_allowed)
                 if stage_kind in {"review", "verify"} and spec.get("review_scope") == "task"
@@ -806,15 +855,10 @@ def _git_observation(path: Path | None) -> dict[str, Any]:
 
 
 def _task_project_path(contract: Path, data: dict[str, Any]) -> Path:
-    """任务观察目录：project_dir > delivery 交付库 > contract（SPEC S4.1）。"""
-    raw = data.get("project_dir")
-    if raw:
-        return Path(str(raw)).expanduser().resolve()
-    delivery = data.get("delivery")
-    if delivery:
-        path = delivery_project_dir(contract, str(delivery))
-        if path is not None:
-            return path
+    """任务观察目录：project_dir（含 workspace 引用/legacy 回退）> delivery > contract。"""
+    resolved = resolve_task_path_field(contract, data, "project_dir")
+    if resolved is not None:
+        return resolved
     return contract
 
 
@@ -927,6 +971,13 @@ def _load(path: Path) -> dict[str, Any]:
 
 def _save(path: Path, data: dict[str, Any]) -> None:
     data["updated_at"] = _now()
+    # 0146：load_task 视图返回本机解析后的绝对路径；落盘时保留任务卡原存储形态
+    # （workspace 引用/legacy 绝对路径），避免 start/submit 静默改写路径字段。
+    stored = _load(path) if path.is_file() else {}
+    for field in ("project_dir", "allowed_paths_base"):
+        raw = stored.get(field)
+        if raw:
+            data[field] = raw
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
@@ -1016,6 +1067,29 @@ def release_task_errors(data: dict[str, Any]) -> list[str]:
     return errors
 
 
+def release_task_warnings(data: dict[str, Any]) -> list[str]:
+    """0141 A3/receipt：release task 证据规范提醒（工具化延后，不阻断）。
+
+    1.3.6 要求候选发布 commit 一次全量验证并产出 receipt
+    （``verification/RECEIPT-<version>-<commit>.yaml``）；此处只做 warning，
+    避免在工具化前新增硬门。
+    """
+    version = str(data.get("release_version") or "").strip()
+    if not version:
+        return []
+    evidence = data.get("evidence") or []
+    if isinstance(evidence, str):
+        evidence = [evidence]
+    tokens = " ".join(str(item) for item in evidence).lower()
+    if "receipt" in tokens:
+        return []
+    return [
+        f"release task {version} evidence 未引用 receipt；1.3.6 证据规范要求"
+        "候选发布 commit 一次全量验证并记录 "
+        "verification/RECEIPT-<version>-<commit>.yaml（当前 warning，工具化延后）"
+    ]
+
+
 def _security_required(data: dict[str, Any]) -> bool:
     """任务是否命中安全类范围（含显式 security.applies: true）。"""
     if _security_applies(data):
@@ -1070,9 +1144,74 @@ def task_scope_errors(contract: str | Path, data: dict[str, Any]) -> list[str]:
             errors.append("workspace 任务必须写 scope.justification")
     for field in ("project_dir", "allowed_paths_base"):
         raw = data.get(field)
-        if raw and not Path(str(raw)).expanduser().is_dir():
+        if not raw:
+            continue
+        # 0146：workspace 引用/相对路径按本地注册解析；legacy 绝对路径在本机
+        # 不存在时按 delivery 注册回退，保证跨 PC 的 ready 任务可 start。
+        resolved = resolve_task_path_field(contract, data, field)
+        if resolved is None or not resolved.is_dir():
             errors.append(f"{field} 不是有效目录: {raw}")
     return errors
+
+
+def task_path_errors(contract: str | Path, data: dict[str, Any]) -> list[str]:
+    """0146：start/rework 前校验路径字段可在本机解析（fail-closed）。
+
+    doctor 对外来 legacy 路径只给 warning + remap 指引（不 FAIL）；执行入口
+    （start/rework/validate）必须解析到本机目录才能继续，避免在错误基座执行。
+    """
+    errors: list[str] = []
+    for field in ("project_dir", "allowed_paths_base"):
+        raw = str(data.get(field) or "").strip()
+        if not raw:
+            continue
+        resolved = resolve_task_path_field(contract, data, field)
+        if resolved is None or not resolved.is_dir():
+            errors.append(
+                f"{field} 无法在本机解析为目录: {raw}"
+                "（先用 mf task rebase-paths --dry-run 检查 remap）"
+            )
+    return errors
+
+
+def _record_path_fallback(
+    contract: Path, data: dict[str, Any], path: Path | None = None
+) -> None:
+    """start/rework 记录 legacy 绝对路径按本机注册回退（不静默改写任务卡）。
+
+    读取落盘原文（path）而非 load_task 解析视图，确保 legacy/canonical 一致时
+    不产生误报；无法解析时由调用方 fail-closed。
+    """
+    task_id = str(data.get("id") or "")
+    source = _load(path) if path is not None and path.is_file() else data
+    events: list[dict[str, Any]] = []
+    for field in ("project_dir", "allowed_paths_base"):
+        raw = str(source.get(field) or "").strip()
+        if not raw or raw.startswith("workspace:"):
+            continue
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            continue
+        resolved = resolve_task_path_field(contract, source, field)
+        if resolved is None:
+            continue
+        try:
+            same = candidate.resolve() == resolved.resolve()
+        except OSError:
+            same = False
+        if same:
+            continue
+        events.append({"field": field, "recorded": raw, "local": str(resolved)})
+    if events:
+        ledger_append(
+            contract,
+            {
+                "event": "task.paths.legacy_fallback",
+                "task": task_id,
+                "paths": events,
+                "reason": "legacy 绝对路径按本机 delivery 注册解析（不静默改写任务卡）",
+            },
+        )
 
 
 def task_security_warnings(data: dict[str, Any]) -> list[str]:
@@ -1301,6 +1440,8 @@ def _task_data(
         },
         "project_dir": None,
         "allowed_paths_base": None,
+        # 0142：standalone verify 的 evidence 基座是任务 bundle，不是交付库。
+        "evidence_base": "bundle" if kind == "verify" else "project",
         "security": {},
         "wave": "W1",
         "depends_on": [],
@@ -1414,6 +1555,47 @@ def _task_required_paths(data: dict[str, Any]) -> list[str]:
     return list(dict.fromkeys(required))
 
 
+def _is_evidence_scoped_pattern(value: Any) -> bool:
+    """0142：路径是否属于任务 bundle evidence/（bundle 基座，不是交付库）。"""
+    text = str(value or "").replace("\\", "/").strip()
+    while text.startswith("./"):
+        text = text[2:]
+    return text == "evidence" or text.startswith("evidence/")
+
+
+def _verify_evidence_base_errors(data: dict[str, Any]) -> list[str]:
+    """0142：verify 任务的 evidence 路径按任务 bundle 解释，不得逃逸 bundle。
+
+    standalone verify 的 allowed_paths/deliverables/acceptance 中出现 ``evidence/``
+    时，基座是任务 bundle（写仍由 process paths 授权），不得用 ``..`` 指向交付库
+    或其他目录；非 evidence 路径仍按 allowed_paths_base（交付库）解释。
+    """
+    if str(data.get("kind") or "") != "verify":
+        return []
+    acceptance_targets = [
+        item.get("target")
+        for item in data.get("acceptance") or []
+        if isinstance(item, dict)
+    ]
+    errors: list[str] = []
+    for label, values in (
+        ("allowed_paths", data.get("allowed_paths") or []),
+        ("deliverables", data.get("deliverables") or []),
+        ("acceptance", acceptance_targets),
+    ):
+        for item in values:
+            raw = item.get("path") if isinstance(item, dict) else item
+            if not _is_evidence_scoped_pattern(raw):
+                continue
+            normalized = str(raw).replace("\\", "/").strip()
+            if ".." in Path(normalized).parts:
+                errors.append(
+                    f"{label} 中 evidence 路径不得逃逸任务 bundle: {raw}"
+                    "（verify evidence 基座是任务 bundle，不是交付库）"
+                )
+    return errors
+
+
 def task_readiness_errors(contract: str | Path, data: dict[str, Any]) -> list[str]:
     """MFP-0123：fix/implement 任务 allowed_paths 非空且覆盖必需文件。
 
@@ -1434,8 +1616,8 @@ def task_readiness_errors(contract: str | Path, data: dict[str, Any]) -> list[st
             "手工卡请补全可写路径），否则 worker 无法实施"
         ]
     process_paths = [str(item) for item in data.get("process_paths") or []]
-    base_raw = data.get("allowed_paths_base") or data.get("project_dir")
-    base = Path(str(base_raw)).expanduser() if base_raw else None
+    # 0146：allowed_paths_base 可能是 workspace 引用/相对路径；先按本机注册解析。
+    base = resolve_task_path_field(contract, data, "allowed_paths_base")
     missing: list[str] = []
     for required in _task_required_paths(data):
         normalized = required.replace("\\", "/")
@@ -1456,8 +1638,8 @@ def task_readiness_errors(contract: str | Path, data: dict[str, Any]) -> list[st
 def task_inputs_warnings(contract: str | Path, data: dict[str, Any]) -> list[str]:
     """MFP-0123 A3：inputs 声明但文件不可读时给出可修复的 warning。"""
     contract_path = Path(contract).expanduser()
-    base_raw = data.get("allowed_paths_base") or data.get("project_dir")
-    project_base = Path(str(base_raw)).expanduser() if base_raw else None
+    # 0146：inputs 的交付库相对基座同样按本机注册解析 workspace 引用。
+    project_base = resolve_task_path_field(contract, data, "allowed_paths_base")
     refs: list[str] = []
 
     def collect(value: Any) -> None:
@@ -1869,8 +2051,12 @@ def create_task(
         task["release_version"] = release_version_value
     task["release_steps"] = release_steps_value
     task["scope"] = scope_data
-    task["project_dir"] = str(project_dir) if project_dir else None
-    task["allowed_paths_base"] = str(project_dir) if project_dir else None
+    # 0146/A1：新任务卡存可移植引用（workspace:<子项目 id>），由本地注册解析；
+    # 路径不在 workspace 根内时保留绝对路径（legacy 兼容）。
+    portable_ref = portable_project_ref(contract, project_dir) if project_dir else None
+    stored_path = portable_ref or (str(project_dir) if project_dir else None)
+    task["project_dir"] = stored_path
+    task["allowed_paths_base"] = stored_path
     task["security"] = security_data
     task["owner_role"] = requested_owner
     task["executor_role"] = requested_executor
@@ -1898,6 +2084,10 @@ def create_task(
     # MFP-0123：fix/implement 任务卡就绪校验。
     # --from 是批量建卡入口，缺 allowed_paths/inputs 直接拒绝（不静默 ready）；
     # 直接 API/CLI 建卡保留兼容，warning 交给 validate/start 兜底拒绝。
+    # 0142：verify 任务 evidence 基座固定为任务 bundle，禁止 .. 逃逸。
+    verify_base_errors = _verify_evidence_base_errors(task)
+    if verify_base_errors:
+        raise TaskError("任务 evidence 基座不合法: " + "；".join(verify_base_errors))
     readiness_errors = task_readiness_errors(contract, task)
     inputs_warnings = task_inputs_warnings(contract, task)
     if from_data is not None and readiness_errors:
@@ -2052,7 +2242,10 @@ def validate_task(project: str | Path, task_id: str) -> dict[str, Any]:
     与 TASK-CARD“历史任务警告并登记”一致。
     """
     contract = resolve_contract(project)
-    _path, data = load_task(project, task_id)
+    path, data = load_task(project, task_id)
+    # 0146：路径 warning 以落盘原文为准（load_task 视图会把引用解析为绝对路径，
+    # 无法区分 legacy 存储形态）。
+    raw_data = _load(path) if path.is_file() else data
     active = data.get("status") in ACTIVE_STATUSES
     errors: list[str] = []
     warnings: list[str] = []
@@ -2066,6 +2259,8 @@ def validate_task(project: str | Path, task_id: str) -> dict[str, Any]:
     # MFP-0123：fix/implement 任务就绪门禁（draft 草稿只警告，不阻断）。
     readiness_messages = task_readiness_errors(contract, data)
     inputs_warnings = task_inputs_warnings(contract, data)
+    # 0142：verify 任务 evidence 基座为任务 bundle；活跃卡逃逸为 error，历史卡 warning。
+    verify_base_messages = _verify_evidence_base_errors(data)
     # R3-P4-T050：pipeline 阶段 schema/顺序/INV-1 校验；旧任务无 pipeline 不报错。
     pipeline_messages: list[str] = []
     try:
@@ -2115,9 +2310,16 @@ def validate_task(project: str | Path, task_id: str) -> dict[str, Any]:
         else:
             warnings.extend(readiness_messages)
     warnings.extend(inputs_warnings)
+    if verify_base_messages:
+        (errors if active else warnings).extend(verify_base_messages)
     if active and data.get("release_version"):
         errors.extend(release_task_errors(data))
+        warnings.extend(release_task_warnings(data))
     warnings.extend(security_warnings)
+    # 0146/A2：legacy 绝对路径/失效引用给 warning + remap 指引（不阻断 validate）。
+    for message in task_path_warnings(contract, raw_data):
+        if message not in warnings:
+            warnings.append(message)
     if active and data.get("kind") in {"implement", "fix", "verify"}:
         missing = [
             label
@@ -2156,6 +2358,216 @@ def validate_task(project: str | Path, task_id: str) -> dict[str, Any]:
     }
 
 
+# 0146/A3：rebase-paths 命令级用户授权（与 archive move 口径一致）。
+REBASE_PATH_ROLES = frozenset({"manager", "maintainer"})
+REBASE_AUTHORIZATION_DENY = frozenset(
+    {
+        "ai",
+        "agent",
+        "assistant",
+        "bot",
+        "claude",
+        "claude-code",
+        "system",
+        "mf",
+        "meta-flow",
+        "metaflow",
+        "worker",
+        "designer",
+        "manager",
+        "maintainer",
+    }
+)
+REBASE_PATH_FIELDS = ("project_dir", "allowed_paths_base")
+
+
+def _rebase_replace(raw: str, from_ref: str, to_ref: str) -> str | None:
+    """路径字段前缀替换；不匹配返回 None（只用于 project_dir/allowed_paths_base）。"""
+    old = str(raw or "").replace("\\", "/")
+    source = str(from_ref or "").strip().replace("\\", "/").rstrip("/")
+    target = str(to_ref or "").strip().replace("\\", "/").rstrip("/")
+    if not old or not source or not target:
+        return None
+    if old == source:
+        return target
+    prefix = source + "/"
+    if old.startswith(prefix):
+        return target + old[len(source):]
+    return None
+
+
+def _rebase_validate_target(contract: str | Path, to_ref: str) -> Path:
+    text = str(to_ref or "").strip()
+    if not text or "\x00" in text or "\n" in text:
+        raise TaskError("rebase 目标路径不能为空/含换行")
+    target = resolve_portable_ref(contract, text)
+    if target is None or not target.is_dir():
+        raise TaskError(
+            f"rebase 目标无法在本机解析为目录: {text}；"
+            "先用 mf workspace add-project 注册子项目或修正 --to"
+        )
+    return target
+
+
+def _rebase_denied_ledger(
+    contract: Path,
+    *,
+    role: str,
+    from_ref: str,
+    to_ref: str,
+    task_id: str | None,
+    authorized_by: str | None,
+    reason: str | None,
+    detail: str,
+) -> None:
+    ledger_append(
+        contract,
+        {
+            "event": "task.rebase_paths.denied",
+            "task": task_id,
+            "from": from_ref,
+            "to": to_ref,
+            "authorized_by": authorized_by,
+            "reason": reason,
+            "role": role,
+            "detail": detail,
+        },
+    )
+
+
+def rebase_task_paths(
+    project: str | Path,
+    *,
+    from_ref: str,
+    to_ref: str,
+    apply: bool = False,
+    authorized_by: str | None = None,
+    reason: str | None = None,
+    task_id: str | None = None,
+    actor_role: str | None = None,
+) -> dict[str, Any]:
+    """受控重写任务卡路径字段（0146/A3；默认 dry-run）。
+
+    - 只允许 manager/maintainer；worker/designer 一律 deny（写 ledger）。
+    - 只重写 ``project_dir`` / ``allowed_paths_base``；acceptance/verify/证据原文
+      与其他字段保持不变（不调用 _save，不更新 updated_at）。
+    - apply 需要真实用户 ``--authorized-by``（不得为角色/AI/系统身份）与
+      ``--reason``，写 ``task.rebase_paths.applied`` ledger；默认 dry-run 只预览。
+    - 目标路径必须能在本机解析为目录（workspace 引用按本地注册解析）。
+    """
+    contract = resolve_contract(project)
+    role = str(actor_role or _actor_role() or "").strip()
+    source = str(from_ref or "").strip()
+    target_ref = str(to_ref or "").strip()
+    if role not in REBASE_PATH_ROLES:
+        _rebase_denied_ledger(
+            contract,
+            role=role,
+            from_ref=source,
+            to_ref=target_ref,
+            task_id=task_id,
+            authorized_by=authorized_by,
+            reason=reason,
+            detail="role",
+        )
+        raise TaskError(
+            "task rebase-paths 只允许 manager/maintainer（命令级用户授权）；"
+            f"当前角色 {role or '-'} 不得改写任务路径字段",
+            3,
+        )
+    if not source or "\x00" in source or "\n" in source:
+        raise TaskError("rebase --from 不能为空/含换行")
+    if source.replace("\\", "/").rstrip("/") == target_ref.replace("\\", "/").rstrip("/"):
+        raise TaskError("rebase --from 与 --to 相同，无改写")
+    target_path = _rebase_validate_target(contract, target_ref)
+    if apply:
+        user = str(authorized_by or "").strip()
+        why = str(reason or "").strip()
+        if not user or user.lower() in REBASE_AUTHORIZATION_DENY:
+            _rebase_denied_ledger(
+                contract,
+                role=role,
+                from_ref=source,
+                to_ref=target_ref,
+                task_id=task_id,
+                authorized_by=authorized_by,
+                reason=reason,
+                detail="authorization",
+            )
+            raise TaskError(
+                "task rebase-paths --apply 需要真实用户确认 --authorized-by"
+                "（不得为角色/AI/系统身份）与 --reason；默认 dry-run",
+                3,
+            )
+        if not why:
+            _rebase_denied_ledger(
+                contract,
+                role=role,
+                from_ref=source,
+                to_ref=target_ref,
+                task_id=task_id,
+                authorized_by=authorized_by,
+                reason=reason,
+                detail="reason",
+            )
+            raise TaskError("task rebase-paths --apply 必须提供 --reason", 3)
+
+    task_paths = (
+        [_task_path(contract, task_id)]
+        if task_id
+        else sorted((contract / "roadmap").glob("*/phases/*/tasks/T*/TASK.yaml"))
+    )
+    changes: list[dict[str, Any]] = []
+    files: list[str] = []
+    for path in task_paths:
+        data = _load(path)
+        current_id = str(data.get("id") or path.parent.name)
+        changed_fields: list[dict[str, Any]] = []
+        for field in REBASE_PATH_FIELDS:
+            old = str(data.get(field) or "")
+            new = _rebase_replace(old, source, target_ref)
+            if new is None or new == old:
+                continue
+            data[field] = new
+            changed_fields.append({"field": field, "from": old, "to": new})
+        if not changed_fields:
+            continue
+        files.append(str(path))
+        changes.extend({"task": current_id, **item} for item in changed_fields)
+        if apply:
+            # 只重写路径字段；保留其他字段与 updated_at（不静默扩大改写面）。
+            path.write_text(
+                yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
+                encoding="utf-8",
+            )
+    event = "task.rebase_paths.applied" if apply else "task.rebase_paths.dry_run"
+    ledger_append(
+        contract,
+        {
+            "event": event,
+            "task": task_id,
+            "from": source,
+            "to": target_ref,
+            "target_path": str(target_path),
+            "files": files,
+            "changes": changes,
+            "authorized_by": str(authorized_by or "").strip() or None,
+            "reason": str(reason or "").strip() or None,
+            "role": role,
+        },
+    )
+    return {
+        "from": source,
+        "to": target_ref,
+        "target_path": str(target_path),
+        "apply": bool(apply),
+        "dry_run": not bool(apply),
+        "task": task_id,
+        "files": files,
+        "changes": changes,
+    }
+
+
 def list_tasks(
     project: str | Path,
     *,
@@ -2181,24 +2593,46 @@ def list_tasks(
     return items
 
 
+def _resolve_path_fields_for_view(contract: Path, data: dict[str, Any]) -> None:
+    """0146：load_task 视图把可移植引用解析为本机绝对路径（存储形态不变）。
+
+    兼容既有 API/测试对 ``project_dir``/``allowed_paths_base`` 绝对路径的假设；
+    落盘由 ``_save`` 保留原引用，rebase 走 ``_load`` 原文。无法解析时保留原值，
+    由 validate/start 的 fail-closed 门处理。
+    """
+    for field in ("project_dir", "allowed_paths_base"):
+        raw = data.get(field)
+        if not raw:
+            continue
+        resolved = resolve_task_path_field(contract, data, field)
+        if resolved is not None:
+            data[field] = str(resolved)
+
+
 def load_task(project: str | Path, task_id: str) -> tuple[Path, dict[str, Any]]:
     contract = resolve_contract(project)
     path = _task_path(contract, task_id)
-    return path, _load(path)
+    data = _load(path)
+    _resolve_path_fields_for_view(contract, data)
+    return path, data
 
 
 def _task_display_dirs(
     contract: str | Path | None, data: dict[str, Any]
 ) -> tuple[str | None, str | None]:
-    """返回任务显示用的工作目录与 allowed_paths 基准（旧任务动态回退）。"""
-    base = data.get("allowed_paths_base") or data.get("project_dir")
-    project_dir = data.get("project_dir") or base
-    if not base and contract is not None:
-        path = delivery_project_dir(contract, str(data.get("delivery") or "") or None)
-        if path is not None:
-            base = str(path)
-            project_dir = project_dir or base
-    return (str(project_dir) if project_dir else None, str(base) if base else None)
+    """返回任务显示用的工作目录与 allowed_paths 基准（0146：按本机解析引用）。"""
+    if contract is None:
+        base = data.get("allowed_paths_base") or data.get("project_dir")
+        project_dir = data.get("project_dir") or base
+        return (str(project_dir) if project_dir else None, str(base) if base else None)
+    project_path = resolve_task_path_field(contract, data, "project_dir")
+    base_path = resolve_task_path_field(contract, data, "allowed_paths_base")
+    project_dir = project_path or base_path
+    base = base_path or project_path
+    return (
+        str(project_dir) if project_dir is not None else None,
+        str(base) if base is not None else None,
+    )
 
 
 def summary_text(data: dict[str, Any], contract: str | Path | None = None) -> str:
@@ -2689,6 +3123,21 @@ def _start_pipeline_stage(
         raise TaskError(f"任务 {task_id} pipeline 缺少当前阶段，拒绝 start")
     _stage_actor_allowed(task_id, data, stage)
     _task_project_identity_guard(project, contract, action="start")
+    # 0146/A2：路径字段必须能在本机解析（workspace 引用/legacy 回退）；
+    # legacy 绝对路径回退只写 ledger，不改写任务卡。
+    path_errors = task_path_errors(contract, data)
+    if path_errors:
+        raise TaskError(
+            "任务路径字段无法在本机解析，拒绝 start: " + "；".join(path_errors)
+        )
+    _record_path_fallback(contract, data, path)
+    # F3/0142：verify evidence 基座逃逸在阶段 start 同样 fail-closed。
+    evidence_base_errors = _verify_evidence_base_errors(data)
+    if evidence_base_errors:
+        raise TaskError(
+            "verify evidence 基座校验失败，拒绝 start: "
+            + "；".join(evidence_base_errors)
+        )
     status = str(data.get("status") or "")
     stage_status = str(stage.get("status") or "")
     stage_kind = str(stage.get("kind") or "")
@@ -2759,6 +3208,7 @@ def _start_pipeline_stage(
     _check_dependencies(contract, data)
     _check_wave_conflicts(contract, data)
     _record_task_branch(data, contract)
+    _attach_prerequisite_verify_inputs(contract, data)
     project_path = Path(project).expanduser().resolve()
     exclude = contract if contract.is_relative_to(project_path) else None
     if stage_kind in PIPELINE_IMPLEMENT_KINDS:
@@ -2766,6 +3216,15 @@ def _start_pipeline_stage(
             project_path, path.parent / "evidence" / "worktree-start.json", exclude
         )
     executor = _stage_executor(stage)
+    inherited_paths = False
+    if not _stage_readonly(stage) and "allowed_paths" not in stage:
+        # 0139：显式 inherit_task_paths 的阶段在 start 时物化任务级路径，
+        # 保证 guard/后续提交看到有效写域（validate 已拒绝任务级为空的情况）。
+        if stage.get("inherit_task_paths") is True:
+            stage["allowed_paths"] = [
+                str(item) for item in data.get("allowed_paths") or [] if str(item)
+            ]
+            inherited_paths = True
     lease = _new_lease(owner or executor, task_id, str(data.get("wave") or "W1"))
     previous_task_status = status
     previous_stage_status = stage_status
@@ -2827,6 +3286,17 @@ def _start_pipeline_stage(
             "to": "in_progress",
         },
     )
+    if inherited_paths:
+        ledger_append(
+            contract,
+            {
+                "event": "stage.paths.inherited",
+                "task": task_id,
+                "stage": stage.get("id"),
+                "paths": list(stage.get("allowed_paths") or []),
+                "source": "inherit_task_paths",
+            },
+        )
     ledger_append(
         contract,
         {
@@ -2954,9 +3424,24 @@ def _submit_pipeline_stage(
     attributed: dict[str, str] = {}
     violations: list[str] = []
     if stage_kind in PIPELINE_IMPLEMENT_KINDS:
+        snapshot_context: dict[str, Any] = {}
         owned, attributed, violations = _partition_changes(
-            contract, project_path, stage_view, bundle, exclude
+            contract, project_path, stage_view, bundle, exclude, context=snapshot_context
         )
+        snapshot_warnings = [
+            str(item) for item in snapshot_context.get("warnings") or [] if str(item)
+        ]
+        if snapshot_warnings:
+            data["snapshot_warnings"] = snapshot_warnings[:10]
+            ledger_append(
+                contract,
+                {
+                    "event": "task.snapshot.warning",
+                    "task": task_id,
+                    "stage": stage.get("id"),
+                    "warnings": snapshot_warnings[:10],
+                },
+            )
         if violations and not is_blocked:
             raise TaskError(
                 "变更超出阶段 allowed_paths/forbidden，拒绝提交：\n  - "
@@ -2980,7 +3465,7 @@ def _submit_pipeline_stage(
                 + "\n",
                 encoding="utf-8",
             )
-        evidence_paths = _task_diff_paths(project_path, stage_view)
+        evidence_paths = _task_diff_paths(project_path, stage_view, contract)
         _capture_diff(
             project_path, bundle / "evidence" / "diff.patch", paths=evidence_paths
         )
@@ -3039,6 +3524,7 @@ def _submit_pipeline_stage(
         else:
             data["implemented_by"] = actor
             data["implemented_session_id"] = roles.current_session_id()
+    data["evidence_summary"] = _evidence_summary(bundle)
     _save(path, data)
     ledger_append(
         contract,
@@ -3050,6 +3536,7 @@ def _submit_pipeline_stage(
             "round": stage.get("round"),
             "verdict": stage.get("verdict"),
             "evidence_digest": _evidence_digest(bundle),
+            "evidence_tree_digest": data["evidence_summary"]["tree_digest"],
             "from": "in_progress",
             "to": "submitted",
         },
@@ -3064,6 +3551,7 @@ def _submit_pipeline_stage(
             "from": "in_progress",
             "to": "submitted",
             "evidence_digest": _evidence_digest(bundle),
+            "evidence_tree_digest": data["evidence_summary"]["tree_digest"],
         },
     )
     refresh_current(contract)
@@ -3078,6 +3566,43 @@ def _stage_rework_target(
         if str(item.get("kind") or "") in PIPELINE_IMPLEMENT_KINDS:
             return item
     return None
+
+
+def _mark_task_fixes(contract: Path, data: dict[str, Any], task_id: str) -> None:
+    """0138：fix 任务验收时推进关联 BUG 并写 fix_owner/fix_session（INV-3）。
+
+    归属来源：任务提交时记录的 implemented_by / implemented_session_id
+    （来自阶段/任务 lease.session_id）。缺失时不得自动 mark_fixed
+    （verification BUG 缺 fix_owner 无法由 viewer 复验），只写 ledger
+    供 manager 处置。
+    """
+    fix_owner = str(data.get("implemented_by") or "").strip() or None
+    fix_session = str(data.get("implemented_session_id") or "").strip() or None
+    for raw_id in data.get("fixes") or []:
+        bug_id = str(raw_id or "").strip()
+        if not bug_id:
+            continue
+        if not fix_owner and not fix_session:
+            ledger_append(
+                contract,
+                {
+                    "event": "bug.fixed.skipped",
+                    "bug": bug_id,
+                    "task": task_id,
+                    "reason": (
+                        "缺少 implemented_by/implemented_session_id；"
+                        "INV-3 不得自动 mark_fixed"
+                    ),
+                },
+            )
+            continue
+        bug.mark_fixed(
+            contract,
+            bug_id,
+            task_id,
+            fix_owner=fix_owner,
+            fix_session=fix_session,
+        )
 
 
 def _accept_pipeline_stage(
@@ -3349,8 +3874,7 @@ def _accept_pipeline_stage(
     data["acceptance_note"] = note
     data["acceptance_verdict"] = verdict
     _save(path, data)
-    for bug_id in data.get("fixes") or []:
-        bug.mark_fixed(contract, str(bug_id), task_id)
+    _mark_task_fixes(contract, data, task_id)
     ledger_append(
         contract,
         {
@@ -3436,9 +3960,17 @@ def _rework_pipeline_stage(
         )
     _stage_actor_allowed(task_id, data, stage)
     _task_project_identity_guard(project, contract, action="rework")
+    # 0146/A2：返工同样要求路径字段可在本机解析（legacy 回退只写 ledger）。
+    path_errors = task_path_errors(contract, data)
+    if path_errors:
+        raise TaskError(
+            "任务路径字段无法在本机解析，拒绝 rework: " + "；".join(path_errors)
+        )
+    _record_path_fallback(contract, data, path)
     _check_dependencies(contract, data)
     _check_wave_conflicts(contract, data)
     _record_task_branch(data, contract)
+    _attach_prerequisite_verify_inputs(contract, data)
     project_path = Path(project).expanduser().resolve()
     exclude = contract if contract.is_relative_to(project_path) else None
     _save_worktree_snapshot(
@@ -3700,6 +4232,22 @@ def start_task(
         return _start_pipeline_stage(project, task_id, path, data, owner=owner)
     _ensure_task_actor(task_id, data)
     _task_project_identity_guard(project, resolve_contract(project), action="start")
+    # 0146/A2：路径字段必须能在本机解析；legacy 绝对路径按注册回退并写 ledger。
+    _path_contract = resolve_contract(project)
+    path_errors = task_path_errors(_path_contract, data)
+    if path_errors:
+        raise TaskError(
+            "任务路径字段无法在本机解析，拒绝 start: " + "；".join(path_errors)
+        )
+    _record_path_fallback(_path_contract, data, path)
+    # F3/0142：verify evidence 基座逃逸在 start 同样 fail-closed（与 create/validate
+    # 一致）；acceptance.target 一并纳入口径。
+    evidence_base_errors = _verify_evidence_base_errors(data)
+    if evidence_base_errors:
+        raise TaskError(
+            "verify evidence 基座校验失败，拒绝 start: "
+            + "；".join(evidence_base_errors)
+        )
     # MFP-0123：fix/implement 任务卡就绪门禁；不静默 start 必然 BLOCKED 的卡。
     readiness_errors = task_readiness_errors(resolve_contract(project), data)
     if readiness_errors:
@@ -3771,7 +4319,15 @@ def start_task(
     if status == "in_progress" and not _lease_expired(data):
         lease = data.get("lease") or {}
         raise TaskError(f"任务 {task_id} 已被占用（lease 到 {lease.get('expires_at')}）")
-    if status not in {"ready", "rejected", "in_progress"}:
+    if status == "draft":
+        # MFP-0130：review 卡 draft 允许评审者显式启动（目标须 submitted，
+        # 由下方 review 分支校验）；不自动推进，其他 kind 仍不可启动。
+        if data.get("kind") != "review" or not data.get("reviews"):
+            raise TaskError(
+                f"任务 {task_id} 状态 draft（草稿）；只有关联被评审任务的 review 卡"
+                "可被评审者显式 start，其他任务需 manager 补全后激活"
+            )
+    elif status not in {"ready", "rejected", "in_progress"}:
         raise TaskError(f"任务 {task_id} 当前状态 {status} 不能 start")
     if data.get("kind") == "review" and data.get("reviews"):
         _, target = load_task(project, str(data["reviews"]))
@@ -3850,6 +4406,7 @@ def start_task(
     _check_dependencies(contract, data)
     _check_wave_conflicts(contract, data)
     _record_task_branch(data, contract)
+    _attach_prerequisite_verify_inputs(contract, data)
     if spec_start_warnings:
         data["spec_package_warnings"] = spec_start_warnings
         ledger_append(
@@ -3898,18 +4455,59 @@ def start_task(
 CHECK_TOOL_PROGRAMS = {"pytest", "ruff", "py.test", "pytest.exe"}
 CHECK_SHELL_META_RE = re.compile(r"&&|\|\||[;|<>]|`|\$\(|\n|\r|&>")
 CHECK_LOG_TAIL_BYTES = 20000
+# MFP-0137：acceptance 链（`cmd1 && cmd2` / `cmd1; cmd2`）按段匹配，
+# 由用户逐段用 mf task check 执行；整串仍拒绝 shell 透传。
+CHECK_CHAIN_RE = re.compile(r"\s*(?:&&|;)\s*")
+# docs/doctor 只读段：只允许已证明只读的子命令与选项。
+CHECK_MF_READONLY_OPTIONS: dict[tuple[str, ...], set[str]] = {
+    ("docs", "check"): {"--project-dir", "--roadmap", "--json"},
+    ("doctor",): {"--path", "--scope", "--json", "--global"},
+}
 
 
 def _check_command_parts(command: Any) -> list[str]:
     if isinstance(command, str):
         text = command.strip()
-        return shlex.split(text) if text else []
+        if not text:
+            return []
+        try:
+            return shlex.split(text)
+        except ValueError as exc:
+            # MFP-0137：非法引号/转义给出明确错误，不向上抛 ValueError/traceback。
+            raise TaskError(
+                f"check 命令解析失败（引号/转义非法）: {exc}", 3
+            ) from exc
     return [str(item) for item in command or [] if str(item)]
+
+
+def _check_readonly_mf(parts: list[str]) -> bool:
+    """Bash 不可 shell 透传；这里只识别已证明只读的 mf docs check / mf doctor。"""
+    if not parts or Path(parts[0]).name != "mf":
+        return False
+    rest = parts[1:]
+    if len(rest) >= 2 and rest[0] == "docs" and rest[1] == "check":
+        command_key = ("docs", "check")
+        options = rest[2:]
+    elif rest and rest[0] == "doctor":
+        command_key = ("doctor",)
+        options = rest[1:]
+    else:
+        return False
+    allowed = CHECK_MF_READONLY_OPTIONS[command_key]
+    for item in options:
+        if not item.startswith("-"):
+            continue
+        name = item.split("=", 1)[0]
+        if name not in allowed:
+            return False
+    return True
 
 
 def _check_program_allowed(parts: list[str]) -> bool:
     if not parts:
         return False
+    if _check_readonly_mf(parts):
+        return True
     program = Path(parts[0]).name
     if program in CHECK_TOOL_PROGRAMS:
         return True
@@ -3938,15 +4536,24 @@ def _acceptance_command_values(data: dict[str, Any]) -> list[str]:
     return values
 
 
+def _acceptance_command_segments(raw: Any) -> list[str]:
+    """acceptance/verify 命令按 `&&`/`;` 拆段（MFP-0137）；无链时返回原命令。"""
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    return [segment.strip() for segment in CHECK_CHAIN_RE.split(text) if segment.strip()]
+
+
 def _check_acceptance_match(parts: list[str], data: dict[str, Any]) -> bool:
     command = " ".join(parts).strip()
     for raw in _acceptance_command_values(data):
-        try:
-            normalized = " ".join(shlex.split(str(raw))).strip()
-        except ValueError:
-            normalized = str(raw).strip()
-        if normalized and command == normalized:
-            return True
+        for segment in _acceptance_command_segments(raw):
+            try:
+                normalized = " ".join(shlex.split(segment)).strip()
+            except ValueError:
+                normalized = segment.strip()
+            if normalized and command == normalized:
+                return True
     return False
 
 
@@ -4087,16 +4694,19 @@ def check_task(
             "check 命令不接受 shell 操作符/重定向/命令替换（不做任意 shell 透传）", 3
         )
     acceptance_match = _check_acceptance_match(parts, data)
+    readonly_mf = _check_readonly_mf(parts)
     if not acceptance_match and not _check_program_allowed(parts):
         raise TaskError(
             "check 只允许任务 acceptance/verify 命令或 pytest/ruff/uv run 验证命令；"
-            "越界命令拒绝（fail-closed）",
+            "docs/doctor 只读段与越界命令按白名单处理（fail-closed）",
             3,
         )
     cwd = _task_project_path(contract, data)
     if not cwd.is_dir():
         raise TaskError(f"验证工作目录不存在: {cwd}", 3)
-    if not acceptance_match:
+    if not acceptance_match and not readonly_mf:
+        # docs/doctor 只读段读取 contract 元数据，不套 verify_scope 路径校验；
+        # 写边界仍由 guard 负责（MFP-0137）。
         for token in _check_command_path_tokens(parts, cwd):
             if not _check_path_in_scope(token, scope, cwd):
                 raise TaskError(
@@ -4251,6 +4861,9 @@ def rework_task(
     _check_dependencies(contract, data)
     _check_wave_conflicts(contract, data)
     _record_task_branch(data, contract)
+    # F1/0133：非 pipeline 返工与 start/pipeline rework 一致，刷新 depends_on
+    # verify evidence 到 inputs/must_read（前置任务新增证据在返工时可见）。
+    _attach_prerequisite_verify_inputs(contract, data)
     project_path = Path(project).expanduser().resolve()
     exclude = contract if contract.is_relative_to(project_path) else None
     _save_worktree_snapshot(
@@ -4375,18 +4988,20 @@ def withdraw_task(
         return _withdraw_pipeline_stage(
             project, task_id, path, data, reason=reason, owner=owner
         )
-    _ensure_task_actor(task_id, data)
     if not str(reason or "").strip():
         raise TaskError("withdraw 必须提供 --reason")
     role = _actor_role()
-    if data.get("status") == "ready":
+    if data.get("status") in {"ready", "draft"}:
+        # MFP-0130：manager 取消 ready/draft 卡（含 review）不要求 executor 一致；
+        # 先于 _ensure_task_actor，避免 manager 无法回退独立评审卡。
         return _cancel_ready_owned_task(
             project, task_id, path, data, reason=reason, action="withdraw", role=role
         )
+    _ensure_task_actor(task_id, data)
     if data.get("status") != "submitted":
         raise TaskError(
             f"任务 {task_id} 当前状态 {data.get('status')} 不能 withdraw；"
-            "只有 submitted 且下游未处理时可以撤回；ready 只允许 manager "
+            "只有 submitted 且下游未处理时可以撤回；ready/draft 只允许 manager "
             "取消自己拥有的 review/verify/document/decision 任务"
         )
     executor = str(data.get("executor_role") or data.get("owner_role") or "worker")
@@ -4674,10 +5289,15 @@ def _changed_files(
     project: Path,
     bundle: Path | None = None,
     exclude: Path | None = None,
+    *,
+    context: dict[str, Any] | None = None,
 ) -> list[str] | None:
     snapshot_path = bundle / "evidence" / "worktree-start.json" if bundle else None
     if bundle is not None and snapshot_path is not None and snapshot_path.is_file():
-        return _snapshot_changes(project, bundle, exclude)
+        return _snapshot_changes(project, bundle, exclude, context=context)
+    if context is not None:
+        # 非快照路径（git diff）以当前项目为比较根。
+        context.setdefault("root", str(project))
     inside = subprocess.run(
         ["git", "-C", str(project), "rev-parse", "--is-inside-work-tree"],
         capture_output=True,
@@ -4804,12 +5424,27 @@ def _worktree_snapshot(project: Path, exclude: Path | None = None) -> dict[str, 
 
 def _save_worktree_snapshot(project: Path, target: Path, exclude: Path | None = None) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        resolved_root = project.expanduser().resolve()
+    except OSError:
+        resolved_root = project
+    resolved_exclude: Path | None = None
+    if exclude is not None:
+        try:
+            resolved_exclude = exclude.expanduser().resolve()
+        except OSError:
+            resolved_exclude = exclude
     target.write_text(
         json.dumps(_worktree_snapshot(project, exclude), ensure_ascii=False, sort_keys=True),
         encoding="utf-8",
     )
     # 记录 start 前已存在的未跟踪文件；提交时排除，避免既有构建产物阻塞（MFP-0030）
+    # BUG-0037：记录 start 比较根/exclude，submit 按同一根比较实际变更，
+    # 避免 workspace scope 任务 start/submit 目录不同导致未变更条目全部误判。
     meta = {
+        "schema": 2,
+        "root": str(resolved_root),
+        "exclude": str(resolved_exclude) if resolved_exclude else None,
         "untracked": sorted(_untracked_paths(project)),
         "ignored": sorted(_ignored_paths(project)),
     }
@@ -4819,7 +5454,61 @@ def _save_worktree_snapshot(project: Path, target: Path, exclude: Path | None = 
     )
 
 
-def _snapshot_changes(project: Path, bundle: Path, exclude: Path | None = None) -> list[str] | None:
+def _read_snapshot_meta(meta_path: Path) -> dict[str, Any]:
+    """读取 start 元数据（root/exclude/untracked）；缺失或损坏返回空映射。"""
+    if not meta_path.is_file():
+        return {}
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8")) or {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _snapshot_start_root(
+    project: Path, meta: dict[str, Any], exclude: Path | None
+) -> tuple[Path, Path | None, list[str]]:
+    """确定快照比较根：优先 start 记录的 root（BUG-0037）。
+
+    workspace scope 任务的 start/submit 可能在不同目录（如 workspace 根与
+    contract）执行；必须按 start 记录根比较，否则相对路径全部错位，未变更
+    条目会被误判为新增/删除。旧快照无 root 元数据时回退当前根。
+    """
+    warnings: list[str] = []
+    root_raw = meta.get("root")
+    if not root_raw:
+        return project, exclude, warnings
+    candidate = Path(str(root_raw)).expanduser()
+    if not candidate.is_dir():
+        warnings.append(
+            f"快照 root 元数据不可用（{root_raw}）；回退当前工作树比较"
+        )
+        return project, exclude, warnings
+    root = candidate.resolve()
+    effective_exclude = exclude
+    if "exclude" in meta:
+        effective_exclude = None
+        exclude_raw = meta.get("exclude")
+        if exclude_raw:
+            exclude_candidate = Path(str(exclude_raw)).expanduser()
+            if exclude_candidate.exists():
+                effective_exclude = exclude_candidate.resolve()
+            else:
+                warnings.append(
+                    f"快照 exclude 元数据不可用（{exclude_raw}）；忽略该排除项"
+                )
+    # 按 start 根比较是 workspace scope 的正常路径，不产生 warning；
+    # 仅 root/exclude 元数据损坏或旧快照缺 root 时告警。
+    return root, effective_exclude, warnings
+
+
+def _snapshot_changes(
+    project: Path,
+    bundle: Path,
+    exclude: Path | None = None,
+    *,
+    context: dict[str, Any] | None = None,
+) -> list[str] | None:
     snapshot_path = bundle / "evidence" / "worktree-start.json"
     if not snapshot_path.is_file():
         return None
@@ -4837,30 +5526,26 @@ def _snapshot_changes(project: Path, bundle: Path, exclude: Path | None = None) 
         if normalized is not None:
             before[str(path)] = normalized
     # task start 前已存在的未跟踪文件与 gitignored 构建产物不阻塞提交（MFP-0030）
-    pre_untracked: set[str] = set()
-    meta_path = snapshot_path.with_name("worktree-start-meta.json")
-    if meta_path.is_file():
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8")) or {}
-        except json.JSONDecodeError:
-            meta = {}
-        if isinstance(meta, dict):
-            pre_untracked = {str(item) for item in meta.get("untracked") or []}
-    after = _worktree_snapshot(project, exclude)
-    ignored_now = _ignored_paths(project)
+    meta = _read_snapshot_meta(snapshot_path.with_name("worktree-start-meta.json"))
+    pre_untracked = {str(item) for item in meta.get("untracked") or []}
+    effective_project, effective_exclude, warnings = _snapshot_start_root(
+        project, meta, exclude
+    )
+    after = _worktree_snapshot(effective_project, effective_exclude)
+    ignored_now = _ignored_paths(effective_project)
     changed: set[str] = set()
-    for path, meta in after.items():
+    for path, meta_entry in after.items():
         old = before.get(path)
         if old is None:
             changed.add(path)
             continue
         old_mtime, old_size, old_hash = old
-        new_hash = meta.get("content_hash")
+        new_hash = meta_entry.get("content_hash")
         if old_hash and new_hash:
             # STATE-R01：内容相同（touch 或还原）不算变更；内容变化仍拒绝。
             if old_hash != new_hash:
                 changed.add(path)
-        elif old_mtime != meta.get("mtime_ns") or old_size != meta.get("size"):
+        elif old_mtime != meta_entry.get("mtime_ns") or old_size != meta_entry.get("size"):
             changed.add(path)
     for path, (_mtime, _size, _hash) in before.items():
         if path in after:
@@ -4870,8 +5555,21 @@ def _snapshot_changes(project: Path, bundle: Path, exclude: Path | None = None) 
             continue
         changed.add(path)
     changed -= pre_untracked
+    # A4（BUG-0037）：旧快照无 root 元数据且与当前工作树路径完全不重叠时，
+    # 无法证明是本任务实际变更；按只读兼容跳过越界判定并 warning（不重写证据）。
+    if not meta.get("root") and before and not (set(before) & set(after)):
+        warnings.append(
+            "旧快照缺少 root 元数据且与当前工作树路径完全不重叠；"
+            "按只读兼容跳过越界判定（warning，不重写证据）"
+        )
+        changed = set()
+    if context is not None:
+        context["root"] = str(effective_project)
+        context["exclude"] = str(effective_exclude) if effective_exclude else None
+        warned = [str(item) for item in warnings if str(item)]
+        if warned:
+            context.setdefault("warnings", []).extend(warned)
     return sorted(changed)
-
 
 
 def _parse_time(raw: Any) -> datetime | None:
@@ -4883,17 +5581,49 @@ def _parse_time(raw: Any) -> datetime | None:
         return None
 
 
+def _same_worktree(
+    contract: str | Path, left: dict[str, Any], right: dict[str, Any]
+) -> bool:
+    """两个任务是否共享同一交付工作树（MFP-0011 路径归属前提）。
+
+    不同子项目/交付库即使 allowed_paths 文本相同，也互不影响快照路径；
+    归属只能在同工作树内判定。allowed_paths_base 是权威字段；0146 起按
+    本机注册解析（workspace 引用/legacy 绝对路径可指向同一子项目）；
+    legacy 卡缺失时按 delivery 保守比较（都为空才视为同工作树）。
+    """
+    left_base = str(left.get("allowed_paths_base") or "").strip()
+    right_base = str(right.get("allowed_paths_base") or "").strip()
+    if left_base and right_base:
+        left_path = resolve_task_path_field(contract, left, "allowed_paths_base")
+        right_path = resolve_task_path_field(contract, right, "allowed_paths_base")
+        if left_path is not None and right_path is not None:
+            return left_path.resolve() == right_path.resolve()
+        return left_base == right_base
+    left_delivery = str(left.get("delivery") or "").strip()
+    right_delivery = str(right.get("delivery") or "").strip()
+    return left_delivery == right_delivery
+
+
 def _overlapping_tasks(contract: Path, current: dict[str, Any]) -> list[dict[str, Any]]:
     """返回与本任务活动窗口重叠的其他任务（MFP-0011）。
 
     并行任务在同一工作区各自 submit 时，按任务开始/提交时间判断重叠窗口，
     只隔离重叠窗口内、属于其他任务 allowed_paths 的变更；历史任务与单任务
-    场景不做豁免，越界仍会被拒绝。
+    场景不做豁免，越界仍会被拒绝。legacy 卡（无 started_at）无活动窗口，
+    保持旧行为不参与归属。
+
+    F1（T105 返工）：窗口 end 按当前活动状态计算。当前任务正在提交，end
+    就是提交时刻 now；rework/withdraw 重开会刷新 started_at 但保留历史
+    submitted_at，历史值不得收窄本轮窗口（否则窗口倒置，重开前 start 的
+    并行任务被排除，其改动被静默计为本任务 own）。其他任务 in_progress
+    的窗口延续到 now（历史 submitted_at 同样不得截断），submitted 才用其
+    submitted_at。
     """
     current_start = _parse_time(current.get("started_at"))
     if current_start is None:
         return []
-    current_end = _parse_time(current.get("submitted_at")) or datetime.now(UTC)
+    now = datetime.now(UTC)
+    current_end = now
     current_id = str(current.get("id") or "")
     others: list[dict[str, Any]] = []
     for path in sorted((contract / "roadmap").glob("*/phases/*/tasks/T*/TASK.yaml")):
@@ -4908,24 +5638,131 @@ def _overlapping_tasks(contract: Path, current: dict[str, Any]) -> list[dict[str
         other_start = _parse_time(data.get("started_at"))
         if other_start is None:
             continue
-        other_end = _parse_time(data.get("submitted_at")) or datetime.now(UTC)
+        if not _same_worktree(contract, current, data):
+            continue
+        if str(data.get("status") or "") == "submitted":
+            other_end = _parse_time(data.get("submitted_at")) or now
+        else:
+            # in_progress：活动窗口延续到当前时刻；历史 submitted_at
+            # （rework/withdraw 重开遗留）不得截断窗口。
+            other_end = now
         if other_start < current_end and current_start < other_end:
             others.append(data)
     return others
 
 
-def _task_diff_paths(project: Path, data: dict[str, Any]) -> list[str] | None:
+def _path_aliases(path: str, snapshot_root: Path, base: Path | None) -> list[str]:
+    """快照根与 allowed_paths 基准不一致时给出基准相对别名（BUG-0037）。
+
+    workspace scope 任务 start/submit 目录可能不同：快照路径相对 start 根，
+    allowed_paths 相对任务基准。两种相对名都参与匹配，避免合法变更被误判。
+    """
+    aliases = [str(path)]
+    if base is None:
+        return aliases
+    try:
+        root = Path(snapshot_root).expanduser().resolve()
+        target = Path(base).expanduser().resolve()
+        if target.is_relative_to(root):
+            prefix = target.relative_to(root).as_posix().rstrip("/")
+            if prefix and (path == prefix or path.startswith(prefix + "/")):
+                aliases.append(path[len(prefix):].lstrip("/"))
+        if root.is_relative_to(target):
+            prefix = root.relative_to(target).as_posix().rstrip("/")
+            if prefix:
+                aliases.append(f"{prefix}/{path}")
+    except (ValueError, OSError):
+        return aliases
+    return list(dict.fromkeys(aliases))
+
+
+def _readonly_scope_projects(
+    contract: Path, data: dict[str, Any]
+) -> list[tuple[str, Path]]:
+    """scope.operations 仅含 read 的已注册子项目（INV-2/BUG-0037）。
+
+    这些子项目文件不要求出现在 allowed_paths（只读引用），但保持不可写：
+    提交时其变更不按越界处理，而是按只读范围拒绝，避免写操作伪装成无主变更。
+    """
+    scope = _task_scope(data)
+    if scope["mode"] not in {"cross_subproject", "workspace"}:
+        return []
+    operations = set(scope["operations"])
+    if not operations or not operations <= {"read"}:
+        return []
+    wanted = set(scope["projects"])
+    if not wanted:
+        return []
+    projects: list[tuple[str, Path]] = []
+    for item in registered_subprojects(contract):
+        identifiers = {str(item.get("id") or ""), str(item.get("delivery") or "")}
+        if not identifiers & wanted:
+            continue
+        raw = str(item.get("path") or "").strip()
+        if not raw:
+            continue
+        path = Path(raw).expanduser()
+        if not path.is_dir():
+            continue
+        projects.append((str(item.get("id") or raw), path.resolve()))
+    return projects
+
+
+def _readonly_scope_hit(
+    aliases: list[str],
+    snapshot_root: Path,
+    base: Path,
+    projects: list[tuple[str, Path]],
+) -> str | None:
+    """变更路径是否落在只读 scope 子项目内；返回子项目 id。"""
+    if not projects:
+        return None
+    normalized_aliases: list[str] = []
+    for alias in aliases:
+        text = str(alias).replace("\\", "/")
+        while text.startswith("./"):
+            text = text[2:]
+        normalized_aliases.append(text)
+    for project_id, project_path in projects:
+        prefixes: set[str] = set()
+        for anchor in (snapshot_root, base):
+            try:
+                anchor_path = Path(anchor).expanduser().resolve()
+                if project_path.is_relative_to(anchor_path):
+                    prefix = project_path.relative_to(anchor_path).as_posix().rstrip("/")
+                    if prefix:
+                        prefixes.add(prefix)
+            except (ValueError, OSError):
+                continue
+        for prefix in prefixes:
+            for alias in normalized_aliases:
+                if alias == prefix or alias.startswith(prefix + "/"):
+                    return project_id
+    return None
+
+
+def _task_diff_paths(
+    project: Path, data: dict[str, Any], contract: str | Path | None = None
+) -> list[str] | None:
     """任务证据 diff 的路径集合：所有 allowed 变更（不随返工快照重置）。
 
     越界/并行归属仍由快照 + ownership 校验；证据 diff 必须覆盖任务全生命周期，
     否则返工重提会漏掉返工前的已跟踪修改与未跟踪新增文件（R4）。
+    0146：allowed_paths_base 的 workspace 引用按本地注册解析后匹配。
     """
     changed = _changed_files(project)
     if changed is None:
         return None
     forbidden = [str(item) for item in data.get("forbidden") or []]
     allowed = [str(item) for item in data.get("allowed_paths") or []]
-    base = Path(str(data.get("allowed_paths_base") or project))
+    base = (
+        resolve_task_path_field(contract, data, "allowed_paths_base")
+        if contract is not None
+        else None
+    )
+    if base is None:
+        raw_base = str(data.get("allowed_paths_base") or "").strip()
+        base = Path(raw_base).expanduser() if raw_base else project
     paths = []
     for path in changed:
         if _matches(path, forbidden, base=base):
@@ -4942,37 +5779,76 @@ def _partition_changes(
     data: dict[str, Any],
     bundle: Path,
     exclude: Path | None = None,
+    *,
+    context: dict[str, Any] | None = None,
 ) -> tuple[list[str] | None, dict[str, str], list[str]]:
     """把本任务变更分为 owned / 其他并行任务归属 / 越界。
 
+    workspace scope：按 start 记录的快照根比较实际变更（BUG-0037）；
+    scope.operations=read 的子项目文件不参与 allowed_paths 判定但保持不可写。
     返回 (owned, attributed, violations)；非 git 工作区返回 (None, {}, [])。
     """
-    changed = _changed_files(project, bundle, exclude)
+    changed = _changed_files(project, bundle, exclude, context=context)
     if changed is None:
         return None, {}, []
+    snapshot_root = Path(str((context or {}).get("root") or project))
+    current_id = str(data.get("id") or "")
     forbidden = [str(item) for item in data.get("forbidden") or []]
     allowed = [str(item) for item in data.get("allowed_paths") or []]
-    base = Path(str(data.get("allowed_paths_base") or project))
+    base = resolve_task_path_field(contract, data, "allowed_paths_base") or project
     others = _overlapping_tasks(contract, data)
+    readonly_projects = _readonly_scope_projects(contract, data)
     owned: list[str] = []
     attributed: dict[str, str] = {}
     violations: list[str] = []
     for path in changed:
-        if _matches(path, forbidden, base=base):
+        aliases = _path_aliases(path, snapshot_root, base)
+        if any(_matches(alias, forbidden, base=base) for alias in aliases):
             violations.append(f"{path} (forbidden)")
             continue
-        if _matches(path, allowed, base=base):
-            owned.append(path)
-            continue
-        owner = None
+        readonly_project = _readonly_scope_hit(
+            aliases, snapshot_root, base, readonly_projects
+        )
+        own = readonly_project is None and any(
+            _matches(alias, allowed, base=base) for alias in aliases
+        )
+        # MFP-0011 fail-closed：归属必须唯一。同一路径同时匹配本任务与其他
+        # 并行任务（allowed_paths 相交）或多个其他任务时，无法证明归属，
+        # 不得按首个匹配静默分配，必须拒绝而不是猜测。
+        owners: list[str] = []
         for other in others:
             other_allowed = [str(item) for item in other.get("allowed_paths") or []]
-            other_base = Path(str(other.get("allowed_paths_base") or project))
-            if other_allowed and _matches(path, other_allowed, base=other_base):
+            other_base = (
+                resolve_task_path_field(contract, other, "allowed_paths_base") or project
+            )
+            other_aliases = _path_aliases(path, snapshot_root, other_base)
+            if other_allowed and any(
+                _matches(alias, other_allowed, base=other_base)
+                for alias in other_aliases
+            ):
                 owner = str(other.get("id") or "")
-                break
-        if owner:
-            attributed[path] = owner
+                if owner and owner not in owners:
+                    owners.append(owner)
+        if own and owners:
+            violations.append(
+                f"{path} (ambiguous ownership: {current_id} <-> "
+                f"{', '.join(owners)}；并行任务路径相交，无法证明归属 fail-closed)"
+            )
+            continue
+        if own:
+            owned.append(path)
+            continue
+        if len(owners) == 1:
+            attributed[path] = owners[0]
+            continue
+        if len(owners) > 1:
+            violations.append(
+                f"{path} (ambiguous ownership: {', '.join(owners)}；"
+                "多个并行任务路径相交，无法证明归属 fail-closed)"
+            )
+            continue
+        if readonly_project is not None:
+            violations.append(f"{path} (readonly scope: {readonly_project})")
         else:
             violations.append(f"{path} (outside allowed_paths)")
     return owned, attributed, violations
@@ -5127,9 +6003,23 @@ def submit_task(
     owned: list[str] | None = None
     attributed: dict[str, str] = {}
     if data.get("kind") != "review":
+        snapshot_context: dict[str, Any] = {}
         owned, attributed, violations = _partition_changes(
-            contract, project_path, data, bundle, exclude
+            contract, project_path, data, bundle, exclude, context=snapshot_context
         )
+        snapshot_warnings = [
+            str(item) for item in snapshot_context.get("warnings") or [] if str(item)
+        ]
+        if snapshot_warnings:
+            data["snapshot_warnings"] = snapshot_warnings[:10]
+            ledger_append(
+                contract,
+                {
+                    "event": "task.snapshot.warning",
+                    "task": task_id,
+                    "warnings": snapshot_warnings[:10],
+                },
+            )
         if violations and not is_blocked:
             raise TaskError(
                 "变更超出 allowed_paths/forbidden，拒绝提交：\n  - " + "\n  - ".join(violations)
@@ -5223,7 +6113,9 @@ def submit_task(
 
     if data.get("kind") != "review":
         # 证据 diff 覆盖任务全生命周期；越界/并行隔离仍由 owned + 快照校验
-        evidence_paths = _task_diff_paths(Path(project).expanduser().resolve(), data)
+        evidence_paths = _task_diff_paths(
+            Path(project).expanduser().resolve(), data, resolve_contract(project)
+        )
         _capture_diff(
             Path(project).expanduser().resolve(),
             bundle / "evidence" / "diff.patch",
@@ -5301,6 +6193,7 @@ def submit_task(
         data["implemented_session_id"] = roles.current_session_id()
         data["next_owner"] = "manager"
         data["lease"] = None
+        data["evidence_summary"] = _evidence_summary(bundle)
         _save(path, data)
         ledger_append(
             contract,
@@ -5314,6 +6207,7 @@ def submit_task(
                 "isolated": attributed,
                 "mfp": mfp_refs,
                 "evidence_digest": _evidence_digest(bundle),
+                "evidence_tree_digest": data["evidence_summary"]["tree_digest"],
                 "text": "worker BLOCKED 提交；请 manager 裁决改卡/扩 allowed_paths/CHG/新卡，"
                 "评审任务不自动推进",
             },
@@ -5321,6 +6215,7 @@ def submit_task(
         refresh_current(contract)
         return data
 
+    data["evidence_summary"] = _evidence_summary(bundle)
     evidence_warnings = _evidence_organization_warnings(bundle, data)
     if evidence_warnings:
         data["evidence_warnings"] = evidence_warnings
@@ -5380,6 +6275,7 @@ def submit_task(
             "from": "in_progress",
             "to": "submitted",
             "evidence_digest": _evidence_digest(bundle),
+            "evidence_tree_digest": data["evidence_summary"]["tree_digest"],
         },
     )
     if data.get("kind") == "review":
@@ -5469,23 +6365,61 @@ def _review_round_errors(
     return errors
 
 
+# MFP-0135：verdict 行支持 Markdown 加粗/斜体/反引号包裹（`verdict: **PASS**`）。
 REVIEW_VERDICT_RE = re.compile(
-    r"verdict\s*[:=]\s*(PASS_WITH_RISK|PASS|NEEDS_REWORK|BLOCKED)", re.IGNORECASE
+    r"(?im)^\s*(?:>\s*|[-*]\s*)?(?:\*\*|__|`)?\s*(?:verdict|结论)"
+    r"\s*(?:\*\*|__|`)?\s*[:=：]\s*(?:\*\*|__|`|\*|_)?\s*"
+    r"(PASS_WITH_RISK|NEEDS_REWORK|BLOCKED|PASS)"
+    r"\s*(?:\*\*|__|`|\*|_)?(?=[\s(（,，;；。]|$)",
 )
+# 多轮：`## Round 2` / `round: 2` / `第 2 轮`；取最大轮次的 verdict。
+_REVIEW_ROUND_RE = re.compile(
+    r"(?im)(?:^|\s)(?:##\s*)?round\s*[:=]?\s*(\d+)"
+    r"|第\s*(\d+)\s*轮",
+)
+_VERDICT_WORD_RE = re.compile(r"\b(PASS_WITH_RISK|NEEDS_REWORK|BLOCKED|PASS)\b")
+
+
+def _review_verdict_round(text: str, position: int) -> int:
+    """verdict 声明之前的最近 round 标记（无标记返回 0）。"""
+    value = 0
+    for match in _REVIEW_ROUND_RE.finditer(text, 0, position):
+        raw = match.group(1) or match.group(2)
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+    return value
 
 
 def _read_review_verdict(bundle: Path) -> str | None:
+    """解析评审结论（MFP-0135）。
+
+    - 显式 ``verdict:``/``结论：`` 行支持 Markdown 加粗/斜体/反引号包裹；
+    - 多轮时以最大 round 的声明为准（旧轮 NEEDS_REWORK 不阻塞当前 PASS）；
+      无 round 标记时取最后一次声明（评审文件后写内容为当前轮）；
+    - 只有完全没有显式声明时才回退关键词扫描，且取最后一次出现的结论，
+      避免历史轮次里的 NEEDS_REWORK 覆盖当前 PASS。
+    """
     for name in ("review-handoff.md", "review.md"):
         path = bundle / name
         if not path.is_file():
             continue
         text = path.read_text(encoding="utf-8")
-        match = REVIEW_VERDICT_RE.search(text)
-        if match:
-            return match.group(1).upper()
-        for verdict in ("PASS_WITH_RISK", "NEEDS_REWORK", "BLOCKED", "PASS"):
-            if verdict in text:
-                return verdict
+        matched: list[tuple[int, int, str]] = [
+            (
+                _review_verdict_round(text, match.start()),
+                match.start(),
+                match.group(1).upper(),
+            )
+            for match in REVIEW_VERDICT_RE.finditer(text)
+        ]
+        if matched:
+            ranked = max(matched, key=lambda item: (item[0], item[1]))
+            return ranked[2]
+        words = list(_VERDICT_WORD_RE.finditer(text))
+        if words:
+            return words[-1].group(1).upper()
     return None
 
 
@@ -5778,6 +6712,41 @@ def _evidence_digest(bundle: Path) -> str:
             digest.update(name.encode("utf-8"))
             digest.update(path.read_bytes())
     return digest.hexdigest()[:16]
+
+
+def _evidence_tree_digest(bundle: Path) -> str:
+    """0143：证据树摘要 digest（文件名 + 单文件 sha256，不含 payload 正文）。
+
+    与 `_evidence_index_lines` 的逐文件 sha256 对应，便于评审复核；原始日志
+    不以正文形式进入 packet/摘要。
+    """
+    digest = hashlib.sha256()
+    for path in _evidence_files(bundle):
+        relative = path.relative_to(bundle).as_posix()
+        digest.update(relative.encode("utf-8"))
+        digest.update((_content_hash(path) or "sha256:unavailable").encode("utf-8"))
+    return digest.hexdigest()[:16]
+
+
+def _evidence_summary(bundle: Path) -> dict[str, Any]:
+    """0143：提交时的证据摘要（文件数/字节/raw 产物数/tree digest/阈值）。"""
+    files = _evidence_files(bundle)
+    total_bytes = sum(path.stat().st_size for path in files)
+    raw_files = [
+        path for path in files if path.suffix.lower() in process_doctor.EVIDENCE_RAW_SUFFIXES
+    ]
+    return {
+        "files": len(files),
+        "bytes": total_bytes,
+        "raw_files": len(raw_files),
+        "raw_bytes": sum(path.stat().st_size for path in raw_files),
+        "tree_digest": _evidence_tree_digest(bundle),
+        "thresholds": {
+            "max_files": process_doctor.EVIDENCE_MAX_FILES,
+            "max_file_bytes": process_doctor.EVIDENCE_MAX_FILE_BYTES,
+            "max_total_bytes": process_doctor.EVIDENCE_MAX_TOTAL_BYTES,
+        },
+    }
 
 
 def _record_review_round(
@@ -6172,8 +7141,7 @@ def accept_task(
     data["acceptance_verdict"] = verdict
     _save(path, data)
     contract = resolve_contract(project)
-    for bug_id in data.get("fixes") or []:
-        bug.mark_fixed(contract, str(bug_id), task_id)
+    _mark_task_fixes(contract, data, task_id)
     ledger_append(
         contract,
         {"event": "task.accept", "task": task_id, "verdict": verdict, "fixes": data.get("fixes") or [], "from": "submitted", "to": "accepted"},
@@ -6192,11 +7160,12 @@ def _cancel_ready_owned_task(
     action: str,
     role: str,
 ) -> dict[str, Any]:
-    """manager 取消自己拥有的 ready 任务（BUG-0009 A2）。
+    """manager 取消自己拥有的 ready/draft 任务（BUG-0009 A2 / MFP-0130）。
 
     review 卡取消为 cancelled，并解除目标任务的评审门（reviewed_by_task 置空），
-    避免 ready 卡无人可执行造成死锁；verify/document/decision 置 rejected。
-    仅 manager 且 executor_role=manager 的非实现类任务可取消。
+    避免 ready/draft 卡无人可执行造成死锁；verify/document/decision 置 rejected。
+    review 卡由 manager 派发（executor 可为独立 worker），manager 可取消；
+    其他非实现类卡仍要求 executor_role=manager。
     """
     kind = str(data.get("kind") or "")
     executor = str(data.get("executor_role") or data.get("owner_role") or "worker")
@@ -6204,12 +7173,22 @@ def _cancel_ready_owned_task(
         raise TaskError(
             f"{action} ready 任务只允许 manager 取消其拥有的任务（当前 {role}）", 3
         )
+    status = str(data.get("status") or "")
+    if status not in {"ready", "draft"}:
+        raise TaskError(
+            f"任务 {task_id} 当前状态 {status} 不能 {action}；只有 ready/draft 可由 manager 取消",
+            3,
+        )
     owner = str(data.get("owner_role") or executor)
-    if executor != "manager" or owner != "manager" or kind not in MANAGER_EXECUTABLE_KINDS:
+    if kind != "review" and (
+        executor != "manager"
+        or owner != "manager"
+        or kind not in MANAGER_EXECUTABLE_KINDS
+    ):
         raise TaskError(
             f"任务 {task_id} 的 executor_role={executor} kind={kind}；"
             f"manager 只能 {action} 自己拥有的 review/verify/document/decision "
-            "ready 任务；worker/designer 任务请由其执行者开始或另开 CHG",
+            "ready/draft 任务；worker/designer 任务请由其执行者开始或另开 CHG",
             3,
         )
     if not str(reason or "").strip():
@@ -6253,7 +7232,7 @@ def _cancel_ready_owned_task(
             "reason": str(reason).strip(),
             "review_task": linked_target,
             "cancelled": True,
-            "from": "ready",
+            "from": status,
             "to": data["status"],
         },
     )
@@ -6265,7 +7244,7 @@ def _cancel_ready_owned_task(
                 "review_task": task_id,
                 "task": linked_target,
                 "reason": str(reason).strip(),
-                "from": "ready",
+                "from": status,
                 "to": "cancelled",
             },
         )
@@ -6291,14 +7270,14 @@ def reject_task(project: str | Path, task_id: str, reason: str) -> dict[str, Any
             "范围外问题由 manager 另开 BUG/MFP/CHG 或新卡",
             3,
         )
-    if status == "ready":
+    if status in {"ready", "draft"}:
         return _cancel_ready_owned_task(
             project, task_id, path, data, reason=reason, action="reject", role=role
         )
     if status not in {"submitted", "in_progress", "rework", "blocked"}:
         raise TaskError(
             f"任务 {task_id} 当前状态 {status} 不能 reject；"
-            "ready 状态只允许 manager 取消自己拥有的 "
+            "ready/draft 状态只允许 manager 取消自己拥有的 "
             "review/verify/document/decision 任务"
         )
     previous = status
@@ -6545,13 +7524,46 @@ def release_task(
         return _release_pipeline_stage(
             project, task_id, path, data, reason=reason, force=force
         )
-    if data.get("status") not in {"ready", "rejected", "in_progress"}:
-        raise TaskError(f"任务 {task_id} 当前状态 {data.get('status')} 不能 release")
-    previous = str(data.get("status"))
-    if data.get("status") == "in_progress" and not _lease_expired(data) and not force:
+    status = str(data.get("status") or "")
+    kind = str(data.get("kind") or "")
+    role = _actor_role()
+    if status == "draft":
+        # MFP-0130：manager 激活 draft review 卡（draft → ready），不自动开始。
+        if kind != "review" or not data.get("reviews"):
+            raise TaskError(
+                f"任务 {task_id} 状态 draft（草稿）不能 release；"
+                "只有 review 卡可由 manager 激活",
+                3,
+            )
+        if role not in {"manager", "maintainer"}:
+            raise TaskError(
+                f"draft review 卡 {task_id} 激活只允许 manager（当前 {role}）", 3
+            )
+        target_id = str(data["reviews"])
+        _, target = load_task(project, target_id)
+        if str(target.get("status") or "") != "submitted":
+            raise TaskError(
+                f"被评审任务 {target_id} 当前 {target.get('status')}；"
+                "被评审任务 submitted 后才能激活/开始评审",
+                3,
+            )
+    elif status == "blocked" and role not in {"manager", "maintainer"}:
+        # MFP-0134：blocked 任务只能 manager 裁决后恢复；worker 不得自开。
+        raise TaskError(
+            f"任务 {task_id} 状态 blocked：worker 不得自行 release/重开；"
+            "需 manager 裁决（改卡/扩 allowed_paths/CHG/新卡）后用 "
+            f"mf task release {task_id} --reason <裁决> 恢复为 ready，"
+            "worker 再 mf task start",
+            3,
+        )
+    if status not in {"ready", "rejected", "in_progress", "blocked", "draft"}:
+        raise TaskError(f"任务 {task_id} 当前状态 {status} 不能 release")
+    if status == "in_progress" and not _lease_expired(data) and not force:
         raise TaskError(f"任务 {task_id} lease 未过期；manager 回收需 --force")
+    previous = status
+    executor = str(data.get("executor_role") or data.get("owner_role") or "worker")
     data["status"] = "ready"
-    data["next_owner"] = "worker"
+    data["next_owner"] = executor
     data["lease"] = None
     data["release_reason"] = reason
     _save(path, data)
@@ -6864,6 +7876,10 @@ _EVIDENCE_SYSTEM_FILES = frozenset(
 _EVIDENCE_INDEX_LIMIT = 30
 _EVIDENCE_FRAGMENT_FILES = 20
 _EVIDENCE_FRAGMENT_AVG_BYTES = 2048
+# 0133：fix 任务受控读取前置 verify 任务 evidence 的 must_read 预算。
+_PREREQUISITE_EVIDENCE_CATEGORY = "depends_on_verify_evidence"
+_PREREQUISITE_EVIDENCE_MAX_FILES = 15
+_PREREQUISITE_EVIDENCE_MAX_BYTES = 512 * 1024
 _DOCUMENT_EXCERPT_BYTES = 1500
 _DIFF_HUNK_MAX_FILES = 5
 _DIFF_HUNK_MAX_LINES = 12
@@ -6903,6 +7919,7 @@ def _packet_task_summary(data: dict[str, Any]) -> dict[str, Any]:
         "risk": risk.get("level"),
         "review_mode": review.get("mode"),
         "review_scope": review.get("scope") or [],
+        "evidence_base": data.get("evidence_base"),
         "security": {
             "applies": bool(security.get("applies")),
             "schema": security.get("schema"),
@@ -7003,6 +8020,89 @@ def _evidence_files(bundle: Path) -> list[Path]:
     )
 
 
+def _prerequisite_verify_evidence_records(
+    contract: Path, data: dict[str, Any]
+) -> tuple[list[dict[str, Any]], int]:
+    """0133：收集 depends_on 中 verify 任务的 evidence 记录（只读、受限）。
+
+    只接受 depends_on 里 kind=verify 的前置任务，且只取任务 bundle
+    evidence/ 下的 payload 文件；内部快照不进入 must_read。records 的 path
+    是 contract 相对路径，start 时写入 task.inputs，guard 仅按这些精确路径
+    放行；未列入的记录仍须受控 expand。
+    """
+    if str(data.get("kind") or "") != "fix":
+        return [], 0
+    candidates: list[tuple[str, Path]] = []
+    for dep_id in data.get("depends_on") or []:
+        target = _find_task_data(contract, str(dep_id))
+        if not target or str(target.get("kind") or "") != "verify":
+            continue
+        bundle = _bundle(contract, str(dep_id))
+        for path in _evidence_files(bundle):
+            candidates.append((str(dep_id), path))
+    records: list[dict[str, Any]] = []
+    total_bytes = 0
+    for dep_id, path in candidates:
+        if len(records) >= _PREREQUISITE_EVIDENCE_MAX_FILES:
+            break
+        size = path.stat().st_size
+        if records and total_bytes + size > _PREREQUISITE_EVIDENCE_MAX_BYTES:
+            break
+        total_bytes += size
+        records.append(
+            {
+                "task": dep_id,
+                "path": path.relative_to(contract).as_posix(),
+                "source": f"depends_on.{dep_id}.evidence",
+                "mode": "read-only",
+                "bytes": size,
+                "digest": _content_hash(path),
+            }
+        )
+    return records, max(len(candidates) - len(records), 0)
+
+
+def _attach_prerequisite_verify_inputs(contract: Path, data: dict[str, Any]) -> None:
+    """0133：start 时把前置 verify evidence 补进 task.inputs（packet must_read）。
+
+    只对 fix 任务生效；数量/字节受 packet_budget 与本地上限约束。写仍由任务
+    bundle process paths 与 allowed_paths 决定，inputs 只授予只读路径。
+    """
+    records, omitted = _prerequisite_verify_evidence_records(contract, data)
+    inputs = data.get("inputs") if isinstance(data.get("inputs"), dict) else {}
+    inputs = dict(inputs)
+    if not records:
+        if _PREREQUISITE_EVIDENCE_CATEGORY in inputs:
+            inputs.pop(_PREREQUISITE_EVIDENCE_CATEGORY, None)
+            data["inputs"] = inputs
+        data.pop("prerequisite_verify_evidence", None)
+        return
+    budget = data.get("packet_budget") if isinstance(data.get("packet_budget"), dict) else {}
+    max_files = int(budget.get("files") or 30)
+    other_refs = sum(
+        len(refs) if isinstance(refs, list) else 1
+        for category, refs in inputs.items()
+        if category != _PREREQUISITE_EVIDENCE_CATEGORY
+    )
+    limit = min(
+        _PREREQUISITE_EVIDENCE_MAX_FILES, max(max_files - other_refs, 0)
+    )
+    kept = records[:limit]
+    omitted += len(records) - len(kept)
+    if kept:
+        inputs[_PREREQUISITE_EVIDENCE_CATEGORY] = [
+            str(item.get("path")) for item in kept if item.get("path")
+        ]
+    else:
+        inputs.pop(_PREREQUISITE_EVIDENCE_CATEGORY, None)
+    data["inputs"] = inputs
+    data["prerequisite_verify_evidence"] = {
+        "category": _PREREQUISITE_EVIDENCE_CATEGORY,
+        "records": kept,
+        "omitted": omitted,
+    }
+
+
 def _acceptance_evidence_groups(
     files: list[Path], acceptance: list[dict[str, Any]]
 ) -> tuple[dict[str, list[Path]], list[Path]]:
@@ -7064,6 +8164,46 @@ def _evidence_organization_warnings(
         return warnings
     total_bytes = sum(path.stat().st_size for path in files)
     avg_bytes = total_bytes / len(files)
+    evidence_root = bundle / "evidence"
+    artifact_entries = [
+        path.relative_to(evidence_root).as_posix()
+        for path in files
+        if any(
+            part in process_doctor.EVIDENCE_ARTIFACT_DIRS
+            for part in path.relative_to(evidence_root).parts[:-1]
+        )
+    ]
+    if artifact_entries:
+        warnings.append(
+            "证据目录包含运行产物目录: "
+            + artifact_entries[0]
+            + f"（共 {len(artifact_entries)} 项）；请移出 contract，"
+            "只在 evidence 索引引用路径（warning 不阻断提交，doctor process 会报错）"
+        )
+    if len(files) > process_doctor.EVIDENCE_MAX_FILES:
+        warnings.append(
+            f"证据文件数超阈值：{len(files)} > {process_doctor.EVIDENCE_MAX_FILES}；"
+            "请按场景或 acceptance 汇总，只保留摘要与索引（warning 不阻断）"
+        )
+    if total_bytes > process_doctor.EVIDENCE_MAX_TOTAL_BYTES:
+        warnings.append(
+            f"证据 payload 超阈值：{total_bytes}B > {process_doctor.EVIDENCE_MAX_TOTAL_BYTES}B；"
+            "请把原始日志/运行产物归档到 contract 外，只保留摘要+digest"
+            "（warning 不阻断提交，doctor process 会报错）"
+        )
+    oversized_raw = [
+        path
+        for path in files
+        if path.suffix.lower() in process_doctor.EVIDENCE_RAW_SUFFIXES
+        and path.stat().st_size > process_doctor.EVIDENCE_MAX_FILE_BYTES
+    ]
+    if oversized_raw:
+        warnings.append(
+            "原始日志/运行产物单文件超阈值: "
+            + oversized_raw[0].relative_to(bundle).as_posix()
+            + f"（> {process_doctor.EVIDENCE_MAX_FILE_BYTES}B）；"
+            "请保留摘要与 sha256 digest，不把原始日志大量写入 contract"
+        )
     many = min(len(files), _EVIDENCE_FRAGMENT_FILES) == _EVIDENCE_FRAGMENT_FILES
     many_and_small = (
         min(len(files), 9) == 9
@@ -7103,7 +8243,10 @@ def _evidence_index_lines(
     """
     files = _evidence_files(bundle)
     total_bytes = sum(path.stat().st_size for path in files)
-    lines = [f"- 证据总量: {len(files)} 个文件、{total_bytes}B"]
+    lines = [
+        f"- 证据总量: {len(files)} 个文件、{total_bytes}B；"
+        f"digest: {_evidence_tree_digest(bundle)}"
+    ]
     groups, unassigned = _acceptance_evidence_groups(files, acceptance)
     shown = 0
     for item in acceptance:
@@ -7244,6 +8387,26 @@ def packet_text(
             f"current: {str((pipeline_data or {}).get('current_stage') or '-')}"
         )
         lines.append(f"- stages: {stages_text}")
+        # 0139：阶段写域标注（继承/显式/只读），避免 worker 被全拒时无从判断。
+        stage_path_notes: list[str] = []
+        for item in _pipeline_stages(pipeline_data or {}):
+            stage_label = str(item.get("id") or "-")
+            if _stage_readonly(item):
+                stage_path_notes.append(
+                    f"{stage_label}: (read-only stage, no writes)"
+                )
+            elif item.get("inherit_task_paths") is True:
+                stage_path_notes.append(
+                    f"{stage_label}: (inherited from task)"
+                )
+            elif "allowed_paths" in item:
+                stage_path_notes.append(f"{stage_label}: (declared)")
+            else:
+                stage_path_notes.append(
+                    f"{stage_label}: (missing allowed_paths; validate 将拒绝)"
+                )
+        if stage_path_notes:
+            lines.append("- stage paths: " + "; ".join(stage_path_notes))
         rounds = (pipeline_data or {}).get("rounds") or []
         if rounds:
             lines.append(
@@ -7302,9 +8465,11 @@ def packet_text(
             "- review_scope: "
             + (separator.join(review_scope_items) or "(继承目标 allowed_paths)")
         )
-    entry_base = data.get("allowed_paths_base") or data.get("project_dir")
+    # 0146：entry index 基座按本地注册解析（workspace 引用/legacy 绝对路径回退）。
     entry_project = (
-        Path(str(entry_base)).expanduser().resolve() if entry_base else project_path
+        resolve_task_path_field(contract, data, "allowed_paths_base")
+        or resolve_task_path_field(contract, data, "project_dir")
+        or project_path
     )
     if stage_view is not None:
         entry_patterns = (
@@ -7351,6 +8516,25 @@ def packet_text(
             "或对具体输入用 mf context expand <path> --reason packet_missing"
         ]
     lines.extend(input_lines or ["(none)"])
+    # 0133：fix 任务前置 verify 任务 evidence 的 must_read 索引（只读、带 digest）。
+    prerequisite = data.get("prerequisite_verify_evidence")
+    if isinstance(prerequisite, dict) and prerequisite.get("records"):
+        lines.append("")
+        lines.append("## Prerequisite verify evidence")
+        lines.append(
+            "- 来源: depends_on 中 verify 任务；只读（写仍拒绝），"
+            "按任务 inputs/must_read 的精确路径受控读取"
+        )
+        for record in prerequisite.get("records") or []:
+            lines.append(
+                f"- {record.get('task')}: {record.get('path')} "
+                f"({record.get('bytes')}B, {record.get('digest')})"
+            )
+        if prerequisite.get("omitted"):
+            lines.append(
+                f"- ... 其余 {prerequisite.get('omitted')} 个证据文件未列入 "
+                "must_read；需要时用 mf context expand 分段只读"
+            )
     # MFP-0024：fix 任务 fixes / inputs.bugs 关联 BUG 只读摘要纳入任务包
     bug_refs: list[str] = []
     for ref in data.get("fixes") or []:
@@ -7397,6 +8581,11 @@ def packet_text(
     if not review and not stage_review_mode:
         lines.append(f"- 本地副本（可选）: {local_handoff}")
         lines.append(f"- 本地副本（可选）: {local_dev}")
+    if str(data.get("kind") or "") == "verify" and not review:
+        lines.append(
+            "- 0142: verify evidence 只写任务 bundle evidence/（process paths 授权）；"
+            "allowed_paths 中 evidence/ 前缀按 bundle 基座解释，不授权交付库写入"
+        )
     lines.append(
         "- 以上流程路径由任务 bundle 白名单显式授权，与 allowed_paths/forbidden 独立；"
         "forbidden 仅约束交付工作区路径"
@@ -8562,6 +9751,7 @@ def _watch_evaluate(
     until_terminal: bool,
     legacy_exit_codes: bool,
     initial: dict[str, Any] | None,
+    authority_session: str | None = None,
 ) -> dict[str, Any]:
     """按 DP-R3-P4-1.3.3 §A.1–A.5 计算 watch 分类。
 
@@ -8702,12 +9892,13 @@ def _watch_evaluate(
         )
         return result
 
-    # 6) agent 会话结束：只有 lease 会话匹配才算 done-without-submit。
+    # 6) agent 会话结束：只有与权威会话（lease.session_id 优先，其次 heartbeat）
+    # 一致才算 done-without-submit；无权威会话时不误判完成（MFP-0136）。
     if agent_state in _CLAUDE_DONE_STATES:
         agent_session = str(
             (agent or {}).get("sessionId") or (agent or {}).get("session_id") or ""
         )
-        matches = not lease_session or agent_session == lease_session
+        matches = bool(authority_session) and agent_session == authority_session
         if matches:
             result.update(
                 classification="done-without-submit",
@@ -9001,10 +10192,16 @@ def watch_task(
         pipeline_view = _pipeline_of(data)
         lease = _watch_authority_lease(data)
         lease_session = str(lease.get("session_id") or "").strip() or None
+        heartbeat_session = (
+            str((heartbeat or {}).get("session_id") or "").strip() or None
+        )
+        # MFP-0136：lease.session_id 是分类权威；--session-id 只用于定位
+        # 监视数据源（JSONL/agent），不改变 stale/done 的权威判定。
+        authority_session = lease_session or heartbeat_session
         effective_session = (
             session_id
             or lease_session
-            or (heartbeat or {}).get("session_id")
+            or heartbeat_session
             or data.get("implemented_session_id")
         )
         session = _session_snapshot(project_dir, effective_session)
@@ -9037,6 +10234,7 @@ def watch_task(
             until_terminal=bool(until_terminal),
             legacy_exit_codes=bool(legacy_exit_codes),
             initial=initial_marker,
+            authority_session=authority_session,
         )
         if initial_marker is None:
             initial_marker = {
@@ -9103,9 +10301,6 @@ def watch_task(
             }
         )
         snapshot["history"] = history[-10:]
-        heartbeat_session = (
-            str((heartbeat or {}).get("session_id") or "").strip() or None
-        )
         if classification == "stale-heartbeat":
             # A.5：等待模式继续监视；bounded watch 报告 stale 后返回（exit 3）。
             if not wait_mode:

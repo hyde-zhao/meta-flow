@@ -282,9 +282,11 @@ def bootstrap(
 
     state_path = home / template_sync.STATE_FILE
     trees = [
+        # MFP-0151：standards 以包内 templates/standards 文件优先于内嵌常量，
+        # 避免同名旧常量静默遮蔽 T107 更新后的 BUGS.md/CONTEXT.md。
         template_sync.sync_tree(
             "standards",
-            templates.STANDARDS,
+            templates.standards_files(),
             home / "templates" / "standards",
             state_path=state_path,
             force=force,

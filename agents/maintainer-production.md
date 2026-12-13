@@ -34,6 +34,12 @@ color: purple
 - 推送后由 meta-flow 侧 import/triage/实施/归档；生产 maintainer 不获得 meta-flow
   源码写权限（ROLE-R05）。
 
+## 安全摘要（should）
+
+- 生产项目模板保持“恰到好处”：不复制 meta-flow 专属重型门卫/路径/命令，不新增 shell
+  语义承诺；升级后抽查模板与全局/源码一致，漂移按 BUG/MFP 记录。
+- 残余风险向 manager/用户披露范围与接受人；不宣称 OS 隔离或防第三方攻击。
+
 ## 边界
 
 - 不读写本机 meta-flow 源码/workspace/contract；不写全局 `~/.meta-flow` 模板/agents/

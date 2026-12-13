@@ -10,10 +10,56 @@ import hashlib
 import re
 from pathlib import Path
 
+import yaml
+
 # 批次/阶段交接必须包含的「下一会话开场」小节与收口提醒标记。
 NEXT_SESSION_HEADING = "下一会话开场"
 CLEAR_MARKERS = ("/clear", "新会话")
 ROADMAP_PATTERN = re.compile(r"R\d+")
+
+# 证据入库阈值（0143）：原始日志/运行产物不得大量流入 contract。
+# 任务 bundle evidence/ 只保留摘要、索引与可复核 digest；超阈值由
+# `mf doctor process` 报错，`mf task submit` 同时记录 warning（不阻断提交）。
+EVIDENCE_ACTIVE_STATUSES = frozenset({"in_progress", "submitted", "rework", "blocked"})
+EVIDENCE_MAX_FILES = 40
+EVIDENCE_MAX_FILE_BYTES = 256 * 1024
+EVIDENCE_MAX_TOTAL_BYTES = 1024 * 1024
+EVIDENCE_RAW_SUFFIXES = frozenset(
+    {
+        ".log",
+        ".out",
+        ".err",
+        ".ndjson",
+        ".jsonl",
+        ".txt",
+        ".trace",
+        ".prof",
+        ".coverage",
+        ".xml",
+        ".html",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".tgz",
+        ".whl",
+    }
+)
+EVIDENCE_ARTIFACT_DIRS = frozenset(
+    {"node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+)
+# 工具生成的内部快照/索引不是 payload，不计入证据体积与阈值。
+EVIDENCE_INTERNAL_FILES = frozenset(
+    {
+        "diff.patch",
+        "worktree-start.json",
+        "worktree-start-meta.json",
+        "ownership.json",
+        "heartbeat.json",
+        "blocked.json",
+        "watch-report.json",
+        "stuck-report.md",
+    }
+)
 
 
 def _read_text(path: Path) -> str:
@@ -97,6 +143,88 @@ def handoff_boundary_issues(
         if not any(marker in text for marker in CLEAR_MARKERS):
             issues.append(
                 f"批次收口缺 /clear 或新会话提醒: {relative}"
+            )
+    return issues
+
+
+def _evidence_payload_files(bundle: Path) -> tuple[list[Path], list[str]]:
+    """返回任务 bundle 的 payload 证据文件与运行产物目录条目（只读）。"""
+    directory = bundle / "evidence"
+    if not directory.is_dir():
+        return [], []
+    files: list[Path] = []
+    artifacts: list[str] = []
+    for path in sorted(directory.rglob("*")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(directory)
+        if any(part in EVIDENCE_ARTIFACT_DIRS for part in relative.parts[:-1]):
+            artifacts.append(relative.as_posix())
+            continue
+        if path.name in EVIDENCE_INTERNAL_FILES:
+            continue
+        files.append(path)
+    return files, artifacts
+
+
+def evidence_threshold_issues(
+    contract: str | Path, *, roadmap: str | None = None
+) -> list[str]:
+    """0143：活动任务证据入库阈值检查（只读，不删除存量证据）。
+
+    - 只检查当前路标、状态仍为 in_progress/submitted/rework/blocked 的任务；
+      已 accepted/cancelled 的历史证据按存量保留，不因本检查被清理或改写。
+    - 原始日志/运行产物单文件超过 256KB、单任务 payload 超过 40 个文件或
+      1MB、或 evidence/ 下出现缓存/依赖目录时返回可操作 issue。
+    - 阈值与 docs/EVIDENCE-1.3.6.md 保持一致；`mf doctor process` 以非零退出码报出。
+    """
+    contract = Path(contract)
+    current = roadmap if roadmap is not None else _current_roadmap(contract)
+    if not current:
+        return []
+    issues: list[str] = []
+    pattern = f"roadmap/{current}/phases/*/tasks/T*/TASK.yaml"
+    for task_path in sorted(contract.glob(pattern)):
+        try:
+            data = yaml.safe_load(task_path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if str(data.get("status") or "") not in EVIDENCE_ACTIVE_STATUSES:
+            continue
+        task_id = str(data.get("id") or task_path.parent.name)
+        relative_task = task_path.parent.relative_to(contract).as_posix()
+        files, artifacts = _evidence_payload_files(task_path.parent)
+        total_bytes = sum(path.stat().st_size for path in files)
+        if artifacts:
+            issues.append(
+                f"证据目录包含运行产物目录: {relative_task}/evidence/"
+                f"{artifacts[0]}；请移出 contract 并在证据索引引用路径"
+            )
+        if len(files) > EVIDENCE_MAX_FILES:
+            issues.append(
+                f"证据文件数超阈值: {task_id} {len(files)} > {EVIDENCE_MAX_FILES}；"
+                "请按场景/acceptance 汇总，只保留摘要与索引"
+            )
+        if total_bytes > EVIDENCE_MAX_TOTAL_BYTES:
+            issues.append(
+                f"证据 payload 超阈值: {task_id} {total_bytes}B > "
+                f"{EVIDENCE_MAX_TOTAL_BYTES}B；请归档原始日志/运行产物到 contract 外，"
+                "只保留摘要+sha256 digest"
+            )
+        oversized = [
+            path
+            for path in files
+            if path.suffix.lower() in EVIDENCE_RAW_SUFFIXES
+            and path.stat().st_size > EVIDENCE_MAX_FILE_BYTES
+        ]
+        for path in oversized:
+            issues.append(
+                f"原始日志/运行产物超阈值: "
+                f"{path.relative_to(contract).as_posix()} "
+                f"{path.stat().st_size}B > {EVIDENCE_MAX_FILE_BYTES}B；"
+                "请保留摘要与 digest，不把原始日志大量写入 contract"
             )
     return issues
 

@@ -25,6 +25,15 @@ budget: 任务包 budget
 6. 长命令前后、异常时写 heartbeat（`long_tool`/`error`/`working`）；`mf task submit` 前写 heartbeat；提交后结束本会话，新会话从任务包 + handoff 恢复。
 7. 写 dev-record/handoff/evidence；`mf task submit`。
 
+## 安全与成本（1.3.6）
+
+- 安全类任务先核对威胁模型、负向不变量与负向矩阵，先写负例/边界再实现；L1 证据含
+  正/负例表与攻击面矩阵（命令、期望、实际、退出码），不得用高层条目替代。
+- 拒绝提示可操作（对象/规则/替代路径/证据）；无法证明安全或缺少输入 → BLOCKED，
+  不静默放行、不构造 shell 绕过 guard/读预算/租约。
+- 成本：按任务 effort/packet_budget 控制读取与证据体积；定向测试优先，全量日志写
+  evidence 并只回传摘要/退出码/路径；不做常态化 token 统计。
+
 ## 门禁
 
 - 缺目标/输入/交付物/验收/路径/依赖 → BLOCKED，不猜。

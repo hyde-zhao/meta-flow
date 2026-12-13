@@ -193,3 +193,87 @@ def test_doctor_warnings_include_archive_legacy_layer(
     )
     warnings = workspace.doctor_warnings(tmp_path)
     assert any("归档 VR legacy layer" in warning for warning in warnings), warnings
+
+
+def _task_bundle(
+    contract: Path, *, task_id: str = "R3-P4-T001", status: str = "in_progress"
+) -> Path:
+    bundle = (
+        contract
+        / "roadmap"
+        / "R3"
+        / "phases"
+        / "P4"
+        / "tasks"
+        / f"T{task_id[-3:]}"
+    )
+    bundle.mkdir(parents=True, exist_ok=True)
+    _write_yaml(
+        bundle / "TASK.yaml",
+        {"id": task_id, "status": status, "kind": "implement", "roadmap": "R3"},
+    )
+    (bundle / "evidence").mkdir(exist_ok=True)
+    return bundle
+
+
+def test_evidence_threshold_flags_active_raw_artifact(contract: Path) -> None:
+    """0143/N1：活动任务的原始日志超过单文件阈值时 doctor process 报错。"""
+    from meta_flow import doctor as process_doctor
+
+    bundle = _task_bundle(contract)
+    (bundle / "evidence" / "run.log").write_bytes(
+        b"x" * (process_doctor.EVIDENCE_MAX_FILE_BYTES + 1)
+    )
+    issues = process_doctor.evidence_threshold_issues(contract)
+    assert any(
+        "原始日志/运行产物超阈值" in issue and "run.log" in issue for issue in issues
+    ), issues
+
+
+def test_evidence_threshold_flags_count_and_total(contract: Path) -> None:
+    """0143：证据文件数与总 payload 超阈值时报错，摘要仍在索引中。"""
+    from meta_flow import doctor as process_doctor
+
+    bundle = _task_bundle(contract)
+    evidence = bundle / "evidence"
+    for index in range(process_doctor.EVIDENCE_MAX_FILES + 1):
+        (evidence / f"case-{index}.md").write_text("# summary\n", encoding="utf-8")
+    issues = process_doctor.evidence_threshold_issues(contract)
+    assert any("证据文件数超阈值" in issue for issue in issues), issues
+
+    for path in evidence.iterdir():
+        path.unlink()
+    big = evidence / "payload.md"
+    big.write_bytes(b"x" * (process_doctor.EVIDENCE_MAX_TOTAL_BYTES + 1))
+    issues = process_doctor.evidence_threshold_issues(contract)
+    assert any("证据 payload 超阈值" in issue for issue in issues), issues
+
+
+def test_evidence_threshold_grandfathers_accepted_and_ignores_internal(
+    contract: Path,
+) -> None:
+    """0143/A4：已 accepted 的存量证据不清理；内部快照不计入阈值。"""
+    from meta_flow import doctor as process_doctor
+
+    accepted = _task_bundle(contract, task_id="R3-P4-T002", status="accepted")
+    (accepted / "evidence" / "old.log").write_bytes(
+        b"x" * (process_doctor.EVIDENCE_MAX_FILE_BYTES + 1)
+    )
+    active = _task_bundle(contract, task_id="R3-P4-T001")
+    (active / "evidence" / "worktree-start.json").write_bytes(
+        b"x" * (process_doctor.EVIDENCE_MAX_TOTAL_BYTES + 1)
+    )
+    issues = process_doctor.evidence_threshold_issues(contract)
+    assert not issues, issues
+
+
+def test_evidence_threshold_flags_runtime_artifact_dirs(contract: Path) -> None:
+    """0143：evidence/ 下出现 __pycache__ 等运行产物目录时报错。"""
+    from meta_flow import doctor as process_doctor
+
+    bundle = _task_bundle(contract)
+    cache = bundle / "evidence" / "__pycache__"
+    cache.mkdir()
+    (cache / "probe.pyc").write_bytes(b"x")
+    issues = process_doctor.evidence_threshold_issues(contract)
+    assert any("运行产物目录" in issue and "__pycache__" in issue for issue in issues), issues

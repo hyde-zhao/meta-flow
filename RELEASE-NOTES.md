@@ -1,5 +1,146 @@
 # 发布说明
 
+## 1.3.6（V1/R3 P4：安全提示词/证据治理/模板治理与 1.3.6 变更包）
+
+- 版本：1.3.6（V1/R3 P4 维护发布；用户 2026-12-12 指令：完成后提交并推送到
+  GitHub；tag/push 以用户显式授权为准）
+- 日期：2026-12-13
+- 状态：**P4 发布候选（准备完成，未发布）**。版本单源已统一为 1.3.6
+  （`pyproject.toml`、`src/meta_flow/__init__.py`、`delivery.yaml`）；
+  `RELEASE-NOTES`/`CHANGELOG`/`README`/`USER-MANUAL`/`docs` 的 1.3.6 引用与
+  已知问题由 1.3.6 发布任务 S1（R3-P4-T112）准备。`release/RELEASE-1.3.6.yaml`
+  由 maintainer 在 S3 用 `mf release freeze` 生成；正式 freeze/preflight/
+  安装升级 smoke/annotated tag/push/安装面发布由 maintainer 在用户显式授权后执行；
+  本说明**不构成已发布声明**。
+- 范围：1.3.6 变更包（W0 设计 R3-P4-T093/T094；实施 R3-P4-T099–T114；用户画像
+  `USER-PROFILE-1.3.6-v1` 只影响协作节奏、证据粒度与成本偏好，不降低任何
+  安全/验证/发布门）：
+  - **安全提示词/skills 与模板（T099，S-doc）**：manager/designer must、
+    worker/reviewer 精简 must、maintainer should 安全摘要（画像、拒绝语义、
+    BLOCKED、残余接受/披露、不攻击 CLI）；新增 `security-review` 技能；
+    DISPATCH-CARD/TASK/VERIFICATION-RECORD 模板增 preflight/attempts/effort/
+    excluded/stop_conditions、test_impact/inputs 预算、receipt/证据分层/定向
+    清单；`templates/standards` 新增 `SECURITY.md`、`AGENT-SKILL-CONTRACT.md`、
+    `IMPROVEMENTS.md`，`SECURITY-CARD.md` 升级 v3（v2 兼容），
+    `NEGATIVE-MATRIX.md` 扩充入口类别（命令首词/前缀、参数伪装、操作符/替换、
+    跨项目、alias/importlib/getattr/拼接、cd/嵌套 shell/env/session_id 等）。
+  - **任务状态机与派发/评审链（T100；0134+0069+0135+0136+0137+0130）**：
+    1.3.6 变更包，任务状态机/派发与评审链细节以任务链 dev-record/handoff 与
+    对应测试为准；不改变 review 独立性、实现者不自验收等既有门禁。
+  - **发布链与 BUG 生命周期（T101；0140+0141+0139+0138+0148）**：
+    release pipeline 在 S3 publish `in_progress` + S2 `PASS` 窗口可 freeze
+    （legacy 无 pipeline 仍只认 `accepted|submitted`；`disabled=true` 失败回退
+    同卡 legacy 后按 legacy 窗口）；聚合门只严格发布相关卡，其他版本卡/管理卡
+    等放宽并写 `release.gate.relaxed` 审计；同版本未取消重复发布卡拒绝
+    （`superseded` 放宽）；release scope 一次授权覆盖
+    freeze/tag/push/install-smoke/upgrade 并留回执；BUG 生命周期与发布链
+    配套加固（0138/0139/0148）。
+  - **guard launcher chdir 与外部动作提示（T102；BUG-0035+MFP-0052）**：
+    `env -C/--chdir`、`sudo -D/--chdir` 更新读 base；外部动作拒绝给出可操作
+    提示（deny-with-hint）；不新增 shell 语义承诺。
+  - **证据治理与受控读取（T103；0143+0142+0133）**：`mf task submit` 写
+    `evidence_summary`（files/bytes/raw_files/raw_bytes/tree_digest/thresholds）
+    与 ledger `task.submit.evidence_tree_digest`；standalone verify evidence
+    基座改为任务 bundle（交付库 `evidence/` 写入无条件拒绝）；fix 任务
+    start/rework 从 `depends_on` verify 任务注入 evidence 精确路径到
+    inputs/must_read；`mf doctor process` 检查证据入库阈值；移除 ruff
+    `exclude` 兜底。
+  - **MFP 层级与 inbox 治理（T104；0009+0147）**：契约/传递/实施三层字段
+    （`CONTRACT_FIELDS`/`IMPLEMENTATION_FIELDS`、`contract_view`/
+    `implementation_view`/`split_mfp_fields`）；`mf improve submit` 写完整
+    inbox 快照、契约层只回写契约字段；源码 inbox 必须扁平
+    `improvements/inbox/MFP-*.yaml`，历史 shard 由 `mf dev improve
+    migrate-shards`/`reconcile` 治理（默认 dry-run，`--apply` 仅 maintainer +
+    `--authorized-by`/`--reason` + ledger）；生产/元项目两侧角色边界与只读
+    `improvements_report`。
+  - **并行快照最小隔离与 status manager-pending（T105；0011+0044）**：并行
+    任务快照最小隔离与 `status` manager-pending 呈现；写域不重叠约束不变。
+  - **archive move 受控授权（T106；0036）**：归档移动需受控授权并留审计，
+    不自动删除/迁移；`mf archive list/show/authorize/revoke/export` 默认 deny。
+  - **全局模板滞后与升级差异检测（T107；0145）**：包内
+    `templates/standards/BUGS.md`、`CONTEXT.md` 增
+    `<!-- template_version: x.y.z -->` 版本头；`mf upgrade --dry-run` 的
+    `plan.managed_files` 对受管文件输出 `identical|template_newer|customized`
+    三态与 `diff_summary`（added/removed/preview）/`sidecars`（`.new` 路径）；
+    `customized` 非 `--force` fail-closed，`--force` 刷新写 `.bak`/`.new`；
+    `mf doctor --global` 报告模板版本清单与滞后 warning（不改变 OK/退出码）。
+  - **跨 PC 路径可移植（T108；0146）**：跨 PC 路径/配置可移植性修复；细节以
+    任务链与测试为准。
+  - **submit 快照只校验实际变更与只读项目豁免（T113；BUG-0037）**：workspace
+    scope 任务 submit 只比较任务活动窗口内实际变更，只读子项目/未变更文件
+    豁免，不再把只读快照全量误判为越界。
+  - **全局模板分发文件优先（T114；MFP-0151，T107 残余）**：`mf bootstrap` 对
+    `templates/standards/*.md` 采用源文件优先合并内嵌常量——同名文件内容覆盖
+    旧常量，`BUGS.md`/`CONTEXT.md` 版本头与新章节随源文件分发；无源模板目录
+    （wheel 安装）退回内嵌常量；全局目标仍按增量分发（`.bak`/`.new`，不静默
+    覆盖），全局分发内容与包内文件逐字一致。
+
+### Known issues / Residual risks（发布门由 manager/用户确认）
+
+- **BUG-0034 残余（R16 `+` 前缀 shell 选项）**：1.3.6 未修复（wontfix），
+  沿用 1.3.5 披露；`bash +x`、`bash +x -c '…'` 等 `+` 前缀选项未被识别为
+  选项；相对已安装 1.3.3 构成越权读/写/执行通道。接受人 **user + manager**，
+  目标后续版本；发布门不得记为已关闭。
+- **BUG-0035 / MFP-0052 已修复（T102，1.3.6）**：launcher chdir
+  （`env -C/--chdir`、`sudo -D/--chdir`）更新读 base，裸文件名校验缺口关闭；
+  外部动作拒绝给可操作提示。BUG-0035 已 closed verification（非修复者复验），
+  MFP-0052 随 T102 修复；发布门以 T102/T109 证据复核，不再作为 1.3.6 残余。
+- **BUG-0037 pending_user_close（external）**：`mf task submit` 对 workspace
+  scope 只读项目快照误判全部文件越界；fix_task R3-P4-T113 已实施、由
+  T101 S2 reviewer（非修复者）验证；external BUG 终关需用户显式确认
+  （`--confirmed-by` + `--note`），发布说明不代用户关闭。
+- **MFP-0124 排期/残余**：按 R3 计划排期，未纳入 1.3.6 已完成声明；发布门
+  不得记为已交付。
+- **MFP-0146 排期/残余**：跨 PC 路径可移植随 T108 实施；残余部分（如适用）
+  在发布门复核，不以本说明宣称全量覆盖。
+- **1.3.6 变更包编号说明（0145/0146/0149/0150/0152/0153）**：
+  - 0145：全局模板滞后与升级差异检测（T107）；
+  - 0146：跨 PC 路径可移植（T108）；
+  - 0149/0150/0152/0153：随 1.3.6 实施包（T100/T101/T103 等）合入的变更项，
+    具体行为与边界见任务链 dev-record/handoff、对应测试与 `docs/` 文档。
+- **T107 异常状态（T114 闭环）**：T107（0145）实施后存在包内
+  `templates/standards/*.md` 被内嵌常量遮蔽的残余（MFP-0151）；T114 修复并补
+  分发测试（同名源文件覆盖旧常量、版本头随源分发）。T107 不单独声称完整
+  闭环，1.3.6 以 T114 闭环为准。
+- **全局模板校验（A2，发布清单）**：发布清单含 `mf dev install --yes` +
+  `mf bootstrap --force` 后检查 designer 提示词与设计说明两层影响（全局
+  `~/.meta-flow/agents/designer.md` 与包内源文件一致）、skills/standards 与
+  源码一致，以及生产项目 `mf upgrade --dry-run`/`mf upgrade` 后再抽查
+  `.claude/agents/` 与 `CLAUDE.md` 受管块；实际执行与证据留 S3/S4，
+  S1 只定义命令与 evidence 模板（见 `release/RELEASE-CHECKLIST-1.3.6.md`）。
+- 1.3.2/1.3.3/1.3.5 已接受风险不变（preflight 记录非防篡改、MFP-0011 并行
+  快照、宿主 `worktree.bgIsolation` 语义、1.3.1 W4 PASS_WITH_RISK、
+  BUG-0026/0019/0020 等继续按后续版本处理）。
+
+### Upgrade notes
+
+- 升级顺序（与 1.3.5 一致）：`mf dev install --yes`（同版本源码迭代带
+  `UV_NO_CACHE=1`）→ `mf bootstrap --force`（如需）→ 根/contract/
+  `<workspace>/.meta-flow/maintainer`/每个注册子项目 `mf upgrade --dry-run`
+  后实际 upgrade（必要时 `--force`）→ `mf doctor --global`、
+  `mf doctor --path <根/子项目>`、`mf skill validate` →
+  `mf release freeze` → `mf release preflight` → annotated tag →
+  `mf release check --require-tag`。详见 `docs/UPGRADE-1.3.6.md`。
+- 1.3.6 无数据迁移：旧任务卡/旧安全卡（v2）/旧 MFP 包只读兼容；安全卡 v3
+  仅用于新卡；源码 inbox 历史 shard 只在显式 `migrate-shards` 时移动。
+- 行为变化：任务链/发布链（release 窗口、聚合门、发布单卡、一次授权）、
+  证据入库阈值与 bundle 基座、模板三态升级与模板版本头、MFP 字段分层、
+  `+` 前缀残余（未修复，见 known issues）、launcher chdir 修复
+  （BUG-0035/MFP-0052）。
+
+### Evidence
+
+- S1（R3-P4-T112，本任务）：版本单源一致性（`pyproject.toml` /
+  `src/meta_flow/__init__.py` / `delivery.yaml` / `RELEASE-NOTES.md` 均为
+  1.3.6）；`templates/RELEASE.md` 与 contract 模板逐字一致（消除唯一基线
+  漂移）；全量 `uv run --frozen pytest -q` 与 `uv run --frozen ruff check`；
+  证据见 R3-P4-T112 任务 bundle `evidence/`。
+- V1（R3-P4-T109/T110）：1.3.6 独立验证（全量一次 + receipt/负向矩阵/发布前）；
+  结论与证据见 T109/T110 任务 bundle。
+- T099–T114 各任务 bundle 的 dev-record/handoff/evidence；freeze/preflight/
+  安装升级 smoke/tag/push 证据由 maintainer 在用户授权后按发布步骤表执行；
+  本节不构成已发布声明。
+
 ## 1.3.5（V1/R3 P4：MFP 生命周期、state 投影、归档 VR 与评审读取链）
 
 - 版本：1.3.5（V1/R3 P4 维护发布；跳过 1.3.4，用户 2026-12-10 D0/D1 决定）

@@ -47,6 +47,7 @@ from .improve import (
     find_improvement,
     import_improvement,
     list_improvements,
+    migrate_source_inbox_shards,
     namespace_kind,
     new_improvement,
     project_identity,
@@ -60,6 +61,7 @@ from .improve import (
 )
 from .install import (
     InstallError,
+    global_template_version_report,
     install_designer,
     install_root,
     install_worker,
@@ -82,6 +84,7 @@ from .task import (
     packet_text,
     plan_tasks,
     prompt_text,
+    rebase_task_paths,
     reject_task,
     release_task,
     rework_task,
@@ -98,6 +101,7 @@ from .task import (
 from .workspace import (
     INSTALL_REL,
     WorkspaceError,
+    archive_move,
     bootstrap_install_role,
     detect_role,
     doctor,
@@ -269,7 +273,17 @@ def _enforce_role(args: argparse.Namespace) -> None:
             "heartbeat",
             "watch",
         }
-        manager_actions = {"create", "accept", "reject", "release", "graph", "plan", "next", "summary"}
+        manager_actions = {
+            "create",
+            "accept",
+            "reject",
+            "release",
+            "graph",
+            "plan",
+            "next",
+            "summary",
+            "rebase-paths",
+        }
         if action in {"start", "submit"}:
             # BUG-0009 A1：manager 可 start/submit 自己拥有的
             # review/verify/document/decision 任务；实现/设计任务在 task.py 拒绝。
@@ -393,6 +407,16 @@ def _enforce_role(args: argparse.Namespace) -> None:
             return
         raise WorkspaceError("security-card 校验只允许 manager/designer/maintainer", 3)
     if command == "archive":
+        if action == "move":
+            # T106/0036：archive move 是命令级用户授权的写操作，只允许
+            # manager（maintainer 已在 root 分支放行）；designer/worker 不得迁移。
+            if role == "manager":
+                return
+            raise WorkspaceError(
+                "archive move 只允许 manager（命令级用户授权）；"
+                "designer/worker 不得迁移归档",
+                3,
+            )
         if role in {"manager", "designer"}:
             # 默认 deny；authorize/revoke 由 TTY 校验，show/export 由 grant 校验
             return
@@ -548,6 +572,15 @@ def _print_workspace_status(data: dict[str, Any]) -> None:
         )
         tasks = data.get("tasks") or {}
         print(f"任务: {tasks.get('counts') or {}}")
+        # MFP-0044：draft 任务不能只留 counts；显式列出待 manager 激活任务。
+        draft_tasks = hot.get("draft_tasks") or []
+        if draft_tasks:
+            print(
+                "待 manager 激活: "
+                + ", ".join(str(item) for item in draft_tasks)
+                + "（draft；review 卡用 mf task release <id> --reason 激活，"
+                "其他任务由 manager 补全后激活）"
+            )
         if hot.get("truncated"):
             print(
                 f"state: 已截断（active_tasks_total={hot.get('active_tasks_total')}）；"
@@ -849,11 +882,19 @@ def _cmd_upgrade(args: argparse.Namespace) -> int:
         args.project_dir, force=args.force, dry_run=args.dry_run
     )
     if args.dry_run:
+        plan = result.get("plan") or {}
+        # T107/0145：dry-run 摘要给出受管文件三态计数；完整差异、.new 路径与
+        # preview 在第二行起的 JSON 计划中（保持机读格式不变）。
+        states = plan.get("managed_files") or {}
         print(
-            f"dry-run: {result['project_dir']} ({result['role']}) "
-            "未写入任何文件"
+            f"dry-run: {result['project_dir']} ({result['role']}) 未写入任何文件；"
+            "受管文件 identical={i} template_newer={t} customized={c}".format(
+                i=len(states.get("identical") or []),
+                t=len(states.get("template_newer") or []),
+                c=len(states.get("customized") or []),
+            )
         )
-        print(json.dumps(result.get("plan") or {}, ensure_ascii=False, indent=2))
+        print(json.dumps(plan, ensure_ascii=False, indent=2))
         return 0
     print(f"已更新: {result['project_dir']} ({result['role']})")
     print("updated: " + ", ".join(result["updated"]))
@@ -861,6 +902,8 @@ def _cmd_upgrade(args: argparse.Namespace) -> int:
     summary = plan.get("global") or {}
     for sidecar in summary.get("sidecars") or []:
         print(f"warning: 自定义全局模板未覆盖，已写 {sidecar}")
+    for sidecar in (plan.get("managed_files") or {}).get("sidecars") or []:
+        print(f"sidecar: {sidecar}（新模板副本，供人工合并；原文件未静默覆盖）")
     for backup in summary.get("backups") or []:
         print(f"backup: {backup}")
     workspace = plan.get("workspace") or {}
@@ -1145,14 +1188,21 @@ def _cmd_status(args: argparse.Namespace) -> int:
 def _cmd_doctor(args: argparse.Namespace) -> int:
     scope = getattr(args, "scope", None)
     if scope in {"docs", "process"}:
-        contract = resolve_contract(Path(args.path))
-        if scope == "docs":
-            issues = docmodel.docs_check(contract)
-        else:
-            # MFP-0121 A4：批次/阶段交接缺「下一会话开场」或收口缺
-            # /clear/新会话提醒时由 doctor process 报出。
-            issues = docmodel.process_check(contract)
-            issues += process_doctor.handoff_boundary_issues(contract)
+        # MFP-0137：docs/process 只读段不向用户抛 traceback，异常转明确错误。
+        try:
+            contract = resolve_contract(Path(args.path))
+            if scope == "docs":
+                issues = docmodel.docs_check(contract)
+            else:
+                # MFP-0121 A4：批次/阶段交接缺「下一会话开场」或收口缺
+                # /clear/新会话提醒时由 doctor process 报出。
+                issues = docmodel.process_check(contract)
+                issues += process_doctor.handoff_boundary_issues(contract)
+                # 0143：活动任务证据入库阈值（原始日志/运行产物不大量流入 contract）。
+                issues += process_doctor.evidence_threshold_issues(contract)
+        except Exception as exc:  # noqa: BLE001 - CLI 边界统一转错误输出
+            print(f"doctor {scope}: ERROR {exc}", file=sys.stderr)
+            return 1
         if args.json:
             _print_json({"scope": scope, "ok": not issues, "issues": issues})
         elif issues:
@@ -1164,10 +1214,23 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         return 0 if not issues else 1
     if args.global_scope:
         # MFP-0115：全局 agents/CLAUDE 与工具版本漂移必须显式 warning，
-        # 不得静默 OK。
-        return _print_doctor(
-            doctor_global(), args.json, template_drift_warnings()
-        )
+        # 不得静默 OK。T107/0145：全局模板 template_version 头与工具版本
+        # 一致性检查（旧模板缺头/版本落后 → warning，附可复核清单）。
+        report = global_template_version_report()
+        errors = doctor_global()
+        warnings = template_drift_warnings() + report["warnings"]
+        if args.json:
+            _print_json(
+                {
+                    "ok": not errors,
+                    "errors": errors,
+                    "warnings": warnings,
+                    "template_versions": report["templates"],
+                    "template_version_stale": report["stale"],
+                }
+            )
+            return 0 if not errors else 1
+        return _print_doctor(errors, False, warnings)
     path = Path(args.path).expanduser().resolve()
     root = find_workspace_root(path)
     if root is None:
@@ -1175,11 +1238,13 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             root = path
         else:
             raise WorkspaceError("未找到工作区或项目安装", 2)
-    return _print_doctor(
-        doctor(root),
-        args.json,
-        doctor_warnings(root) + template_drift_warnings(),
-    )
+    warnings = doctor_warnings(root) + template_drift_warnings()
+    try:
+        # 0143：项目 doctor 以 warning 提示活动任务证据阈值；doctor process 为硬报错。
+        warnings += process_doctor.evidence_threshold_issues(resolve_contract(root))
+    except WorkspaceError:
+        pass
+    return _print_doctor(doctor(root), args.json, warnings)
 
 
 def _cmd_dev_clone(args: argparse.Namespace) -> int:
@@ -1266,9 +1331,9 @@ def _cmd_improve_list(args: argparse.Namespace) -> int:
         print(
             "{id} {status} {priority} {classification} {title}".format(
                 id=item.get("id"),
-                status=item.get("status"),
-                priority=item.get("priority"),
-                classification=item.get("classification"),
+                status=item.get("status") or "-",
+                priority=item.get("priority") or "-",
+                classification=item.get("classification") or "-",
                 title=item.get("title"),
             )
         )
@@ -1295,13 +1360,16 @@ def _cmd_improve_validate(args: argparse.Namespace) -> int:
     if getattr(args, "contract", False):
         scope = "contract"
     path = find_improvement(args.project_dir, args.mfp_id, scope=scope)
-    project_id, _, _ = project_identity(args.project_dir)
+    project_id, _, project_path = project_identity(args.project_dir)
     kind = namespace_kind(args.project_dir)
+    # MFP-0009 分层 validate：inbox 传输快照做完整校验；契约/提案层只校验契约字段。
+    inbox_root = improve.inbox_dir(project_id).resolve()
+    level = "full" if path.resolve().is_relative_to(inbox_root) else "contract"
     errors = validate_improvement(
-        _load_mfp(path), project_id=project_id, project_kind=kind
+        _load_mfp(path), project_id=project_id, project_kind=kind, level=level
     )
     if args.json:
-        _print_json({"ok": not errors, "errors": errors})
+        _print_json({"ok": not errors, "errors": errors, "level": level})
     elif errors:
         print("MFP validate: FAIL")
         for error in errors:
@@ -1399,13 +1467,18 @@ def _cmd_dev_improve_list(args: argparse.Namespace) -> int:
             print("  (empty)")
             continue
         for item in items:
+            layout = str(item.get("_layout") or "")
+            marker = f" [{layout}]" if layout else ""
             print(
-                "  {id} {status} {title}".format(
+                "  {id} {status} {title}{marker}".format(
                     id=item.get("id"),
-                    status=item.get("status"),
+                    status=item.get("status") or "-",
                     title=item.get("title"),
+                    marker=marker,
                 )
             )
+            if layout == "shard":
+                print("    warning: shard 未归类；运行 mf dev improve migrate-shards")
     return 0
 
 
@@ -1441,10 +1514,19 @@ def _cmd_dev_improve_archive(args: argparse.Namespace) -> int:
         actor_role=_effective_role(args)[0],
         contract=contract,
     )
+    if getattr(args, "json", False):
+        _print_json(result)
+        return 0
     print(f"MFP: {result['mfp']}")
     print(f"archive: {result['archive']}")
     print(f"index: {result['index']}")
     print(f"decision: {result.get('decision')}")
+    # N1：CLI 用户可发现未归类的 inbox shard 副本（API 已有该报告）。
+    for warning in result.get("inbox_shard_warnings") or []:
+        print(
+            "警告: inbox shard 未归类副本（请用 mf dev improve migrate-shards 迁移）: "
+            f"{warning}"
+        )
     return 0
 
 
@@ -1469,10 +1551,82 @@ def _cmd_dev_improve_reconcile(args: argparse.Namespace) -> int:
         f"reconcile: source={data['source']} apply={str(data['apply']).lower()} "
         f"duplicates={len(data['duplicates'])} "
         f"missing_lifecycle={len(data['missing_lifecycle'])} "
+        f"inbox_shards={len(data.get('inbox_shards') or [])} "
+        f"archive_legacy={len(data.get('archive_legacy') or [])} "
+        f"dangling_refs={len(data.get('dangling_refs') or [])} "
         f"index_drift={len(data['index_drift'])} conflicts={len(data['conflicts'])}"
     )
+    for item in data.get("inbox_shards") or []:
+        print(f"  shard {item.get('id')} {item.get('path')} -> {item.get('target')}")
     for item in data["actions"]:
         print(f"  {item.get('status')} {item.get('action')} {item.get('id')} {item.get('path')}")
+    for item in data["conflicts"]:
+        print(f"  CONFLICT {item.get('path') or item.get('id')}: {item.get('error')}")
+    if not data["apply"]:
+        print("说明: 默认 dry-run；--apply 需 maintainer + --authorized-by 与 --reason")
+    return 0 if not data["conflicts"] else 1
+
+
+def _cmd_dev_improve_migrate_inbox(args: argparse.Namespace) -> int:
+    """全局 inbox 历史平铺 shard → ``<project_id>/`` 迁移（MFP-0147）。"""
+    contract = None
+    try:
+        contract = resolve_contract(Path(args.project_dir).expanduser().resolve())
+    except WorkspaceError:
+        contract = None
+    data = improve.migrate_inbox(
+        apply=args.apply,
+        authorized_by=getattr(args, "authorized_by", None),
+        reason=getattr(args, "reason", None),
+        actor_role=_effective_role(args)[0],
+        contract=contract,
+    )
+    if args.json:
+        _print_json(data)
+        return 0 if not data["conflicts"] else 1
+    print(
+        f"migrate-inbox: inbox={data['inbox']} apply={str(data['apply']).lower()} "
+        f"moves={len(data['moves'])} conflicts={len(data['conflicts'])}"
+    )
+    for item in data["moves"]:
+        print(
+            f"  {item.get('status')} {item.get('id')} {item.get('path')} "
+            f"-> {item.get('target') or '-'}"
+        )
+    for item in data["conflicts"]:
+        print(f"  CONFLICT {item.get('path') or item.get('id')}: {item.get('error')}")
+    if not data["apply"]:
+        print("说明: 默认 dry-run；--apply 需 maintainer + --authorized-by 与 --reason")
+    return 0 if not data["conflicts"] else 1
+
+
+def _cmd_dev_improve_migrate_shards(args: argparse.Namespace) -> int:
+    """源码 inbox shard → 扁平迁移（MFP-0147；默认 dry-run）。"""
+    contract = None
+    try:
+        contract = resolve_contract(Path(args.project_dir).expanduser().resolve())
+    except WorkspaceError:
+        contract = None
+    data = migrate_source_inbox_shards(
+        source=args.source,
+        apply=args.apply,
+        authorized_by=getattr(args, "authorized_by", None),
+        reason=getattr(args, "reason", None),
+        actor_role=_effective_role(args)[0],
+        contract=contract,
+    )
+    if args.json:
+        _print_json(data)
+        return 0 if not data["conflicts"] else 1
+    print(
+        f"migrate-shards: inbox={data['inbox']} apply={str(data['apply']).lower()} "
+        f"moves={len(data['moves'])} conflicts={len(data['conflicts'])}"
+    )
+    for item in data["moves"]:
+        print(
+            f"  {item.get('status')} {item.get('action')} {item.get('id')} "
+            f"{item.get('path')} -> {item.get('target') or '-'}"
+        )
     for item in data["conflicts"]:
         print(f"  CONFLICT {item.get('path') or item.get('id')}: {item.get('error')}")
     if not data["apply"]:
@@ -1734,6 +1888,40 @@ def _cmd_task_start(args: argparse.Namespace) -> int:
     _ensure_worker_scope(args, current)
     data = start_task(args.project_dir, args.task_id, owner=args.owner)
     print(f"{data['id']} -> {data['status']} (next={data['next_owner']})")
+    return 0
+
+
+def _cmd_task_rebase_paths(args: argparse.Namespace) -> int:
+    """0146/A3：受控重写任务卡路径字段（默认 dry-run；apply 需用户授权）。"""
+    role, _ = _effective_role(args)
+    result = rebase_task_paths(
+        args.project_dir,
+        from_ref=args.from_ref,
+        to_ref=args.to_ref,
+        apply=bool(getattr(args, "apply", False)),
+        authorized_by=getattr(args, "authorized_by", None),
+        reason=getattr(args, "reason", None),
+        task_id=getattr(args, "task", None),
+        actor_role=role,
+    )
+    if args.json:
+        _print_json(result)
+        return 0
+    mode = "apply" if result["apply"] else "dry-run"
+    print(f"mf task rebase-paths: {mode} from={result['from']} to={result['to']}")
+    print(f"目标解析: {result['target_path']}")
+    if not result["changes"]:
+        print("没有匹配的路径字段，未改动")
+        return 0
+    for change in result["changes"]:
+        print(
+            f"  {change['task']} {change['field']}: {change['from']} -> {change['to']}"
+        )
+    print(f"文件: {len(result['files'])}")
+    if not result["apply"]:
+        print(
+            "dry-run 未写入；确认后加 --apply --authorized-by <用户> --reason <原因>"
+        )
     return 0
 
 
@@ -2809,41 +2997,92 @@ def _cmd_bug_fix(args: argparse.Namespace) -> int:
     return 0
 
 
-def _bug_session(args: argparse.Namespace) -> tuple[str | None, str | None]:
-    """R7：bug 会话合法来源：--viewer-session > 宿主 env > 锚点兜底。
+def _bug_session(
+    args: argparse.Namespace,
+    *,
+    contract: Path | None = None,
+    require_known: bool = False,
+) -> tuple[str | None, str | None]:
+    """0148：bug viewer 会话合法来源：--viewer-session > 宿主 env > 锚点兜底。
 
-    不得通过 env -u/env -i 静默移除会话标识；缺失时由 bug.py fail-closed。
+    显式 ``--viewer-session`` 必须是真实任务会话（任务 lease/heartbeat/
+    implemented/reviewed session 或 ledger 记录），防止伪造字符串绕过
+    fix_session 同一会话校验；缺失时由 bug.py fail-closed。
+
+    ``require_known=True`` 时 host env/锚点会话同样要求已记录（verification
+    viewer 场景），未记录会话 fail-closed，避免修复者伪造不同会话自验/自关。
+    契约中尚无可比较的会话记录（legacy/直接 CLI）时保留纯解析兼容。
     """
     explicit = str(getattr(args, "viewer_session", None) or "").strip()
     if explicit:
+        if contract is not None and not bug.known_session(contract, explicit):
+            raise bug.BugError(
+                f"--viewer-session {explicit} 未在任务 heartbeat/ledger 中记录"
+                "（fail-closed）：请使用当前任务会话，或先运行 "
+                "mf task heartbeat <task> 记录会话",
+                3,
+            )
         return explicit, "explicit"
     session = str(os.environ.get("CLAUDE_CODE_SESSION_ID") or "").strip()
     if session:
+        if (
+            require_known
+            and contract is not None
+            and not bug.known_session(contract, session)
+            and bug.has_recorded_sessions(contract)
+        ):
+            raise bug.BugError(
+                f"宿主会话 {session} 未在任务 heartbeat/ledger 中记录"
+                "（fail-closed）：先运行 mf task heartbeat <task> 记录当前会话，"
+                "或显式 --viewer-session 指向已记录会话",
+                3,
+            )
         return session, "host"
     anchor = roles.read_anchor(Path.cwd())
     if isinstance(anchor, dict):
         value = str(anchor.get("session_id") or "").strip()
         if value:
+            if (
+                require_known
+                and contract is not None
+                and not bug.known_session(contract, value)
+                and bug.has_recorded_sessions(contract)
+            ):
+                raise bug.BugError(
+                    f"锚点会话 {value} 未在任务 heartbeat/ledger 中记录"
+                    "（fail-closed）：先运行 mf task heartbeat <task> 记录当前会话，"
+                    "或显式 --viewer-session 指向已记录会话",
+                    3,
+                )
             return value, "anchor"
     return None, None
 
 
 def _cmd_bug_verify(args: argparse.Namespace) -> int:
     role, _root, delivery = _worker_task_scope(args)
-    session, session_source = _bug_session(args)
+    data = bug.show_bug(args.project_dir, args.bug_id)
+    verification_flow = str(data.get("flow") or "external") == "verification"
+    session, session_source = _bug_session(
+        args,
+        contract=resolve_contract(args.project_dir),
+        require_known=verification_flow and role == "worker",
+    )
     by = args.by or (session if role == "worker" else None)
     if role == "worker" and not by:
         raise bug.BugError(
             "worker 验证必须提供 --by 或宿主会话标识（不得用子项目名代替身份）", 3
         )
+    # 0148：显式 --viewer-session 不得因角色（如 contract 内的 manager 锚点）
+    # 被静默忽略；host/锚点默认仍只用于 worker 会话。
+    viewer_ok = role == "worker" or session_source == "explicit"
     data = bug.verify_bug(
         args.project_dir,
         args.bug_id,
         by=str(by or ""),
         evidence=args.evidence or [],
         subproject=delivery if role == "worker" else getattr(args, "subproject", None),
-        viewer_session=session if role == "worker" else None,
-        viewer_session_source=session_source if role == "worker" else None,
+        viewer_session=session if viewer_ok else None,
+        viewer_session_source=session_source if viewer_ok else None,
     )
     print(
         f"{data['id']} -> {data['status']} (verified_by={data.get('verified_by')})"
@@ -2865,8 +3104,13 @@ def _cmd_bug_escalate(args: argparse.Namespace) -> int:
 
 def _cmd_bug_close(args: argparse.Namespace) -> int:
     role, _root, delivery = _worker_task_scope(args)
-    session, session_source = _bug_session(args)
     data = bug.show_bug(args.project_dir, args.bug_id)
+    verification_flow = str(data.get("flow") or "external") == "verification"
+    session, session_source = _bug_session(
+        args,
+        contract=resolve_contract(args.project_dir),
+        require_known=verification_flow and role == "worker",
+    )
     by = args.by
     if role == "worker":
         if data.get("flow") != "verification":
@@ -2876,6 +3120,8 @@ def _cmd_bug_close(args: argparse.Namespace) -> int:
             raise bug.BugError(
                 "worker 关闭 verification BUG 必须提供 --by 或宿主会话标识", 3
             )
+    # 0148：显式 --viewer-session 对所有角色生效，不得被静默忽略。
+    viewer_ok = role == "worker" or session_source == "explicit"
     if data.get("flow") == "verification":
         closed = bug.close_bug(
             args.project_dir,
@@ -2885,8 +3131,8 @@ def _cmd_bug_close(args: argparse.Namespace) -> int:
             by=by,
             evidence=args.evidence or [],
             subproject=delivery if role == "worker" else args.subproject,
-            viewer_session=session if role == "worker" else None,
-            viewer_session_source=session_source if role == "worker" else None,
+            viewer_session=session if viewer_ok else None,
+            viewer_session_source=session_source if viewer_ok else None,
         )
     else:
         if role == "worker":
@@ -3407,6 +3653,39 @@ def _cmd_archive_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_archive_move(args: argparse.Namespace) -> int:
+    """0036：archive move 默认 dry-run；apply 需真实用户授权 + ledger。"""
+    role, _root = _effective_role(args)
+    data = archive_move(
+        args.project_dir,
+        args.roadmap_id,
+        source=args.source,
+        target=args.target,
+        apply=bool(getattr(args, "apply", False)),
+        authorized_by=getattr(args, "authorized_by", None),
+        reason=getattr(args, "reason", None),
+        actor_role=role,
+    )
+    if args.json:
+        _print_json(data)
+        return 0
+    where = f"archive/{data['roadmap']}"
+    if data["apply"]:
+        print(f"已迁移: {where}/{data['source']} -> {where}/{data['target']}")
+        print(
+            f"digest: {data['digest_after']['sha256']}（原文未改写）；"
+            "ledger archive.move.applied"
+        )
+    else:
+        print(f"dry-run: {where}/{data['source']} -> {where}/{data['target']}")
+        print(f"digest: {data['digest']['sha256']}；未写入（默认 dry-run）")
+        print(
+            "说明: 确认后加 --apply --authorized-by <用户> --reason <原因>"
+            "（AI 不得自授权）；ledger archive.move.dry_run"
+        )
+    return 0
+
+
 
 def _cmd_hook_pretool(args: argparse.Namespace) -> int:
     return guard.run_hook()
@@ -3460,7 +3739,10 @@ def _cmd_improve_triage(args: argparse.Namespace) -> int:
         target=args.target,
         actor_role=_effective_role(args)[0],
     )
-    print(f"{data['id']} -> {data['status']} (next_step={data.get('triage', {}).get('next_step') or '-'})")
+    print(
+        f"{data['id']} triage={data.get('triage', {}).get('decision')} "
+        f"(next_step={data.get('triage', {}).get('next_step') or '-'})"
+    )
     return 0
 
 
@@ -4016,8 +4298,13 @@ def _cmd_skill_validate(args: argparse.Namespace) -> int:
 
 
 def _cmd_docs_check(args: argparse.Namespace) -> int:
-    contract = resolve_contract(args.project_dir)
-    issues = docmodel.check(contract, roadmap=args.roadmap)
+    # MFP-0137：只读诊断段不得向用户抛 traceback；异常转明确错误与退出码。
+    try:
+        contract = resolve_contract(args.project_dir)
+        issues = docmodel.check(contract, roadmap=args.roadmap)
+    except Exception as exc:  # noqa: BLE001 - CLI 边界统一转错误输出
+        print(f"文档模型检查: ERROR {exc}", file=sys.stderr)
+        return 1
     if args.json:
         _print_json({"ok": not issues, "issues": issues})
     else:
@@ -4344,6 +4631,47 @@ def build_parser() -> argparse.ArgumentParser:
     task_withdraw.add_argument("--reason", required=True)
     task_withdraw.add_argument("--owner", help="提交者身份；也可设置 MF_WORKER_ID")
     task_withdraw.set_defaults(func=_cmd_task_withdraw)
+
+    task_rebase = task_sub.add_parser(
+        "rebase-paths",
+        help="受控重写任务卡 project_dir/allowed_paths_base（0146；默认 dry-run）",
+        description=(
+            "只重写任务卡 project_dir/allowed_paths_base，不改 acceptance/证据原文；"
+            "默认 dry-run，apply 需真实用户 --authorized-by 与 --reason 并写 ledger。"
+        ),
+        epilog=(
+            "示例: mf task rebase-paths --from /old/pc/frontend "
+            "--to workspace:frontend --dry-run；"
+            "确认后 --apply --authorized-by <用户> --reason <原因>"
+        ),
+    )
+    task_rebase.add_argument("--project-dir", default=".")
+    task_rebase.add_argument(
+        "--from", dest="from_ref", required=True, help="旧路径/旧引用前缀"
+    )
+    task_rebase.add_argument(
+        "--to", dest="to_ref", required=True, help="新路径或 workspace:<子项目 id> 引用"
+    )
+    rebase_mode = task_rebase.add_mutually_exclusive_group()
+    rebase_mode.add_argument(
+        "--dry-run", dest="apply", action="store_false", help="只预览（默认）"
+    )
+    rebase_mode.add_argument(
+        "--apply",
+        dest="apply",
+        action="store_true",
+        help="执行改写（需 --authorized-by 真实用户确认与 --reason）",
+    )
+    task_rebase.add_argument(
+        "--authorized-by",
+        help="apply 的真实用户确认（不得为角色/AI/系统身份）",
+    )
+    task_rebase.add_argument("--reason", help="apply 理由（写入 ledger）")
+    task_rebase.add_argument(
+        "--task", help="只处理指定任务 ID（默认扫描全部任务卡）"
+    )
+    task_rebase.add_argument("--json", action="store_true")
+    task_rebase.set_defaults(func=_cmd_task_rebase_paths, apply=False)
 
     task_review = task_sub.add_parser("review", help="评审编排（自动 review dispatch）")
     task_review_sub = task_review.add_subparsers(dest="action", required=True)
@@ -4984,6 +5312,30 @@ def build_parser() -> argparse.ArgumentParser:
     archive_export.add_argument("--actor", help="默认从当前目录/MF_ROLE 推导")
     archive_export.add_argument("--json", action="store_true")
     archive_export.set_defaults(func=_cmd_archive_export)
+    archive_move_p = archive_sub.add_parser(
+        "move",
+        help="按用户授权迁移归档内文件/目录（默认 dry-run；apply 需批准）",
+    )
+    archive_move_p.add_argument("roadmap_id")
+    archive_move_p.add_argument(
+        "--source", required=True, help="相对 archive/<roadmap>/ 的来源文件/目录"
+    )
+    archive_move_p.add_argument(
+        "--to", dest="target", required=True, help="相对 archive/<roadmap>/ 的目标路径"
+    )
+    archive_move_p.add_argument("--project-dir", default=".")
+    archive_move_p.add_argument(
+        "--apply",
+        action="store_true",
+        help="执行迁移；需 --authorized-by + --reason（AI 不得自授权）",
+    )
+    archive_move_p.add_argument(
+        "--authorized-by",
+        help="真实用户授权人（--apply 必填；不得为角色/AI/系统身份）",
+    )
+    archive_move_p.add_argument("--reason", help="迁移原因（--apply 必填；写 ledger）")
+    archive_move_p.add_argument("--json", action="store_true")
+    archive_move_p.set_defaults(func=_cmd_archive_move)
 
     log_p = sub.add_parser("log", help="查看 ledger 审计日志")
     log_p.add_argument("--project-dir", default=".")
@@ -5304,7 +5656,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     di_list = dev_improve_sub.add_parser("list")
     di_list.add_argument("--source")
-    di_list.add_argument("--scope", choices=["open", "closed", "records"], default="open")
+    di_list.add_argument(
+        "--scope", choices=["inbox", "open", "closed", "records"], default="open"
+    )
     di_list.add_argument("--json", action="store_true")
     di_list.set_defaults(func=_cmd_dev_improve_list)
 
@@ -5322,6 +5676,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     di_archive.add_argument("ref", help="<project>/<MFP> 或唯一的 MFP id")
     di_archive.add_argument("--source")
+    di_archive.add_argument("--project-dir", default=".")
+    di_archive.add_argument("--json", action="store_true")
     di_archive.set_defaults(func=_cmd_dev_improve_archive)
 
     di_reconcile = dev_improve_sub.add_parser(
@@ -5336,6 +5692,33 @@ def build_parser() -> argparse.ArgumentParser:
     di_reconcile.add_argument("--project-dir", default=".")
     di_reconcile.add_argument("--json", action="store_true")
     di_reconcile.set_defaults(func=_cmd_dev_improve_reconcile)
+
+    di_migrate = dev_improve_sub.add_parser(
+        "migrate-inbox",
+        help="全局 inbox 历史平铺 shard → <project_id>/ 迁移（默认 dry-run；MFP-0147）",
+    )
+    di_migrate.add_argument(
+        "--apply", action="store_true", help="执行迁移；需 maintainer + --authorized-by + --reason"
+    )
+    di_migrate.add_argument("--authorized-by", help="用户授权人（--apply 必填）")
+    di_migrate.add_argument("--reason", help="--apply 原因（写 ledger）")
+    di_migrate.add_argument("--project-dir", default=".")
+    di_migrate.add_argument("--json", action="store_true")
+    di_migrate.set_defaults(func=_cmd_dev_improve_migrate_inbox)
+
+    di_migrate_shards = dev_improve_sub.add_parser(
+        "migrate-shards",
+        help="源码 inbox shard 子目录 → 扁平迁移（默认 dry-run；MFP-0147）",
+    )
+    di_migrate_shards.add_argument(
+        "--apply", action="store_true", help="执行迁移；需 maintainer + --authorized-by + --reason"
+    )
+    di_migrate_shards.add_argument("--authorized-by", help="用户授权人（--apply 必填）")
+    di_migrate_shards.add_argument("--reason", help="--apply 原因（写 ledger）")
+    di_migrate_shards.add_argument("--source", help="meta-flow 源码目录")
+    di_migrate_shards.add_argument("--project-dir", default=".")
+    di_migrate_shards.add_argument("--json", action="store_true")
+    di_migrate_shards.set_defaults(func=_cmd_dev_improve_migrate_shards)
 
     di_index = dev_improve_sub.add_parser("index", help="查看归档索引 improvements/archive/index.json")
     di_index.add_argument("--source")

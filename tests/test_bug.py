@@ -184,14 +184,29 @@ def test_fix_session_present_viewer_session_missing_fail_closed(bug_env):
     assert verified_event["viewer_session_source"] == "explicit"
 
 
+def _record_task_session(contract, session: str) -> None:
+    """0148：在 contract 记录真实任务会话（heartbeat/ledger 合法来源）。"""
+    task_dir = contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / "T001"
+    task_dir.mkdir(parents=True, exist_ok=True)
+    (task_dir / "TASK.yaml").write_text(
+        "id: R1-P1-T001\nstatus: in_progress\ndelivery: frontend\n",
+        encoding="utf-8",
+    )
+    (task_dir / "heartbeat.json").write_text(
+        json.dumps({"task": "R1-P1-T001", "session_id": session}),
+        encoding="utf-8",
+    )
+
+
 def test_cli_bug_viewer_session_channels(bug_env, monkeypatch):
-    """R7：--viewer-session 与锚点兜底是合法通道；env 缺失时由 bug.py 拒绝。"""
+    """R7/0148：--viewer-session 与锚点兜底是合法通道；env 缺失时由 bug.py 拒绝。"""
     import argparse
 
     from meta_flow import cli as cli_module
 
-    root, _contract = bug_env
+    root, contract = bug_env
     item = _fixed_bug(root)
+    _record_task_session(contract, "viewer-session")
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
     monkeypatch.setattr(
         cli_module,
@@ -230,6 +245,178 @@ def test_cli_bug_viewer_session_channels(bug_env, monkeypatch):
         lambda *args, **kwargs: {"session_id": "anchor-session"},
     )
     assert cli_module._bug_session(anchor_args) == ("anchor-session", "anchor")
+
+
+def test_cli_bug_viewer_session_must_be_recorded(bug_env, monkeypatch):
+    """0148：伪造/未记录的 --viewer-session fail-closed；显式通道不受角色静默忽略。"""
+    import argparse
+
+    from meta_flow import cli as cli_module
+
+    root, _contract = bug_env
+    item = _fixed_bug(root)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    monkeypatch.setattr(
+        cli_module,
+        "_worker_task_scope",
+        lambda args: ("worker", root, "frontend"),
+    )
+    forged = argparse.Namespace(
+        project_dir=str(root),
+        bug_id=item["id"],
+        by="reviewer",
+        viewer_session="forged-session",
+        evidence=None,
+        subproject=None,
+    )
+    with pytest.raises(bug.BugError, match="heartbeat/ledger"):
+        cli_module._cmd_bug_verify(forged)
+
+
+def test_cli_bug_host_session_must_be_recorded(bug_env, monkeypatch):
+    """返工 R2：host env 会话未记录 → verify/close fail-closed；记录后通过。"""
+    import argparse
+
+    from meta_flow import cli as cli_module
+
+    root, contract = bug_env
+    item = _fixed_bug(root)
+    # 有会话记录的契约才启用 host/anchor 真实性校验（无记录时 legacy 兼容）。
+    _record_task_session(contract, "baseline-task-session")
+    monkeypatch.setattr(
+        cli_module,
+        "_worker_task_scope",
+        lambda args: ("worker", root, "frontend"),
+    )
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "forged-host-session")
+    verify_args = argparse.Namespace(
+        project_dir=str(root),
+        bug_id=item["id"],
+        by="reviewer",
+        viewer_session=None,
+        evidence=None,
+        subproject=None,
+    )
+    with pytest.raises(bug.BugError, match="heartbeat/ledger"):
+        cli_module._cmd_bug_verify(verify_args)
+
+    close_args = argparse.Namespace(
+        project_dir=str(root),
+        bug_id=item["id"],
+        verification="pytest -q tests/test_x.py",
+        resolution="复验通过",
+        confirmed_by=None,
+        note=None,
+        by="reviewer",
+        viewer_session=None,
+        evidence=None,
+        subproject=None,
+    )
+    with pytest.raises(bug.BugError, match="heartbeat/ledger"):
+        cli_module._cmd_bug_close(close_args)
+
+    # 记录 host 会话后可复验/关闭（viewer_session_source=host）。
+    _record_task_session(contract, "forged-host-session")
+    assert cli_module._cmd_bug_verify(verify_args) == 0
+    assert cli_module._cmd_bug_close(close_args) == 0
+
+
+def test_cli_bug_anchor_session_must_be_recorded(bug_env, monkeypatch):
+    """返工 R2：锚点会话未记录 → verify/close fail-closed；记录后通过。"""
+    import argparse
+
+    from meta_flow import cli as cli_module
+
+    root, contract = bug_env
+    item = _fixed_bug(root)
+    # 有会话记录的契约才启用 host/anchor 真实性校验（无记录时 legacy 兼容）。
+    _record_task_session(contract, "baseline-task-session")
+    monkeypatch.setattr(
+        cli_module,
+        "_worker_task_scope",
+        lambda args: ("worker", root, "frontend"),
+    )
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    monkeypatch.setattr(
+        cli_module.roles,
+        "read_anchor",
+        lambda *args, **kwargs: {"session_id": "forged-anchor-session"},
+    )
+    verify_args = argparse.Namespace(
+        project_dir=str(root),
+        bug_id=item["id"],
+        by="reviewer",
+        viewer_session=None,
+        evidence=None,
+        subproject=None,
+    )
+    with pytest.raises(bug.BugError, match="heartbeat/ledger"):
+        cli_module._cmd_bug_verify(verify_args)
+
+    close_args = argparse.Namespace(
+        project_dir=str(root),
+        bug_id=item["id"],
+        verification="pytest -q tests/test_x.py",
+        resolution="复验通过",
+        confirmed_by=None,
+        note=None,
+        by="reviewer",
+        viewer_session=None,
+        evidence=None,
+        subproject=None,
+    )
+    with pytest.raises(bug.BugError, match="heartbeat/ledger"):
+        cli_module._cmd_bug_close(close_args)
+
+    _record_task_session(contract, "forged-anchor-session")
+    assert cli_module._cmd_bug_verify(verify_args) == 0
+    assert cli_module._cmd_bug_close(close_args) == 0
+
+
+def test_verification_bug_fix_owner_session_allows_viewer_close(bug_env):
+    """A4/0138+0148：0031/0032/0033 形态（fix_session 非空）可被非修复者复验关闭。"""
+    root, contract = bug_env
+    item = _fixed_bug(root, fix_session="fixer-session")
+    _record_task_session(contract, "viewer-session")
+    verified = bug.verify_bug(
+        root, item["id"], by="worker", viewer_session="viewer-session"
+    )
+    assert verified["status"] == "verified"
+    assert verified["verify_session"] == "viewer-session"
+    closed = bug.close_bug(
+        root,
+        item["id"],
+        verification="pytest -q tests/test_x.py",
+        by="worker",
+        viewer_session="viewer-session",
+    )
+    assert closed["status"] == "closed"
+    assert closed["closure_type"] == "viewer"
+    assert closed["fix_owner"] == "worker"
+    assert closed["fix_session"] == "fixer-session"
+    assert closed["close_session"] == "viewer-session"
+
+
+def test_mark_fixed_writes_fix_owner_and_session(bug_env):
+    """A4/0138：mark_fixed 写 fix_owner/fix_session 并记 ledger（fix 任务验收路径）。"""
+    root, contract = bug_env
+    item = _verification_bug(root)
+    fixed = bug.mark_fixed(
+        contract,
+        item["id"],
+        "R1-P1-T001",
+        fix_owner="worker",
+        fix_session="fix-session",
+    )
+    assert fixed is not None
+    assert fixed["status"] == "fixed"
+    assert fixed["fix_task"] == "R1-P1-T001"
+    assert fixed["fix_owner"] == "worker"
+    assert fixed["fix_session"] == "fix-session"
+    events = _events(contract)
+    fixed_event = [event for event in events if event.get("event") == "bug.fixed"][-1]
+    assert fixed_event["fix_owner"] == "worker"
+    assert fixed_event["fix_session"] == "fix-session"
 
 
 def test_external_flow_still_requires_user_confirmation(bug_env):

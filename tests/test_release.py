@@ -1939,3 +1939,315 @@ def test_release_docs_cover_production_version_sources():
     for text in (upgrade, readme):
         assert "branch_override" not in text
 
+
+def _write_plain_task(
+    contract,
+    *,
+    task_id,
+    status,
+    kind="implement",
+    release_version=None,
+    owner="worker",
+    executor="worker",
+    pipeline=None,
+):
+    bundle = contract / "roadmap" / "R2" / "phases" / "P3" / "tasks" / f"T{task_id[-3:]}"
+    bundle.mkdir(parents=True, exist_ok=True)
+    data = {
+        "id": task_id,
+        "title": f"任务 {task_id}",
+        "kind": kind,
+        "status": status,
+        "roadmap": "R2",
+        "phase": "P3",
+        "delivery": "meta-flow",
+        "owner_role": owner,
+        "executor_role": executor,
+        "next_owner": "worker",
+        "acceptance": [{"id": "A1", "method": "artifact", "expect": "完成"}],
+    }
+    if release_version:
+        data["release_version"] = release_version
+    if pipeline is not None:
+        data["pipeline"] = pipeline
+    (bundle / "TASK.yaml").write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    return task_id
+
+
+def _pipeline_release_pipeline(
+    *,
+    stage="S3",
+    stage_status="in_progress",
+    s2_status="passed",
+    s2_verdict="PASS",
+    disabled=False,
+):
+    stages = [
+        {
+            "id": "S1",
+            "kind": "prepare",
+            "status": "passed",
+            "allowed_paths": ["pyproject.toml"],
+            "inherit_task_paths": True,
+            "verdict": None,
+        },
+        {
+            "id": "S2",
+            "kind": "review",
+            "status": s2_status,
+            "allowed_paths": [],
+            "inherit_task_paths": False,
+            "verdict": s2_verdict,
+        },
+        {
+            "id": "S3",
+            "kind": "publish",
+            "status": stage_status,
+            "allowed_paths": ["pyproject.toml"],
+            "inherit_task_paths": True,
+            "verdict": None,
+            "lease": (
+                {"session_id": "maintainer-session"}
+                if stage_status == "in_progress"
+                else None
+            ),
+        },
+        {
+            "id": "S4",
+            "kind": "smoke",
+            "status": "planned",
+            "allowed_paths": ["pyproject.toml"],
+            "inherit_task_paths": True,
+            "verdict": None,
+        },
+        {
+            "id": "S5",
+            "kind": "final-review",
+            "status": "planned",
+            "allowed_paths": [],
+            "inherit_task_paths": False,
+            "verdict": None,
+        },
+    ]
+    pipeline = {
+        "template": "release",
+        "current_stage": stage,
+        "stages": stages,
+        "rounds": [],
+    }
+    if disabled:
+        pipeline["disabled"] = True
+    return pipeline
+
+
+def _write_pipeline_release_task(
+    contract, *, status="in_progress", pipeline=None, task_id="R2-P3-T900"
+):
+    return _write_plain_task(
+        contract,
+        task_id=task_id,
+        status=status,
+        kind="document",
+        release_version="1.2.0",
+        pipeline=pipeline or _pipeline_release_pipeline(),
+    )
+
+
+def test_release_pipeline_s3_publish_allows_freeze(env):
+    """A1/0140：pipeline:release S3 publish in_progress + S2 PASS 可 freeze。"""
+    root, contract = env
+    _setup_r2(root, contract)
+    _write_pipeline_release_task(contract)
+    result = verify.release_freeze(root, version="1.2.0", task="R2-P3-T900")
+    assert result["release_task"] == "R2-P3-T900"
+    manifest = yaml.safe_load(
+        (contract / "release" / "RELEASE-1.2.0.yaml").read_text(encoding="utf-8")
+    )
+    assert manifest["release_task"] == "R2-P3-T900"
+    ledger = (contract / "state" / "ledger.ndjson").read_text(encoding="utf-8")
+    assert '"release_task": "R2-P3-T900"' in ledger
+
+
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        _pipeline_release_pipeline(stage="S1", stage_status="in_progress"),
+        _pipeline_release_pipeline(stage="S4", stage_status="in_progress"),
+        _pipeline_release_pipeline(stage="S5", stage_status="in_progress"),
+        _pipeline_release_pipeline(stage="S3", stage_status="planned"),
+        _pipeline_release_pipeline(s2_status="submitted", s2_verdict=None),
+        _pipeline_release_pipeline(s2_status="passed", s2_verdict="NEEDS_REWORK"),
+        _pipeline_release_pipeline(disabled=True),
+    ],
+)
+def test_release_pipeline_wrong_windows_rejected(env, pipeline):
+    """A1/0140 负向：非 S3 publish / S2 未 PASS / disabled 回退 in_progress 拒绝。"""
+    root, contract = env
+    _setup_r2(root, contract)
+    _write_pipeline_release_task(contract, pipeline=pipeline)
+    with pytest.raises(verify.VerifyError, match="合法窗口"):
+        verify.release_freeze(root, version="1.2.0", task="R2-P3-T900")
+
+
+def test_release_pipeline_legacy_in_progress_rejected(env):
+    """A1/0140：legacy（无 pipeline）仍只认 accepted|submitted。"""
+    root, contract = env
+    _setup_r2(root, contract)
+    _write_release_task(contract, status="in_progress")
+    with pytest.raises(verify.VerifyError, match="合法窗口"):
+        verify.release_freeze(root, version="1.2.0", task="R2-P3-T900")
+
+
+def test_release_pipeline_disabled_accepted_falls_back(env):
+    """A1/U8：失败回退同卡 legacy（disabled=true）后 accepted/submitted 仍可发布。"""
+    root, contract = env
+    _setup_r2(root, contract)
+    _write_pipeline_release_task(
+        contract,
+        status="accepted",
+        pipeline=_pipeline_release_pipeline(disabled=True),
+    )
+    result = verify.release_freeze(root, version="1.2.0", task="R2-P3-T900")
+    assert result["release_task"] == "R2-P3-T900"
+
+
+def test_release_aggregate_gate_relaxes_cards(env):
+    """A3/0141：聚合门只严格发布相关卡；其他/管理 draft 卡放宽且可审计。"""
+    root, contract = env
+    _setup_r2(root, contract)
+    _write_release_task(contract, status="submitted")
+    _write_plain_task(contract, task_id="R2-P3-T901", status="draft")
+    _write_plain_task(
+        contract,
+        task_id="R2-P3-T902",
+        status="draft",
+        kind="review",
+        owner="manager",
+        executor="manager",
+    )
+    result = verify.release_freeze(root, version="1.2.0", task="R2-P3-T900")
+    manifest = yaml.safe_load(
+        (contract / "release" / "RELEASE-1.2.0.yaml").read_text(encoding="utf-8")
+    )
+    relaxed = {item["task"] for item in manifest["gate_relaxed"]}
+    assert {"R2-P3-T901", "R2-P3-T902"} <= relaxed
+    assert any("聚合门放宽" in item for item in manifest["warnings"])
+    assert result["release_task"] == "R2-P3-T900"
+    ledger = (contract / "state" / "ledger.ndjson").read_text(encoding="utf-8")
+    assert "release.gate.relaxed" in ledger
+
+
+@pytest.mark.parametrize(
+    "status", ["ready", "blocked", "in_progress", "rework", "submitted"]
+)
+def test_release_aggregate_gate_strict_for_unversioned_tasks(env, status):
+    """A3/A5 INV-6 负向：无 release_version 的同 roadmap 未完成任务保持严格。"""
+    root, contract = env
+    _setup_r2(root, contract)
+    _write_release_task(contract, status="submitted")
+    _write_plain_task(contract, task_id="R2-P3-T901", status=status)
+    with pytest.raises(verify.VerifyError, match="发布相关任务未验收"):
+        verify.release_freeze(root, version="1.2.0", task="R2-P3-T900")
+    assert not (contract / "release" / "RELEASE-1.2.0.yaml").exists()
+
+
+def test_release_aggregate_gate_relaxes_other_version_card(env):
+    """A3/A5：其他版本卡（release_version 非空且 != 目标）放宽且可审计。"""
+    root, contract = env
+    _setup_r2(root, contract)
+    _write_release_task(contract, status="submitted")
+    _write_plain_task(
+        contract,
+        task_id="R2-P3-T901",
+        status="ready",
+        kind="document",
+        release_version="1.1.0",
+    )
+    result = verify.release_freeze(root, version="1.2.0", task="R2-P3-T900")
+    manifest = yaml.safe_load(
+        (contract / "release" / "RELEASE-1.2.0.yaml").read_text(encoding="utf-8")
+    )
+    relaxed = {item["task"]: item for item in manifest["gate_relaxed"]}
+    assert relaxed["R2-P3-T901"]["reason"] == "other_version"
+    assert manifest["tasks"]["unfinished"] == []
+    assert result["release_task"] == "R2-P3-T900"
+    ledger = (contract / "state" / "ledger.ndjson").read_text(encoding="utf-8")
+    assert "release.gate.relaxed" in ledger
+
+
+def test_release_aggregate_gate_relaxes_manager_card(env):
+    """A3/A5：管理卡（MANAGER_CARD_KINDS 且 manager 执行）放宽且可审计。"""
+    root, contract = env
+    _setup_r2(root, contract)
+    _write_release_task(contract, status="submitted")
+    _write_plain_task(
+        contract,
+        task_id="R2-P3-T902",
+        status="submitted",
+        kind="verify",
+        owner="manager",
+        executor="manager",
+    )
+    verify.release_freeze(root, version="1.2.0", task="R2-P3-T900")
+    manifest = yaml.safe_load(
+        (contract / "release" / "RELEASE-1.2.0.yaml").read_text(encoding="utf-8")
+    )
+    relaxed = {item["task"]: item for item in manifest["gate_relaxed"]}
+    assert relaxed["R2-P3-T902"]["reason"] == "manager_card"
+    assert manifest["tasks"]["unfinished"] == []
+
+
+def test_release_single_card_rejects_duplicate_release_task(env):
+    """A3/0141：同版本未取消的重复发布卡拒绝；superseded 放宽并可审计。"""
+    root, contract = env
+    _setup_r2(root, contract)
+    _write_release_task(contract, status="submitted", task_id="R2-P3-T900")
+    _write_plain_task(
+        contract,
+        task_id="R2-P3-T901",
+        status="submitted",
+        kind="document",
+        release_version="1.2.0",
+    )
+    with pytest.raises(verify.VerifyError, match="发布单卡"):
+        verify.release_freeze(root, version="1.2.0", task="R2-P3-T900")
+    path = (
+        contract / "roadmap" / "R2" / "phases" / "P3" / "tasks" / "T901" / "TASK.yaml"
+    )
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data["superseded"] = True
+    path.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    result = verify.release_freeze(root, version="1.2.0", task="R2-P3-T900")
+    assert result["release_task"] == "R2-P3-T900"
+
+
+def test_release_preflight_single_release_authorization(env, tmp_path):
+    """A3/0141：一次 release scope 授权覆盖 freeze/tag/push（可审计回执）。"""
+    root, _contract, delivery = _frozen_for_preflight(env, tmp_path)
+    roles.authorize_external("release", "一次 release 授权", cwd=root, tty=True)
+    result = verify.release_preflight(
+        root, version="1.0.1", role="maintainer", source_dir=delivery
+    )
+    auth = _preflight_check(result, "external_authorization")
+    assert auth["ok"] is True, auth
+    assert auth["extra"]["scope"] == "release"
+    record = yaml.safe_load(
+        (root / ".meta-flow" / "release-preflight" / "1.0.1.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert record["authorization"]["actions"] == [
+        "freeze",
+        "tag",
+        "push",
+        "install-smoke",
+        "upgrade",
+    ]
+    assert _preflight_check(result, "push_guard")["ok"] is True, _preflight_check(
+        result, "push_guard"
+    )
+

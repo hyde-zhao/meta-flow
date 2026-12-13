@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
+from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 import yaml
 
+from meta_flow import bug, guard, roles
 from meta_flow.global_store import bootstrap
 from meta_flow.install import install_root
 from meta_flow.task import (
@@ -19,11 +24,15 @@ from meta_flow.task import (
     packet_text,
     prompt_text,
     reject_task,
+    release_task,
     rework_task,
     start_task,
     submit_task,
+    validate_task,
+    watch_task,
+    withdraw_task,
 )
-from meta_flow.workspace import workspace_init
+from meta_flow.workspace import workspace_add_project, workspace_init
 
 
 @pytest.fixture()
@@ -2230,3 +2239,1459 @@ def test_verify_target_missing_identity_fail_closed(task_env):
     )
     with pytest.raises(TaskError, match="实现者身份"):
         start_task(root, verify_id)
+
+
+def _workspace_env(tmp_path, monkeypatch, *, projects=("frontend",)):
+    """已注册子项目的 workspace（BUG-0037 只读 scope 场景）。"""
+    home = tmp_path / "global"
+    monkeypatch.setenv("META_FLOW_HOME", str(home))
+    bootstrap()
+    root = tmp_path / "demo"
+    root.mkdir()
+    install_root(root)
+    workspace_init(root, "Demo")
+    paths = {}
+    for name in projects:
+        workspace_add_project(root, name, name)
+        sub = root / name
+        subprocess.run(
+            ["git", "init", "-b", "main"], cwd=sub, check=True, capture_output=True
+        )
+        paths[name] = sub
+    return root, root / "demo-contract", paths
+
+
+def test_readonly_project_write_denied(tmp_path, monkeypatch):
+    """N2：scope.operations=read 子项目内实际写入仍拒绝（豁免 allowed_paths 判定）。"""
+    root, contract, paths = _workspace_env(tmp_path, monkeypatch)
+    frontend = paths["frontend"]
+    create_task(
+        root,
+        "只读子项目",
+        kind="document",
+        risk="low",
+        scope_mode="workspace",
+        scope_projects=["frontend"],
+        scope_operations=["read"],
+        scope_justification="workspace 只读引用 frontend",
+        actor_role="manager",
+        allowed_paths=["CLAUDE.md"],
+        acceptance=_acceptance(),
+    )
+    start_task(root, "R1-P1-T001")
+    (frontend / "src").mkdir(exist_ok=True)
+    (frontend / "src" / "app.py").write_text("write\n", encoding="utf-8")
+    _write_worker_files(contract, "R1-P1-T001")
+    with pytest.raises(TaskError, match="readonly scope"):
+        submit_task(root, "R1-P1-T001")
+
+
+def test_outside_allowed_paths_denied(task_env):
+    """N3：真实越界写仍拒绝（按 start 根比较实际变更）。"""
+    root = task_env["root"]
+    contract = task_env["contract"]
+    create_task(
+        root,
+        "越界拒绝",
+        risk="low",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    start_task(root, "R1-P1-T001")
+    (root / "outside.txt").write_text("越界\n", encoding="utf-8")
+    _write_worker_files(contract, "R1-P1-T001")
+    with pytest.raises(TaskError, match="allowed_paths"):
+        submit_task(root, "R1-P1-T001")
+
+
+def test_guard_bypass_denied(task_env, monkeypatch):
+    """N6：嵌套 shell 包装无法证明安全，guard fail-closed 拒绝。"""
+    root = task_env["root"]
+    create_task(
+        root,
+        "绕过拒绝",
+        risk="low",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    start_task(root, "R1-P1-T001")
+    monkeypatch.setenv("MF_ROLE", "worker")
+    payload = {
+        "tool_name": "Bash",
+        "cwd": str(root),
+        "tool_input": {"command": "bash -lc 'rm -rf src'"},
+    }
+    assert guard.pretool_decision(payload) is not None
+
+
+def test_cross_project_denied(tmp_path, monkeypatch):
+    """N7：跨子项目写仍拒绝。"""
+    root, _contract, paths = _workspace_env(
+        tmp_path, monkeypatch, projects=("frontend", "backend")
+    )
+    frontend = paths["frontend"]
+    create_task(
+        root,
+        "跨项目拒绝",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    start_task(frontend, "R1-P1-T001")
+    monkeypatch.setenv("MF_ROLE", "worker")
+    payload = {
+        "tool_name": "Bash",
+        "cwd": str(frontend),
+        "tool_input": {"command": "rm -rf ../backend"},
+    }
+    assert guard.pretool_decision(payload) is not None
+
+
+def test_blocked_recovery_requires_manager_release(task_env, monkeypatch):
+    """A1/0134：blocked 任务只能 manager 裁决恢复；worker 不得自开。"""
+    root, contract = task_env["root"], task_env["contract"]
+    task_id = "R1-P1-T001"
+    create_task(
+        root,
+        "阻断恢复",
+        risk="low",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    start_task(root, task_id)
+    bundle = _write_worker_files(contract, task_id)
+    (bundle / "handoff.md").write_text(
+        "# handoff\n结论: BLOCKED\n需要 manager 裁决输入/范围\n", encoding="utf-8"
+    )
+    blocked = submit_task(root, task_id)
+    assert blocked["status"] == "blocked"
+    assert blocked["lease"] is None
+
+    # Worker 不得自开：start / rework / release 全部 deny。
+    with pytest.raises(TaskError):
+        start_task(root, task_id)
+    with pytest.raises(TaskError):
+        rework_task(root, task_id)
+    with pytest.raises(TaskError, match="manager"):
+        release_task(root, task_id, reason="worker 越权恢复")
+
+    # manager 显式裁决后恢复为 ready，worker 再 start。
+    monkeypatch.setenv("MF_ROLE", "manager")
+    released = release_task(root, task_id, reason="manager 裁决：补充输入后继续")
+    assert released["status"] == "ready"
+    assert released["next_owner"] == "worker"
+    monkeypatch.setenv("MF_ROLE", "worker")
+    started = start_task(root, task_id)
+    assert started["status"] == "in_progress"
+
+
+def test_review_verdict_bold_and_rounds_not_block_accept(task_env):
+    """A2/0135：verdict 支持加粗；旧轮 NEEDS_REWORK 不阻塞当前 PASS 接受。"""
+    root, contract = task_env["root"], task_env["contract"]
+    result = create_task(
+        root,
+        "多轮加粗评审",
+        risk="high",
+        legacy_separate_review=True,
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    task_id, review_id = result["task"], result["review_task"]
+    start_task(root, task_id)
+    _write_worker_files(contract, task_id)
+    submit_task(root, task_id)
+
+    start_task(root, review_id)
+    bundle = (
+        contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / f"T{review_id[-3:]}"
+    )
+    (bundle / "review.md").write_text(
+        "# review\n\n## Round 1\nverdict: NEEDS_REWORK\n\n"
+        "历史问题已修正。\n\n## Round 2\nverdict: **PASS**\n",
+        encoding="utf-8",
+    )
+    (bundle / "review-handoff.md").write_text(
+        "# review handoff\n\n## 第 1 轮\n> 结论：NEEDS_REWORK\n\n"
+        "## 第 2 轮\n> 结论：**PASS**\n",
+        encoding="utf-8",
+    )
+    submitted = submit_task(root, review_id)
+    assert submitted["status"] == "submitted"
+    assert submitted.get("rework_decision") is None
+
+    accepted = accept_task(root, review_id, verdict="PASS")
+    assert accepted["review_verdict"] == "PASS"
+    _, target = load_task(root, task_id)
+    assert target["status"] == "submitted"
+    final = accept_task(root, task_id, verdict="PASS")
+    assert final["status"] == "accepted"
+
+
+def test_review_verdict_fallback_uses_last_conclusion(task_env):
+    """A2/0135：无显式 verdict 标记时取最后一次结论，不被旧轮干扰。"""
+    root, contract = task_env["root"], task_env["contract"]
+    result = create_task(
+        root,
+        "无标记多轮",
+        risk="high",
+        legacy_separate_review=True,
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    task_id, review_id = result["task"], result["review_task"]
+    start_task(root, task_id)
+    _write_worker_files(contract, task_id)
+    submit_task(root, task_id)
+    start_task(root, review_id)
+    bundle = (
+        contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / f"T{review_id[-3:]}"
+    )
+    (bundle / "review.md").write_text(
+        "# review\nRound 1 NEEDS_REWORK 已整改\nRound 2 PASS\n", encoding="utf-8"
+    )
+    (bundle / "review-handoff.md").write_text(
+        "# review handoff\n第一轮 NEEDS_REWORK；当前轮 PASS\n", encoding="utf-8"
+    )
+    submitted = submit_task(root, review_id)
+    assert submitted["status"] == "submitted"
+    assert submitted.get("rework_decision") is None
+
+
+def test_watch_lease_session_authority_and_stale(task_env, monkeypatch):
+    """A3/0136：lease.session_id 为权威；heartbeat 不一致按 stale 继续监视。"""
+    root, contract = task_env["root"], task_env["contract"]
+    monkeypatch.setenv("MF_ROLE", "worker")
+    monkeypatch.setattr(roles, "current_session_id", lambda *args, **kwargs: "lease-session")
+    create_task(
+        root,
+        "watch 权威",
+        risk="low",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    task_id = "R1-P1-T001"
+    start_task(root, task_id)
+    bundle = contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / "T001"
+    (bundle / "heartbeat.json").write_text(
+        json.dumps(
+            {
+                "task": task_id,
+                "session_id": "old-session",
+                "state": "working",
+                "at": datetime.now(UTC).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    agents = {
+        "available": True,
+        "items": [
+            {"sessionId": "old-session", "state": "done", "cwd": str(root)}
+        ],
+        "error": None,
+    }
+    snapshot = watch_task(
+        root, task_id, timeout=0, interval=0, agents_fetcher=lambda: agents
+    )
+    assert snapshot["classification"] == "stale-heartbeat"
+    assert snapshot["exit_code"] == 3
+    assert snapshot.get("stuck_report_path") is None
+    assert snapshot["session"]["session_id"] == "lease-session"
+    # --session-id 只改变监视数据源，不改变 lease 权威分类。
+    snapshot_override = watch_task(
+        root,
+        task_id,
+        timeout=0,
+        interval=0,
+        session_id="wrong-session",
+        agents_fetcher=lambda: agents,
+    )
+    assert snapshot_override["classification"] == "stale-heartbeat"
+    assert snapshot_override["exit_code"] == 3
+
+    # 等待模式：stale 继续监视到超时，不提前误判完成。
+    waiting = watch_task(
+        root,
+        task_id,
+        timeout=0,
+        interval=0,
+        until_terminal=True,
+        agents_fetcher=lambda: agents,
+    )
+    assert waiting["classification"] == "stale-heartbeat"
+    assert waiting.get("timeout") is True
+    assert waiting.get("stuck_report_path") is None
+
+
+def test_watch_legacy_without_authority_not_done(task_env, monkeypatch):
+    """A3/0136：无 lease/heartbeat 权威会话时不得误判 done-without-submit。"""
+    root, contract = task_env["root"], task_env["contract"]
+    monkeypatch.setenv("MF_ROLE", "worker")
+    monkeypatch.setattr(roles, "current_session_id", lambda *args, **kwargs: "lease-session")
+    create_task(
+        root,
+        "legacy watch",
+        risk="low",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    task_id = "R1-P1-T001"
+    start_task(root, task_id)
+    bundle = contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / "T001"
+    task_yaml = bundle / "TASK.yaml"
+    data = yaml.safe_load(task_yaml.read_text(encoding="utf-8"))
+    data["lease"].pop("session_id", None)
+    task_yaml.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    (bundle / "heartbeat.json").write_text(
+        json.dumps(
+            {"task": task_id, "state": "working", "at": datetime.now(UTC).isoformat()}
+        ),
+        encoding="utf-8",
+    )
+    agents = {
+        "available": True,
+        "items": [{"sessionId": "someone", "state": "done", "cwd": str(root)}],
+        "error": None,
+    }
+    snapshot = watch_task(
+        root, task_id, timeout=0, interval=0, agents_fetcher=lambda: agents
+    )
+    assert snapshot["classification"] != "done-without-submit"
+
+
+def test_check_acceptance_chain_and_illegal_k(task_env):
+    """A4/0137：acceptance 链按段匹配；非法 -k/引号给明确错误不 traceback。"""
+    root = task_env["root"]
+    chain = "pytest -q tests/test_chain.py && pytest -q tests/test_other.py"
+    result = create_task(
+        root,
+        "链式验收",
+        kind="verify",
+        risk="low",
+        allowed_paths=["tests/**", "evidence/**"],
+        acceptance=[{"id": "A1", "method": "automated", "command": chain}],
+        verify=chain,
+    )
+    verify_id = result["task"]
+    start_task(root, verify_id)
+
+    first = check_task(root, verify_id, ["pytest", "-q", "tests/test_chain.py"])
+    assert first["acceptance_match"] is True
+    second = check_task(root, verify_id, ["pytest", "-q", "tests/test_other.py"])
+    assert second["acceptance_match"] is True
+    with pytest.raises(TaskError):
+        check_task(
+            root,
+            verify_id,
+            ["pytest", "-q", "tests/test_chain.py", "&&", "pytest", "-q"],
+        )
+
+    # 未闭合引号：明确 TaskError，不向上抛 ValueError/traceback。
+    with pytest.raises(TaskError, match="解析失败"):
+        check_task(root, verify_id, 'pytest -k "a and (b')
+    # 列表形式的非法 -k 表达式由 pytest 自身报错并落证据，check 不抛异常。
+    illegal = check_task(root, verify_id, ["pytest", "-q", "-k", "a and (b"])
+    assert illegal["exit_code"] != 0
+    assert Path(illegal["evidence"]).is_file()
+
+
+def test_check_readonly_docs_doctor(task_env):
+    """A4/0137：docs/doctor 只读段可执行；非只读 mf 子命令/未知选项拒绝。"""
+    root, contract = task_env["root"], task_env["contract"]
+    if shutil.which("mf") is None:
+        pytest.skip("mf 未安装，跳过只读段子进程检查")
+    command = f"mf docs check --project-dir {contract}"
+    result = create_task(
+        root,
+        "只读段检查",
+        kind="verify",
+        risk="low",
+        allowed_paths=["tests/**", "evidence/**"],
+        acceptance=[{"id": "A1", "method": "automated", "command": command}],
+        verify=command,
+    )
+    verify_id = result["task"]
+    start_task(root, verify_id)
+    docs = check_task(
+        root, verify_id, ["mf", "docs", "check", "--project-dir", str(contract)]
+    )
+    assert docs["exit_code"] in {0, 1}
+    doctor = check_task(root, verify_id, ["mf", "doctor", "docs", "--path", str(root)])
+    assert doctor["exit_code"] in {0, 1}
+    # 负向：非只读 mf 子命令与未知选项不得借 check 白名单执行。
+    with pytest.raises(TaskError, match="check 只允许"):
+        check_task(root, verify_id, ["mf", "task", "submit", "R1-P1-T001"])
+    with pytest.raises(TaskError, match="check 只允许"):
+        check_task(root, verify_id, ["mf", "docs", "check", "--fix"])
+
+
+def _rewrite_review_status(contract, review_id, status):
+    review_yaml = (
+        contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / f"T{review_id[-3:]}"
+        / "TASK.yaml"
+    )
+    data = yaml.safe_load(review_yaml.read_text(encoding="utf-8"))
+    data["status"] = status
+    data["lease"] = None
+    data["next_owner"] = "manager"
+    review_yaml.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+
+
+def test_review_draft_start_and_manager_activate(task_env, monkeypatch):
+    """A5/0130：review draft 有启动/manager 激活通道；目标未提交不自动推进。"""
+    root, contract = task_env["root"], task_env["contract"]
+    result = create_task(
+        root,
+        "草稿评审",
+        risk="high",
+        review_mode="independent",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    task_id, review_id = result["task"], result["review_task"]
+    _, review = load_task(root, review_id)
+    assert review["status"] == "draft"
+
+    # 目标未提交：draft 评审卡不能启动（不自动推进、不静默卡死）。
+    with pytest.raises(TaskError, match="尚未 submitted"):
+        start_task(root, review_id)
+
+    start_task(root, task_id)
+    _write_worker_files(contract, task_id)
+    submit_task(root, task_id)
+    _, review = load_task(root, review_id)
+    assert review["status"] == "ready"
+
+    # manager 激活通道：draft → ready。
+    _rewrite_review_status(contract, review_id, "draft")
+    monkeypatch.setenv("MF_ROLE", "manager")
+    activated = release_task(root, review_id, reason="manager 激活评审卡")
+    assert activated["status"] == "ready"
+    assert activated["next_owner"] == "worker"
+
+    # 启动通道：评审者显式 start（目标已 submitted）。
+    _rewrite_review_status(contract, review_id, "draft")
+    monkeypatch.setenv("MF_ROLE", "worker")
+    started = start_task(root, review_id)
+    assert started["status"] == "in_progress"
+
+
+def test_review_draft_manager_cancel_unlocks_target(task_env, monkeypatch):
+    """A5/0130：manager 回退 draft 评审卡为 cancelled 并解除目标评审门。"""
+    root, contract = task_env["root"], task_env["contract"]
+    result = create_task(
+        root,
+        "草稿回退",
+        risk="high",
+        review_mode="independent",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    task_id, review_id = result["task"], result["review_task"]
+    start_task(root, task_id)
+    _write_worker_files(contract, task_id)
+    submit_task(root, task_id)
+    _rewrite_review_status(contract, review_id, "draft")
+
+    monkeypatch.setenv("MF_ROLE", "manager")
+    cancelled = reject_task(root, review_id, "目标范围变化，评审卡回退")
+    assert cancelled["status"] == "cancelled"
+    _, target = load_task(root, task_id)
+    assert target.get("reviewed_by_task") is None
+    assert target["next_owner"] == "manager"
+
+    # worker 不得取消 ready/draft 评审卡（INV-2 负向）。
+    second = create_task(
+        root,
+        "草稿回退二",
+        risk="high",
+        review_mode="independent",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    second_review = second["review_task"]
+    monkeypatch.setenv("MF_ROLE", "worker")
+    with pytest.raises(TaskError, match="manager"):
+        reject_task(root, second_review, "worker 越权取消")
+
+
+def _release_steps():
+    return [
+        {
+            "step": "准备发布说明",
+            "executor": "worker",
+            "next_owner": "worker",
+            "evidence": "dev-record.md",
+            "gate": "self check",
+        },
+        {
+            "step": "评审发布",
+            "executor": "manager",
+            "next_owner": "maintainer",
+            "evidence": "review-handoff.md",
+            "gate": "用户发布授权",
+        },
+        {
+            "step": "冻结/发布",
+            "executor": "maintainer",
+            "next_owner": "worker",
+            "evidence": "RELEASE manifest",
+            "gate": "freeze/preflight",
+        },
+    ]
+
+
+def test_pipeline_release_stage_paths_inherit_and_packet(task_env):
+    """A2/0139：写阶段继承/声明 allowed_paths；validate 检出缺失；packet 标注。"""
+    root, contract = task_env["root"], task_env["contract"]
+    create_task(
+        root,
+        "发布链路径",
+        risk="medium",
+        pipeline="release",
+        release_version="1.3.6",
+        release_steps=_release_steps(),
+        evidence=["pyproject.toml", "verification/RECEIPT-1.3.6-deadbeef.yaml"],
+        allowed_paths=["pyproject.toml"],
+        acceptance=_acceptance(),
+    )
+    task_id = "R1-P1-T001"
+    _, task = load_task(root, task_id)
+    stages = task["pipeline"]["stages"]
+    write_stages = [
+        item for item in stages if item["kind"] not in {"review", "final-review"}
+    ]
+    assert write_stages
+    assert all(item.get("inherit_task_paths") is True for item in write_stages)
+    assert write_stages[0]["allowed_paths"] == ["pyproject.toml"]
+    readonly = [item for item in stages if item["kind"] == "review"]
+    assert readonly and readonly[0]["allowed_paths"] == []
+    assert readonly[0].get("inherit_task_paths") is False
+
+    text = packet_text(root, task_id)
+    assert "(inherited from task)" in text
+    assert "(read-only stage, no writes)" in text
+
+    result = validate_task(root, task_id)
+    assert result["errors"] == [], result
+    # receipt evidence 已引用 → 不再提示（工具化延后，仅 warning）。
+    assert not any("未引用 receipt" in item for item in result["warnings"])
+
+    # 存量/手写 pipeline：写阶段缺声明 → validate fail-closed。
+    task_path = contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / "T001" / "TASK.yaml"
+    data = yaml.safe_load(task_path.read_text(encoding="utf-8"))
+    stage = data["pipeline"]["stages"][0]
+    stage.pop("allowed_paths", None)
+    stage.pop("inherit_task_paths", None)
+    task_path.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    broken = validate_task(root, task_id)
+    assert any("缺少 allowed_paths" in item for item in broken["errors"])
+
+    # 显式 inherit_task_paths：validate 通过；start 物化任务级路径并写 ledger。
+    data = yaml.safe_load(task_path.read_text(encoding="utf-8"))
+    data["pipeline"]["stages"][0]["inherit_task_paths"] = True
+    task_path.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    assert validate_task(root, task_id)["errors"] == []
+    started = start_task(root, task_id)
+    stage_now = started["pipeline"]["stages"][0]
+    assert stage_now["allowed_paths"] == ["pyproject.toml"]
+    ledger = (contract / "state" / "ledger.ndjson").read_text(encoding="utf-8")
+    assert "stage.paths.inherited" in ledger
+
+
+def test_pipeline_write_stage_explicit_empty_paths_fail_closed(task_env):
+    """A2/0139 返工 R3：写阶段显式空 allowed_paths——worker/designer 拒绝，
+    maintainer 写阶段与只读阶段允许空写域。"""
+    root = task_env["root"]
+    create_task(
+        root,
+        "发布链空路径",
+        risk="medium",
+        pipeline="release",
+        release_version="1.3.6",
+        release_steps=_release_steps(),
+        evidence=["pyproject.toml"],
+        allowed_paths=["pyproject.toml"],
+        acceptance=_acceptance(),
+    )
+    task_id = "R1-P1-T001"
+    task_path = (
+        task_env["contract"]
+        / "roadmap"
+        / "R1"
+        / "phases"
+        / "P1"
+        / "tasks"
+        / "T001"
+        / "TASK.yaml"
+    )
+
+    def _load() -> dict:
+        return yaml.safe_load(task_path.read_text(encoding="utf-8"))
+
+    def _save(data: dict) -> None:
+        task_path.write_text(
+            yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
+            encoding="utf-8",
+        )
+
+    def _stage(data: dict, kind: str) -> dict:
+        return next(
+            item for item in data["pipeline"]["stages"] if item["kind"] == kind
+        )
+
+    # 追加 design 写阶段（executor=designer），覆盖 designer 分支。
+    data = _load()
+    data["pipeline"]["stages"].append(
+        {
+            "id": "S6",
+            "kind": "design",
+            "owner_role": "designer",
+            "executor_role": "designer",
+            "status": "planned",
+            "allowed_paths": [],
+            "inherit_task_paths": False,
+            "review_scope": [],
+            "gate": {"criteria": [], "evidence": []},
+            "lease": None,
+            "evidence": [],
+            "verdict": None,
+            "round": 0,
+        }
+    )
+    _save(data)
+
+    # 负向：worker prepare 与 designer design 显式空列表 → validate 拒绝。
+    data = _load()
+    _stage(data, "prepare").update(
+        {"allowed_paths": [], "inherit_task_paths": False}
+    )
+    _save(data)
+    errors = validate_task(root, task_id)["errors"]
+    assert any("显式声明空" in item for item in errors), errors
+    assert any("S1" in item for item in errors), errors
+    assert any("S6" in item for item in errors), errors
+
+    # 正向：maintainer publish 与只读 review 显式空写域合法；
+    # worker/designer 写阶段恢复声明路径。
+    data = _load()
+    prepare = _stage(data, "prepare")
+    prepare["allowed_paths"] = ["pyproject.toml"]
+    prepare["inherit_task_paths"] = True
+    design = _stage(data, "design")
+    design["allowed_paths"] = ["pyproject.toml"]
+    publish = _stage(data, "publish")
+    publish["allowed_paths"] = []
+    publish["inherit_task_paths"] = False
+    review = _stage(data, "review")
+    review["allowed_paths"] = []
+    review["inherit_task_paths"] = False
+    _save(data)
+    validation = validate_task(root, task_id)
+    assert validation["errors"] == [], validation
+
+
+def test_fix_accept_writes_fix_owner_and_session(task_env, monkeypatch):
+    """A4/0138：fix 任务验收写 fix_owner/fix_session；缺失不得自动 mark_fixed。"""
+    root, contract = task_env["root"], task_env["contract"]
+    item = bug.add_bug(
+        root,
+        "修复归属 BUG",
+        flow="verification",
+        subproject="demo",
+        delivery="demo",
+    )
+    create_task(
+        root,
+        "修复归属",
+        kind="fix",
+        risk="low",
+        fixes=[item["id"]],
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    task_id = "R1-P1-T001"
+    bundle = contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / "T001"
+    monkeypatch.setattr(
+        roles, "current_session_id", lambda *args, **kwargs: "fix-session"
+    )
+    start_task(root, task_id)
+    (bundle / "dev-record.md").write_text(
+        "# dev\n根因: 缺陷\n修复: 已改\n回归: pytest\n", encoding="utf-8"
+    )
+    (bundle / "handoff.md").write_text(
+        "# handoff\n根因/修复/回归 完成\n", encoding="utf-8"
+    )
+    submit_task(root, task_id)
+    accepted = accept_task(root, task_id, verdict="PASS")
+    assert accepted["status"] == "accepted"
+    fixed = bug.show_bug(root, item["id"])
+    assert fixed["status"] == "fixed"
+    assert fixed["fix_task"] == task_id
+    assert fixed["fix_owner"] == accepted.get("implemented_by")
+    assert fixed["fix_session"] == "fix-session"
+    ledger = (contract / "state" / "ledger.ndjson").read_text(encoding="utf-8")
+    assert "bug.fixed" in ledger
+
+    # 负向：验收时缺少 implemented_by/implemented_session_id → 不自动 mark_fixed。
+    second = bug.add_bug(
+        root,
+        "归属缺失 BUG",
+        flow="verification",
+        subproject="demo",
+        delivery="demo",
+    )
+    create_task(
+        root,
+        "归属缺失",
+        kind="fix",
+        risk="low",
+        fixes=[second["id"]],
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    second_id = "R1-P1-T002"
+    second_bundle = (
+        contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / "T002"
+    )
+    start_task(root, second_id)
+    (second_bundle / "dev-record.md").write_text(
+        "# dev\n根因: 缺陷\n修复: 已改\n回归: pytest\n", encoding="utf-8"
+    )
+    (second_bundle / "handoff.md").write_text(
+        "# handoff\n根因/修复/回归 完成\n", encoding="utf-8"
+    )
+    submit_task(root, second_id)
+    second_path = second_bundle / "TASK.yaml"
+    data = yaml.safe_load(second_path.read_text(encoding="utf-8"))
+    data.pop("implemented_by", None)
+    data.pop("implemented_session_id", None)
+    second_path.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    accept_task(root, second_id, verdict="PASS")
+    assert bug.show_bug(root, second["id"])["status"] == "open"
+    ledger = (contract / "state" / "ledger.ndjson").read_text(encoding="utf-8")
+    assert "bug.fixed.skipped" in ledger
+
+
+def test_fix_task_attaches_prerequisite_verify_evidence(tmp_path, monkeypatch):
+    """0133：fix 任务 start 后前置 verify 任务 evidence 进入 inputs/must_read。"""
+    from meta_flow import guard
+
+    root, contract, paths = _workspace_env(tmp_path, monkeypatch)
+    frontend = paths["frontend"]
+    target = create_task(
+        root,
+        "被测实现",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )["task"]
+    start_task(frontend, target)
+    (frontend / "src").mkdir(parents=True, exist_ok=True)
+    (frontend / "src" / "impl.py").write_text("VALUE = 2\n", encoding="utf-8")
+    _write_worker_files(contract, target)
+    submit_task(frontend, target)
+    accept_task(root, target, verdict="PASS")
+
+    verify = create_task(
+        root,
+        "独立验证",
+        kind="verify",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["tests/**"],
+        acceptance=_acceptance(),
+        verify="pytest -q tests/test_probe.py",
+        depends_on=[target],
+    )["task"]
+    verify_path, verify_data = load_task(frontend, verify)
+    verify_data["verifies"] = [target]
+    verify_path.write_text(
+        yaml.safe_dump(verify_data, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+    start_task(frontend, verify)
+    verify_bundle = (
+        contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / f"T{verify[-3:]}"
+    )
+    evidence_path = verify_bundle / "evidence" / "check-1.log"
+    evidence_path.write_text("$ pytest -q\nexit=1\nassert failed\n", encoding="utf-8")
+    (verify_bundle / "dev-record.md").write_text("# dev\n失败复现\n", encoding="utf-8")
+    (verify_bundle / "handoff.md").write_text("# handoff\n复现完成\n", encoding="utf-8")
+    submit_task(frontend, verify)
+    accept_task(root, verify, verdict="PASS")
+
+    fix = create_task(
+        root,
+        "修复验证失败",
+        kind="fix",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+        depends_on=[verify],
+    )["task"]
+    start_task(frontend, fix)
+    _, fix_data = load_task(frontend, fix)
+    relative = evidence_path.relative_to(contract).as_posix()
+    assert relative in fix_data["inputs"]["depends_on_verify_evidence"]
+    records = fix_data["prerequisite_verify_evidence"]["records"]
+    assert records and records[0]["digest"].startswith("sha256:")
+    text = packet_text(frontend, fix)
+    assert "## Prerequisite verify evidence" in text
+    assert relative in text
+    must_read_line = next(
+        line for line in text.splitlines() if line.startswith("- must_read:")
+    )
+    assert relative in must_read_line
+
+    monkeypatch.setenv("MF_ROLE", "worker")
+    payload = {
+        "tool_name": "Read",
+        "cwd": str(frontend),
+        "tool_input": {"file_path": str(evidence_path)},
+    }
+    assert guard.pretool_decision(payload) is None
+    from meta_flow import context
+
+    expanded = context.expand(
+        frontend, relative, reason="packet_missing", actor="worker"
+    )
+    assert expanded["bytes"] == evidence_path.stat().st_size
+    unrelated = verify_bundle / "evidence" / "unrelated.log"
+    unrelated.write_text("unrelated\n", encoding="utf-8")
+    payload["tool_input"]["file_path"] = str(unrelated)
+    assert guard.pretool_decision(payload) is not None
+
+
+def test_verify_task_evidence_base_is_bundle(task_env):
+    """0142：standalone verify evidence 基座是任务 bundle，不写交付库。"""
+    root, _contract = task_env["root"], task_env["contract"]
+    result = create_task(
+        root,
+        "独立验证基座",
+        kind="verify",
+        risk="low",
+        allowed_paths=["evidence/**", "tests/**"],
+        deliverables=["evidence/verification.md"],
+        acceptance=_acceptance(),
+        verify="pytest -q tests/test_probe.py",
+    )
+    task_id = result["task"]
+    _, data = load_task(root, task_id)
+    assert data["evidence_base"] == "bundle"
+    assert validate_task(root, task_id)["errors"] == []
+    text = packet_text(root, task_id)
+    assert "0142: verify evidence" in text
+
+    with pytest.raises(TaskError, match="evidence 基座|逃逸任务 bundle"):
+        create_task(
+            root,
+            "verify 基座逃逸",
+            kind="verify",
+            risk="low",
+            allowed_paths=["evidence/../outside/**"],
+            acceptance=_acceptance(),
+            verify="pytest -q tests/test_probe.py",
+        )
+
+
+def test_submit_records_evidence_summary_and_raw_warning(task_env):
+    """0143：submit 记录摘要+tree digest，原始日志超阈值只 warning 不阻断。"""
+    from meta_flow.task import _evidence_index_lines
+
+    root, contract = task_env["root"], task_env["contract"]
+    task_id = create_task(
+        root,
+        "证据摘要",
+        risk="low",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )["task"]
+    start_task(root, task_id)
+    bundle = contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / "T001"
+    (bundle / "dev-record.md").write_text("# dev\n完成\n", encoding="utf-8")
+    (bundle / "handoff.md").write_text("# handoff\n完成\n", encoding="utf-8")
+    raw = bundle / "evidence" / "run.log"
+    raw.write_bytes(b"x" * (256 * 1024 + 1))
+    (bundle / "evidence" / "A1-summary.md").write_text("# 汇总\n", encoding="utf-8")
+
+    result = submit_task(root, task_id)
+    assert result["status"] == "submitted"
+    summary = result["evidence_summary"]
+    assert summary["files"] == 2
+    assert summary["raw_files"] == 1
+    assert summary["raw_bytes"] == 256 * 1024 + 1
+    assert len(summary["tree_digest"]) == 16
+    warnings = result.get("evidence_warnings") or []
+    assert any("原始日志/运行产物单文件超阈值" in item for item in warnings), warnings
+    ledger = (contract / "state" / "ledger.ndjson").read_text(encoding="utf-8")
+    assert summary["tree_digest"] in ledger
+
+    lines, _, _ = _evidence_index_lines(bundle, [{"id": "A1"}])
+    assert "digest:" in lines[0]
+    assert any("A1-summary.md" in line and "sha256:" in line for line in lines)
+
+
+def test_fix_rework_attaches_prerequisite_verify_evidence(tmp_path, monkeypatch):
+    """F1/0133：非 pipeline rework_task 也刷新前置 verify evidence 到 inputs。"""
+    root, contract, paths = _workspace_env(tmp_path, monkeypatch)
+    frontend = paths["frontend"]
+    verify = create_task(
+        root,
+        "独立验证",
+        kind="verify",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["tests/**"],
+        acceptance=_acceptance(),
+        verify="pytest -q tests/test_probe.py",
+    )["task"]
+    start_task(frontend, verify)
+    verify_bundle = (
+        contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / f"T{verify[-3:]}"
+    )
+    first = verify_bundle / "evidence" / "check-1.log"
+    first.write_text("exit=1\nassert failed\n", encoding="utf-8")
+    (verify_bundle / "dev-record.md").write_text("# dev\n验证完成\n", encoding="utf-8")
+    (verify_bundle / "handoff.md").write_text("# handoff\n验证完成\n", encoding="utf-8")
+    submit_task(frontend, verify)
+    accept_task(root, verify, verdict="PASS")
+
+    result = create_task(
+        root,
+        "修复验证失败",
+        kind="fix",
+        risk="medium",
+        legacy_separate_review=True,
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+        depends_on=[verify],
+    )
+    fix, review_id = result["task"], result["review_task"]
+    start_task(frontend, fix)
+    _, fix_data = load_task(frontend, fix)
+    first_relative = first.relative_to(contract).as_posix()
+    assert first_relative in fix_data["inputs"]["depends_on_verify_evidence"]
+
+    _write_worker_files(contract, fix)
+    fix_bundle = (
+        contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / f"T{fix[-3:]}"
+    )
+    (fix_bundle / "dev-record.md").write_text(
+        "# dev\n根因: 前置验证失败\n修复: 已修复\n回归: 待复验\n", encoding="utf-8"
+    )
+    (fix_bundle / "handoff.md").write_text(
+        "# handoff\n根因/修复/回归 已记录\n", encoding="utf-8"
+    )
+    submit_task(frontend, fix)
+    start_task(frontend, review_id)
+    _write_review_files(
+        contract, review_id, "NEEDS_REWORK", scope="in-scope", requires="none"
+    )
+    submit_task(frontend, review_id)
+    accepted = accept_task(root, review_id, verdict="NEEDS_REWORK")
+    assert accepted["review_verdict"] == "NEEDS_REWORK"
+    _, reopened = load_task(frontend, fix)
+    assert reopened["status"] == "rework"
+
+    # 返工前前置 verify 新增证据：rework_task 应刷新 inputs（F1）。
+    second = verify_bundle / "evidence" / "check-2.log"
+    second.write_text("exit=1 again\n", encoding="utf-8")
+    started = rework_task(frontend, fix)
+    assert started["status"] == "in_progress"
+    inputs = started["inputs"]["depends_on_verify_evidence"]
+    assert first_relative in inputs
+    assert second.relative_to(contract).as_posix() in inputs
+    assert len(started["prerequisite_verify_evidence"]["records"]) == 2
+
+
+def test_verify_evidence_base_start_and_acceptance_fail_closed(task_env):
+    """F3/0142：start 与 acceptance 中的 evidence 逃逸同样 fail-closed。"""
+    root, contract = task_env["root"], task_env["contract"]
+    task_id = create_task(
+        root,
+        "verify start 基座",
+        kind="verify",
+        risk="low",
+        allowed_paths=["tests/**"],
+        acceptance=_acceptance(),
+        verify="pytest -q tests/test_probe.py",
+    )["task"]
+    task_path = (
+        contract
+        / "roadmap" / "R1" / "phases" / "P1" / "tasks" / f"T{task_id[-3:]}"
+        / "TASK.yaml"
+    )
+
+    # acceptance.target 的 evidence 逃逸：validate 报错，start fail-closed。
+    data = yaml.safe_load(task_path.read_text(encoding="utf-8"))
+    data["acceptance"].append(
+        {
+            "id": "A2",
+            "method": "artifact",
+            "expect": "证据",
+            "target": "evidence/../outside.log",
+        }
+    )
+    task_path.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    validation = validate_task(root, task_id)
+    assert any("evidence 路径不得逃逸" in item for item in validation["errors"])
+    with pytest.raises(TaskError, match="evidence 基座"):
+        start_task(root, task_id)
+
+    # 手写/legacy 卡 allowed_paths 的 evidence 逃逸：start 同样拒绝。
+    data = yaml.safe_load(task_path.read_text(encoding="utf-8"))
+    data["acceptance"].pop()
+    data["allowed_paths"].append("evidence/../outside/**")
+    task_path.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    with pytest.raises(TaskError, match="evidence 基座"):
+        start_task(root, task_id)
+
+
+def _write_manual_parallel_task(
+    contract,
+    task_id,
+    *,
+    allowed_paths,
+    status="in_progress",
+    started_at=None,
+    wave=None,
+):
+    """手工写并行任务卡（模拟 legacy 或已 start 的其他任务）。"""
+    bundle = (
+        contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / f"T{task_id[-3:]}"
+    )
+    bundle.mkdir(parents=True, exist_ok=True)
+    data = {
+        "id": task_id,
+        "title": f"并行任务 {task_id}",
+        "kind": "implement",
+        "status": status,
+        "owner_role": "worker",
+        "executor_role": "worker",
+        "next_owner": "worker",
+        "roadmap": "R1",
+        "phase": "P1",
+        "delivery": None,
+        "allowed_paths": list(allowed_paths),
+        "acceptance": _acceptance(),
+    }
+    if wave is not None:
+        data["wave"] = wave
+    if started_at is not None:
+        data["started_at"] = started_at
+    if status == "submitted":
+        data["next_owner"] = "manager"
+        data["submitted_at"] = datetime.now(UTC).isoformat()
+    (bundle / "TASK.yaml").write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    return bundle
+
+
+def test_parallel_ownership_ambiguous_submit_fail_closed(task_env):
+    """A1/0011：同一路径同时匹配本任务与并行任务时拒绝，不按首个匹配静默归属。"""
+    root, contract = task_env["root"], task_env["contract"]
+    create_task(
+        root,
+        "并行甲",
+        risk="low",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    start_task(root, "R1-P1-T001")
+    # 手工构造已开始的并行任务（无 allowed_paths_base + 有 started_at），
+    # 其活动窗口与 T001 重叠；同一路径归属必须唯一。
+    _write_manual_parallel_task(
+        contract,
+        "R1-P1-T002",
+        allowed_paths=["src/**"],
+        started_at=datetime.now(UTC).isoformat(),
+    )
+
+    (root / "src").mkdir()
+    (root / "src" / "app.py").write_text("print('a')\n", encoding="utf-8")
+    _write_worker_files(contract, "R1-P1-T001")
+    with pytest.raises(TaskError, match="ambiguous ownership"):
+        submit_task(root, "R1-P1-T001")
+
+
+def test_parallel_ownership_multiple_owners_fail_closed(task_env):
+    """A1/0011：路径同时匹配多个其他并行任务时拒绝（归属不唯一）。"""
+    root, contract = task_env["root"], task_env["contract"]
+    create_task(
+        root,
+        "并行甲",
+        risk="low",
+        allowed_paths=["tests/**"],
+        acceptance=_acceptance(),
+    )
+    start_task(root, "R1-P1-T001")
+    now = datetime.now(UTC).isoformat()
+    _write_manual_parallel_task(
+        contract, "R1-P1-T002", allowed_paths=["src/**"], started_at=now
+    )
+    _write_manual_parallel_task(
+        contract, "R1-P1-T003", allowed_paths=["src/**"], started_at=now
+    )
+
+    (root / "src").mkdir()
+    (root / "src" / "app.py").write_text("print('a')\n", encoding="utf-8")
+    _write_worker_files(contract, "R1-P1-T001")
+    with pytest.raises(TaskError, match="ambiguous ownership"):
+        submit_task(root, "R1-P1-T001")
+
+
+def test_legacy_parallel_task_keeps_old_behavior(task_env):
+    """A1/0011：无 started_at 的 legacy 并行任务不参与归属，旧行为保持。"""
+    root, contract = task_env["root"], task_env["contract"]
+    create_task(
+        root,
+        "并行甲",
+        risk="low",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    start_task(root, "R1-P1-T001")
+    _write_manual_parallel_task(
+        contract, "R1-P1-T002", allowed_paths=["src/**"], started_at=None
+    )
+
+    (root / "src").mkdir()
+    (root / "src" / "app.py").write_text("print('a')\n", encoding="utf-8")
+    _write_worker_files(contract, "R1-P1-T001")
+    submitted = submit_task(root, "R1-P1-T001")
+    assert submitted["status"] == "submitted"
+    # legacy 任务不参与隔离：本任务变更全部 owned，不产生 ownership.json。
+    bundle = contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / "T001"
+    assert not (bundle / "evidence" / "ownership.json").exists()
+
+
+def test_legacy_current_task_submit_keeps_old_behavior(task_env):
+    """A1/0011：当前任务为 legacy（无 started_at）时不做并行归属，旧行为保持。"""
+    root, contract = task_env["root"], task_env["contract"]
+    create_task(
+        root,
+        "legacy 当前任务",
+        risk="low",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    start_task(root, "R1-P1-T001")
+    task_path = (
+        contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / "T001" / "TASK.yaml"
+    )
+    data = yaml.safe_load(task_path.read_text(encoding="utf-8"))
+    data.pop("started_at", None)
+    task_path.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+
+    (root / "src").mkdir()
+    (root / "src" / "app.py").write_text("print('legacy')\n", encoding="utf-8")
+    _write_worker_files(contract, "R1-P1-T001")
+    submitted = submit_task(root, "R1-P1-T001")
+    assert submitted["status"] == "submitted"
+    bundle = contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / "T001"
+    assert not (bundle / "evidence" / "ownership.json").exists()
+
+
+def test_parallel_scope_ignores_other_worktree(tmp_path, monkeypatch):
+    """A1/0011：不同子项目即使路径同名也不参与归属（不误隔离）。"""
+    root, contract, paths = _workspace_env(
+        tmp_path, monkeypatch, projects=("frontend", "backend")
+    )
+    frontend = paths["frontend"]
+    backend = paths["backend"]
+    create_task(
+        root,
+        "前端实现",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    start_task(frontend, "R1-P1-T001")
+    create_task(
+        root,
+        "后端实现",
+        risk="low",
+        delivery="backend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    # 不同工作树不触发并行写域相交约束。
+    start_task(backend, "R1-P1-T002")
+
+    (frontend / "src").mkdir(exist_ok=True)
+    (frontend / "src" / "main.py").write_text("print('front')\n", encoding="utf-8")
+    _write_worker_files(contract, "R1-P1-T001")
+    submitted = submit_task(frontend, "R1-P1-T001")
+    assert submitted["status"] == "submitted"
+    bundle = contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / "T001"
+    assert not (bundle / "evidence" / "ownership.json").exists()
+
+
+def test_parallel_rework_window_still_sees_later_parallel_task(task_env):
+    """F1/0011 返工：rework 重提窗口不得用历史 submitted_at 收窄。
+
+    首轮提交后 start 的并行任务与当前任务 allowed_paths 相交时，返工重提
+    必须按 ambiguous ownership 拒绝；窗口倒置会把该并行任务排除，导致其
+    改动被静默计为当前任务 own。
+    """
+    root, contract = task_env["root"], task_env["contract"]
+    result = create_task(
+        root,
+        "并行返工甲",
+        risk="medium",
+        legacy_separate_review=True,
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    task_id, review_id = result["task"], result["review_task"]
+    start_task(root, task_id)
+    (root / "src").mkdir()
+    (root / "src" / "impl.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _write_worker_files(contract, task_id)
+    submit_task(root, task_id)
+
+    # 首轮提交后 start 的并行任务（跨 wave/手工卡），路径与当前任务相交。
+    # 编号避开自动生成的 review 卡（T002）；wave 避开 rework 的同 wave 串行化。
+    _write_manual_parallel_task(
+        contract,
+        "R1-P1-T003",
+        allowed_paths=["src/**"],
+        started_at=datetime.now(UTC).isoformat(),
+        wave="W9",
+    )
+
+    # 首轮评审 NEEDS_REWORK → 自动回流；rework_task 刷新 started_at 但保留
+    # 历史 submitted_at，复现 F1 窗口倒置前提。
+    start_task(root, review_id)
+    _write_review_files(
+        contract, review_id, "NEEDS_REWORK", scope="in-scope", requires="none"
+    )
+    submit_task(root, review_id)
+    accept_task(root, review_id, verdict="NEEDS_REWORK")
+    reopened = rework_task(root, task_id)
+    assert reopened["status"] == "in_progress"
+    started = datetime.fromisoformat(reopened["started_at"])
+    submitted = datetime.fromisoformat(reopened["submitted_at"])
+    assert submitted < started  # 历史 submitted_at 早于重开后的 started_at
+
+    (root / "src" / "impl.py").write_text("VALUE = 2\n", encoding="utf-8")
+    _write_worker_files(contract, task_id)
+    with pytest.raises(TaskError, match="ambiguous ownership"):
+        submit_task(root, task_id)
+
+
+def test_parallel_withdraw_window_still_sees_later_parallel_task(task_env):
+    """F1/0011 撤回：withdraw 重提窗口不得用历史 submitted_at 收窄。
+
+    withdraw 保留历史 submitted_at 并刷新 started_at；重提前 start 的并行
+    任务必须参与归属，相交路径提交按 ambiguous ownership 拒绝。
+    """
+    root, contract = task_env["root"], task_env["contract"]
+    task_id = create_task(
+        root,
+        "并行撤回甲",
+        risk="low",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )["task"]
+    start_task(root, task_id)
+    (root / "src").mkdir()
+    (root / "src" / "impl.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _write_worker_files(contract, task_id)
+    submit_task(root, task_id)
+
+    _write_manual_parallel_task(
+        contract,
+        "R1-P1-T002",
+        allowed_paths=["src/**"],
+        started_at=datetime.now(UTC).isoformat(),
+    )
+    withdrawn = withdraw_task(root, task_id, reason="补充实现", owner="worker")
+    assert withdrawn["status"] == "in_progress"
+    started = datetime.fromisoformat(withdrawn["started_at"])
+    submitted = datetime.fromisoformat(withdrawn["submitted_at"])
+    assert submitted < started  # 历史 submitted_at 早于重开后的 started_at
+
+    (root / "src" / "impl.py").write_text("VALUE = 2\n", encoding="utf-8")
+    _write_worker_files(contract, task_id)
+    with pytest.raises(TaskError, match="ambiguous ownership"):
+        submit_task(root, task_id)
+
+
+def test_create_task_stores_workspace_ref(task_env):
+    """A1：新任务卡落盘存 workspace 引用，load_task 视图按本机注册解析为绝对路径。"""
+    root, contract = task_env["root"], task_env["contract"]
+    workspace_add_project(root, "frontend", "frontend")
+    create_task(
+        root,
+        "便携路径",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    card = contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / "T001" / "TASK.yaml"
+    stored = yaml.safe_load(card.read_text(encoding="utf-8"))
+    assert stored["project_dir"] == "workspace:frontend"
+    assert stored["allowed_paths_base"] == "workspace:frontend"
+
+    _, task = load_task(root, "R1-P1-T001")
+    assert Path(task["project_dir"]) == root / "frontend"
+    assert Path(task["allowed_paths_base"]) == root / "frontend"
+    from meta_flow.task import summary_text
+
+    summary = summary_text(task, contract)
+    assert f"工作目录: {root / 'frontend'}" in summary
+    assert f"allowed_paths 基准: {root / 'frontend'}" in summary
+
+
+def test_legacy_foreign_project_dir_start_falls_back(task_env):
+    """N2：外来 legacy 绝对路径按 delivery 本机注册回退，ready 任务可 start。"""
+    root, contract = task_env["root"], task_env["contract"]
+    workspace_add_project(root, "frontend", "frontend")
+    sub = root / "frontend"
+    create_task(
+        root,
+        "外来路径",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**"],
+        acceptance=_acceptance(),
+    )
+    card = contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / "T001" / "TASK.yaml"
+    data = yaml.safe_load(card.read_text(encoding="utf-8"))
+    data["project_dir"] = "/other-pc/demo/frontend"
+    data["allowed_paths_base"] = "/other-pc/demo/frontend"
+    card.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
+
+    result = validate_task(root, "R1-P1-T001")
+    assert result["ok"] is True, result
+    started = start_task(sub, "R1-P1-T001")
+    assert started["status"] == "in_progress"
+    _, after = load_task(root, "R1-P1-T001")
+    assert Path(after["project_dir"]) == sub, "视图按本机注册解析"
+    stored = yaml.safe_load(card.read_text(encoding="utf-8"))
+    assert stored["project_dir"] == "/other-pc/demo/frontend", "start 不静默改写任务卡"
+    ledger = (contract / "state" / "ledger.ndjson").read_text(encoding="utf-8")
+    assert "task.paths.legacy_fallback" in ledger
+
+    # 无法本机解析（delivery 未注册）时 start fail-closed。
+    data = yaml.safe_load(card.read_text(encoding="utf-8"))
+    data["delivery"] = "unknown"
+    card.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    with pytest.raises(TaskError, match="无法在本机解析"):
+        start_task(sub, "R1-P1-T001")
+
+
+def test_rebase_paths_dry_run_apply_authorization_and_original_text(task_env):
+    """A3/N3/N4：默认 dry-run；apply 需真实用户授权+理由；只改路径字段+ledger。"""
+    from meta_flow.task import rebase_task_paths
+
+    root, contract = task_env["root"], task_env["contract"]
+    workspace_add_project(root, "frontend", "frontend")
+    create_task(
+        root,
+        "rebase 路径",
+        risk="low",
+        delivery="frontend",
+        allowed_paths=["src/**", "tests/**"],
+        acceptance=_acceptance(),
+    )
+    card = contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / "T001" / "TASK.yaml"
+    data = yaml.safe_load(card.read_text(encoding="utf-8"))
+    data["project_dir"] = "/old-pc/demo/frontend"
+    data["allowed_paths_base"] = "/old-pc/demo/frontend"
+    data["acceptance"] = [
+        {"id": "A1", "method": "artifact", "expect": "原文 acceptance 不改", "target": "src/app.py"}
+    ]
+    data["verify"] = "pytest -q tests/app.py"
+    data["evidence"] = ["docs/EVIDENCE.md"]
+    data["custom_note"] = "保留原文"
+    card.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    before = card.read_text(encoding="utf-8")
+    ledger_path = contract / "state" / "ledger.ndjson"
+    common = {
+        "from_ref": "/old-pc/demo/frontend",
+        "to_ref": "workspace:frontend",
+        "task_id": "R1-P1-T001",
+    }
+
+    report = rebase_task_paths(root, actor_role="manager", **common)
+    assert report["dry_run"] is True and report["apply"] is False
+    assert {item["field"] for item in report["changes"]} == {
+        "project_dir",
+        "allowed_paths_base",
+    }
+    assert card.read_text(encoding="utf-8") == before
+    assert "task.rebase_paths.dry_run" in ledger_path.read_text(encoding="utf-8")
+
+    # N3：worker/designer 不得执行；无用户授权/角色词授权 apply 一律 deny。
+    with pytest.raises(TaskError, match="只允许 manager/maintainer"):
+        rebase_task_paths(
+            root, apply=True, authorized_by="user", reason="x", actor_role="worker", **common
+        )
+    for who in (None, "AI", "agent", "claude", "system", "worker", "manager"):
+        with pytest.raises(TaskError, match="真实用户确认"):
+            rebase_task_paths(
+                root, apply=True, authorized_by=who, reason="迁移", actor_role="manager", **common
+            )
+        assert card.read_text(encoding="utf-8") == before
+    with pytest.raises(TaskError, match="--reason"):
+        rebase_task_paths(
+            root, apply=True, authorized_by="user", reason="   ", actor_role="manager", **common
+        )
+    assert card.read_text(encoding="utf-8") == before
+    assert "task.rebase_paths.denied" in ledger_path.read_text(encoding="utf-8")
+
+    applied = rebase_task_paths(
+        root,
+        apply=True,
+        authorized_by="user",
+        reason="迁移到第二台 PC",
+        actor_role="manager",
+        **common,
+    )
+    assert applied["apply"] is True
+    after = yaml.safe_load(card.read_text(encoding="utf-8"))
+    assert after["project_dir"] == "workspace:frontend"
+    assert after["allowed_paths_base"] == "workspace:frontend"
+    # N4：只改路径字段，acceptance/verify/evidence/自定义原文保持不变。
+    assert after["acceptance"] == data["acceptance"]
+    assert after["verify"] == data["verify"]
+    assert after["evidence"] == data["evidence"]
+    assert after["custom_note"] == "保留原文"
+    ledger = ledger_path.read_text(encoding="utf-8")
+    assert "task.rebase_paths.applied" in ledger
+    assert "迁移到第二台 PC" in ledger
+
+    # 未匹配的 from 不改写任何字段。
+    noop = rebase_task_paths(
+        root,
+        from_ref="/does-not-exist/frontend",
+        to_ref="workspace:frontend",
+        actor_role="manager",
+    )
+    assert noop["changes"] == []

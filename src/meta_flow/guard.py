@@ -1284,7 +1284,13 @@ def _bash_extract(
 
     spaced = _space_redirects(cleaned)
     unknown_program = False
+    # BUG-0035：launcher 的 chdir 只作用于该 launcher 的一条命令；下一
+    # 命令段恢复原 base（cd/pushd 的 base 变化则跨段保留）。
+    pending_restore: tuple[Path, bool] | None = None
     for segment in _command_segments(spaced):
+        if pending_restore is not None:
+            base, strict_bare_reads = pending_restore
+            pending_restore = None
         seg_reads, seg_writes, tokens, seg_unsafe = _split_segment_redirects(
             segment, base
         )
@@ -1293,12 +1299,21 @@ def _bash_extract(
         unsafe = unsafe or seg_unsafe
         if not tokens:
             continue
-        program = _program_at(tokens)
+        program = _program_at(tokens, base)
         if program is None:
             continue
-        p_index, name, rest = program
+        p_index, name, rest, program_base = program
+        if program_base is not None and program_base != base:
+            # launcher 携带 chdir 语义（env -C/--chdir、sudo -D/--chdir）：
+            # 目标目录按读授权校验，切换后的裸文件名按新 base 解析；无法
+            # 证明的目标在上游已返回 UNRESOLVABLE_PROGRAM。
+            pending_restore = (base, strict_bare_reads)
+            reads.append(program_base)
+            base = program_base
+            strict_bare_reads = True
         if name == UNRESOLVABLE_PROGRAM:
             # R3 返工：launcher 选项无法静态证明；按未知命令保守拒绝。
+            unsafe = True
             unknown_program = True
             for token in rest:
                 if token.startswith("-"):
@@ -1392,7 +1407,8 @@ def _bash_extract(
             if target != base:
                 # 目录切换本身不读文件；目标目录必须落在读授权内，避免
                 # `cd <scope 外> && cat <裸文件名>` 绕过读 scope。切换后
-                # 裸文件名按新 base 解析校验。
+                # 裸文件名按新 base 解析校验。cd/pushd 的 base 跨段保留。
+                pending_restore = None
                 reads.append(target)
                 base = target
                 strict_bare_reads = True
@@ -1694,9 +1710,39 @@ def _local_mfp_write(relative: str) -> bool:
     )
 
 
+def _evidence_scoped_pattern(value: Any) -> bool:
+    """0142：路径是否属于任务 bundle evidence/（bundle 基座，不是交付库）。"""
+    text = str(value or "").replace("\\", "/").strip()
+    while text.startswith("./"):
+        text = text[2:]
+    return text == "evidence" or text.startswith("evidence/")
+
+
+def _verify_evidence_task(task: dict[str, Any]) -> bool:
+    """0142/F2：任务是否使用 bundle evidence 基座（含 legacy kind 推导）。
+
+    新卡以 ``evidence_base: bundle`` 或 ``kind: verify`` 表达；pipeline 任务另按
+    当前阶段 kind 推导。blocked 上报任务不参与交付写授权。
+    """
+    if str(task.get("status") or "") == "blocked":
+        return False
+    if str(task.get("evidence_base") or "") == "bundle":
+        return True
+    stage = _task_current_stage(task)
+    if stage is not None and str(stage.get("kind") or "") == "verify":
+        return True
+    return str(task.get("kind") or "") == "verify"
+
+
 def _delivery_write_allowed(
     relative: str, tasks: list[dict[str, Any]], base: Path | None = None
 ) -> bool:
+    if _evidence_scoped_pattern(relative) and any(
+        _verify_evidence_task(task) for task in tasks
+    ):
+        # F2/0142：verify 的 evidence 基座是任务 bundle；交付库 evidence 目标一律
+        # 拒绝，不依赖 allowed_paths 形态（绝对路径/通配/`?` 均不可绕过）。
+        return False
     parts = relative.replace("\\", "/").split("/")
     if any(_runtime_part(part) for part in parts):
         return True
@@ -1705,13 +1751,18 @@ def _delivery_write_allowed(
     if relative.startswith(".meta-flow/"):
         for task in tasks:
             task_id = str(task.get("id") or "")
-            if relative in {
-                f".meta-flow/dev-records/{task_id}.md",
-                f".meta-flow/handoffs/{task_id}.md",
-            }:
+            if relative == f".meta-flow/handoffs/{task_id}.md":
+                return True
+            # blocked 任务（无 lease）只允许 handoff 上报副本，不允许改 dev-record。
+            if str(task.get("status") or "") == "blocked":
+                continue
+            if relative == f".meta-flow/dev-records/{task_id}.md":
                 return True
         return False
     for task in tasks:
+        # blocked 任务不得继续写交付源码；上报只走上报通道（handoff）。
+        if str(task.get("status") or "") == "blocked":
+            continue
         stage = _task_current_stage(task)
         if stage is not None:
             if _stage_readonly(stage):
@@ -1719,6 +1770,15 @@ def _delivery_write_allowed(
             patterns = _stage_allowed_paths(stage)
         else:
             patterns = [str(item) for item in task.get("allowed_paths") or []]
+        # 0142：standalone verify 的 evidence 基座是任务 bundle；allowed_paths
+        # 中的 evidence 模式不授权交付库写入（bundle evidence 由 process paths
+        # 授权），避免 verify 证据落进交付库。
+        if _verify_evidence_task(task):
+            if _evidence_scoped_pattern(relative):
+                continue
+            patterns = [
+                item for item in patterns if not _evidence_scoped_pattern(item)
+            ]
         if _matches(relative, patterns, base=base):
             return True
     return False
@@ -2054,10 +2114,13 @@ def _task_process_write(
     relative: str, task: dict[str, Any], *, session_id: str | None = None
 ) -> bool:
     """阶段流程文件写白名单：review/verify 只写评审文件且必须是该阶段评审会话，
-    实现写 handoff/dev-record；旧任务无 pipeline 时保持原白名单（M1）。"""
+    实现写 handoff/dev-record；旧任务无 pipeline 时保持原白名单（M1）。
+    blocked 任务（无 lease）只允许 handoff.md 上报，不得继续改实现证据。"""
     posix = "/" + relative.replace("\\", "/")
     if "/tasks/" not in posix:
         return False
+    if str(task.get("status") or "") == "blocked":
+        return Path(relative).name == "handoff.md"
     in_evidence = "/evidence/" in posix or posix.endswith("/evidence")
     stage = _task_current_stage(task)
     if stage is None:
@@ -2100,6 +2163,66 @@ def _active_tasks(contract: Path, delivery: str | None) -> list[dict[str, Any]]:
         task["_bundle"] = path.parent
         items.append(task)
     return items
+
+
+def _reporting_tasks(
+    contract: Path, delivery: str | None, session_id: str | None = None
+) -> list[dict[str, Any]]:
+    """blocked 任务 handoff 上报通道（MFP-0134）。
+
+    blocked 任务无 lease；同一实现会话（implemented_session_id/旧 lease）可写
+    本任务 handoff 上报。legacy 卡未记录任何会话时仅在唯一 blocked 任务上回退；
+    其他情况 fail-closed（不能证明同一会话）。
+    """
+    items: list[dict[str, Any]] = []
+    current = _current_roadmap(contract)
+    for path in sorted((contract / "roadmap").glob("*/phases/*/tasks/T*/TASK.yaml")):
+        task = _load_yaml(path)
+        if task.get("status") != "blocked":
+            continue
+        if current and str(task.get("roadmap") or "") and str(task.get("roadmap")) != current:
+            continue
+        mode = _task_scope_mode(task)
+        if mode == "workspace":
+            continue
+        if delivery:
+            if mode == "cross_subproject":
+                if delivery not in _task_scope_projects(task):
+                    continue
+            elif task.get("delivery") and task.get("delivery") != delivery:
+                continue
+        task["_bundle"] = path.parent
+        items.append(task)
+    if not items:
+        return []
+    sid = roles.current_session_id(session_id)
+    matched = [task for task in items if sid and sid in _task_session_ids(task)]
+    if matched:
+        return matched
+    if len(items) == 1 and not _task_session_ids(items[0]):
+        return items
+    return []
+
+
+def _reporting_handoff_match(
+    relative: str, reporting: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """blocked 任务只放行本任务 handoff.md（contract bundle 上报）。"""
+    for task in reporting:
+        if _path_in_prefix(relative, _task_bundle_prefix(task)) and (
+            Path(relative).name == "handoff.md"
+        ):
+            return task
+    return None
+
+
+def _reporting_local_handoff(relative: str, reporting: list[dict[str, Any]]) -> bool:
+    """blocked 任务本地 handoff 副本（.meta-flow/handoffs/<task>.md）上报。"""
+    for task in reporting:
+        task_id = str(task.get("id") or "")
+        if task_id and relative == f".meta-flow/handoffs/{task_id}.md":
+            return True
+    return False
 
 
 def _task_session_ids(task: dict[str, Any]) -> list[str]:
@@ -2493,6 +2616,26 @@ def _verifier_bundle_match(
     return None
 
 
+def _task_input_match(
+    relative: str,
+    tasks: list[dict[str, Any]],
+    contract: Path | None,
+    *,
+    session_id: str | None = None,
+) -> dict[str, Any] | None:
+    """0133：任务 inputs/must_read 的精确路径可只读，只认当前会话活动任务。
+
+    与 review/verify 的 review_scope 不同，这里不扩大到任务 bundle 或目录，
+    只放行任务卡 inputs 明确列出的 contract 相对路径；未列入的其他任务
+    evidence 仍拒绝（fail-closed）。
+    """
+    for task in _current_tasks(tasks, session_id):
+        paths = _guard_task_input_paths(contract, task)
+        if paths and _matches(relative, paths):
+            return task
+    return None
+
+
 CONTROLLED_PREFIXES = {"sudo", "env", "command", "builtin", "nohup", "time"}
 
 
@@ -2597,7 +2740,7 @@ def _segment_program(segment: str) -> tuple[str, list[str]] | None:
     program = _program_at(tokens)
     if program is None:
         return None
-    _index, name, rest = program
+    _index, name, rest, _base = program
     return name, rest
 
 
@@ -2899,7 +3042,7 @@ def _mf_bug_viewer_command(command: str) -> bool:
         program = _program_at(tokens)
         if program is None:
             continue
-        _index, name, rest = program
+        _index, name, rest, _base = program
         if name not in {"mf", "mf.exe", "meta_flow", "meta_flow.cli"}:
             continue
         positional = [token for token in rest if not token.startswith("-")]
@@ -2955,7 +3098,7 @@ def _help_only_command(command: str) -> bool:
     program = _program_at(tokens)
     if program is None:
         return False
-    _index, name, rest = program
+    _index, name, rest, _base = program
     if name not in {"mf", "mf.exe", "meta_flow", "meta_flow.cli"}:
         return False
     return any(item in {"--help", "-h"} for item in rest)
@@ -3096,14 +3239,21 @@ PY_EXTERNAL_KEYWORDS = (
 )
 
 
-def _program_at(tokens: list[str]) -> tuple[int, str, list[str]] | None:
-    """返回首个可执行 token 的下标/名称/剩余参数。
+def _program_at(
+    tokens: list[str], base: Path | None = None
+) -> tuple[int, str, list[str], Path | None] | None:
+    """返回首个可执行 token 的下标/名称/剩余参数/launcher 后的 cwd。
 
     launcher（env/sudo/time/...）的选项与取值跳过沿用既有 branch guard
     工具（``_launcher_skip``）；无法解析时返回 ``UNRESOLVABLE_PROGRAM``
     哨兵，由调用方保守拒绝。解释器程序文本本身不再建模（CHG-0034）。
+
+    BUG-0035：``base`` 透传给 ``_launcher_skip``，env -C/--chdir、
+    sudo -D/--chdir 的目录变化随返回值交给调用方，不再丢弃后按旧 base
+    解析裸文件名。
     """
     index = 0
+    current = base
     while index < len(tokens):
         raw = tokens[index]
         name = Path(raw.strip("'\"")).name
@@ -3111,13 +3261,15 @@ def _program_at(tokens: list[str]) -> tuple[int, str, list[str]] | None:
             index += 1
             continue
         if name in _LAUNCHER_PREFIXES:
-            index, _base, error, runs = _launcher_skip(name, tokens, index, None)
+            index, current, error, runs = _launcher_skip(
+                name, tokens, index, current
+            )
             if error is not None:
-                return 0, UNRESOLVABLE_PROGRAM, tokens
+                return 0, UNRESOLVABLE_PROGRAM, tokens, current
             if not runs:
                 return None
             continue
-        return index, name, tokens[index + 1 :]
+        return index, name, tokens[index + 1 :], current
     return None
 
 
@@ -3143,13 +3295,85 @@ def _git_external_action(rest: list[str]) -> str | None:
     return None
 
 
+_PIP_READONLY_SUBCOMMANDS = {"list", "show", "freeze", "check", "help"}
+# MFP-0052：外部动作识别额外覆盖的 launcher 形态。读/写路径分类仍只
+# 使用 ``_LAUNCHER_PREFIXES``（xargs 等对读语义的建模超出最小门卫范围）。
+_EXTERNAL_LAUNCHER_PREFIXES = _LAUNCHER_PREFIXES | {
+    "setsid",
+    "timeout",
+    "xargs",
+}
+_EXTERNAL_LAUNCHER_FLAGS: dict[str, set[str]] = {
+    "setsid": {"-f", "--fork", "-w", "--wait", "-c", "--ctty"},
+    "timeout": {"-v", "--verbose", "--foreground", "--preserve-status"},
+    "xargs": {
+        "-0",
+        "--null",
+        "-r",
+        "--no-run-if-empty",
+        "-t",
+        "--verbose",
+        "-p",
+        "--interactive",
+        "-x",
+        "--exit",
+        "-o",
+        "--open-tty",
+        "--show-limits",
+    },
+}
+_EXTERNAL_LAUNCHER_VALUE_OPTIONS: dict[str, set[str]] = {
+    "timeout": {"-s", "--signal", "-k", "--kill-after"},
+    "xargs": {
+        "-a",
+        "--arg-file",
+        "-d",
+        "--delimiter",
+        "-E",
+        "--eof",
+        "-I",
+        "--replace",
+        "-L",
+        "--max-lines",
+        "-n",
+        "--max-args",
+        "-P",
+        "--max-procs",
+        "-s",
+        "--max-chars",
+        "--process-slot-var",
+    },
+}
+_EXTERNAL_LAUNCHER_NO_EXEC: dict[str, set[str]] = {
+    "setsid": {"--help", "--version"},
+    "timeout": {"--help", "--version"},
+    "xargs": {"--help", "--version"},
+}
+
+
+def _pip_external_action(rest: list[str]) -> str | None:
+    """pip 子命令最小分类：只读子命令不按外部动作误伤（N6）。
+
+    ``install/download/uninstall`` 等（含带全局选项的写法）保守按 install
+    处理；``list/show/freeze/check/help`` 与 ``--version`` 为只读。
+    """
+    positionals = [token.strip("'\"") for token in rest if not token.startswith("-")]
+    if not positionals:
+        return None
+    if positionals[0] in _PIP_READONLY_SUBCOMMANDS:
+        return None
+    return "install"
+
+
 def _python_external_action(rest: list[str]) -> str | None:
     index = 0
     while index < len(rest):
         token = rest[index]
         if token == "-m" and index + 1 < len(rest):
             module = Path(rest[index + 1].strip("'\"")).name.lower()
-            if module in {"pip", "pip3", "uv", "pipx", "poetry", "conda"}:
+            if module in {"pip", "pip3"}:
+                return _pip_external_action(rest[index + 2 :])
+            if module in {"uv", "pipx", "poetry", "conda"}:
                 return "install"
             return None
         if token in {"-c"} and index + 1 < len(rest):
@@ -3165,26 +3389,121 @@ def _python_external_action(rest: list[str]) -> str | None:
     return None
 
 
-def _external_action(
-    command: str, *, depth: int = 0, seen: set[str] | None = None
-) -> str | None:
-    """识别 maintainer 的外部/不可逆动作（DP-ROLE-01 §7.1）。
+def _external_launcher_skip(
+    name: str, tokens: list[str], index: int
+) -> tuple[int, str | None, bool]:
+    """跳过外部动作识别用 launcher 选项；返回 (下一 token, error, 是否执行命令)。"""
+    if name in _LAUNCHER_PREFIXES:
+        next_index, _base, error, runs = _launcher_skip(name, tokens, index, None)
+        return next_index, error, runs
+    flags = _EXTERNAL_LAUNCHER_FLAGS.get(name, set())
+    values = _EXTERNAL_LAUNCHER_VALUE_OPTIONS.get(name, set())
+    no_exec = _EXTERNAL_LAUNCHER_NO_EXEC.get(name, set())
+    cursor = index + 1
+    while cursor < len(tokens):
+        token = tokens[cursor]
+        if token == "--":
+            cursor += 1
+            break
+        if not token.startswith("-") or token == "-":
+            break
+        key, sep, _value = token.partition("=")
+        if token in no_exec or (sep and key in no_exec):
+            return cursor + 1, None, False
+        if token in flags or (sep and key in flags):
+            cursor += 1
+            continue
+        attached_value: str | None = None
+        if (
+            not token.startswith("--")
+            and len(token) > 2
+            and token[:2] in values
+        ):
+            attached_value = token[2:]
+            key = token[:2]
+        if token in values or (sep and key in values) or attached_value is not None:
+            if attached_value is not None or sep:
+                cursor += 1
+            else:
+                if cursor + 1 >= len(tokens):
+                    return cursor, f"{name} 选项 {token} 缺少参数，保守拒绝", False
+                cursor += 2
+            continue
+        return cursor, f"{name} 选项 {token} 无法静态解析，保守拒绝", False
+    if name == "timeout":
+        if cursor >= len(tokens):
+            return cursor, f"{name} 缺少超时时间与命令，保守拒绝", False
+        cursor += 1  # timeout 的首个位置参数是超时时长，不是命令
+    if cursor >= len(tokens):
+        if name == "xargs":
+            # 无命令时 xargs 默认执行 echo，不构成外部动作。
+            return cursor, None, False
+        return cursor, f"{name} 缺少命令，保守拒绝", False
+    return cursor, None, True
 
-    覆盖 git 全局选项/包装器（-C/-c/--git-dir/--work-tree）、sh/bash -c、
-    python -m pip、pipx/uvx/npx、nc/telnet 等；无法静态判定的内联脚本
-    涉及外部关键字时 fail-closed。这些动作不随 maintainer root 自动授权。
+
+def _contains_external_program(tokens: list[str]) -> bool:
+    """参数/子命令中是否出现外部动作候选程序（未知包装保守拒绝）。"""
+    for token in tokens:
+        name = Path(token.strip("'\"")).name
+        if (
+            name in _EXTERNAL_LAUNCHER_PREFIXES
+            or name in EXTERNAL_PROGRAMS
+            or name in BASH_SHELLS
+            or name in {"git", "pip", "pip3"}
+            or re.fullmatch(r"python[0-9.]*", name)
+        ):
+            return True
+    return False
+
+
+def _external_program_at(
+    tokens: list[str],
+) -> tuple[int, str, list[str], bool] | None:
+    """返回外部动作识别用的首个程序与是否经过 launcher 包装。"""
+    index = 0
+    wrapped = False
+    while index < len(tokens):
+        raw = tokens[index]
+        name = Path(raw.strip("'\"")).name
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", raw):
+            index += 1
+            continue
+        if name in _EXTERNAL_LAUNCHER_PREFIXES:
+            wrapped = True
+            index, error, runs = _external_launcher_skip(name, tokens, index)
+            if error is not None:
+                return 0, UNRESOLVABLE_PROGRAM, tokens, wrapped
+            if not runs:
+                return None
+            continue
+        return index, name, tokens[index + 1 :], wrapped
+    return None
+
+
+def _external_action_info(
+    command: str, *, depth: int = 0, seen: set[str] | None = None
+) -> tuple[str | None, bool]:
+    """识别外部动作，并标记是否经 launcher 包装（MFP-0052）。
+
+    返回值 ``(action, wrapped)``：``action`` 为空表示未发现外部动作；
+    ``wrapped`` 为 True 表示命令经 sudo/env/command/nohup/time/nice/stdbuf/
+    xargs/setsid/timeout 等 launcher 包装（或包装形态无法证明），授权后
+    也只允许直接形式。
     """
     if seen is None:
         seen = set()
     if depth > MAX_SHELL_DEPTH or command in seen:
-        return "无法判定的嵌套外部动作"
+        return "无法判定的嵌套外部动作", True
     seen.add(command)
     for segment in _command_segments(command):
         tokens = _bash_tokens(segment)
-        program = _program_at(tokens)
+        program = _external_program_at(tokens)
         if program is None:
             continue
-        index, name, rest = program
+        index, name, rest, wrapped = program
+        if name == UNRESOLVABLE_PROGRAM:
+            return "无法判定的 launcher 外部动作", True
         if name in BASH_SHELLS:
             nested = _nested_shell_parts(tokens, index)
             if nested == SHELL_OPTIONS_UNSAFE:
@@ -3196,41 +3515,66 @@ def _external_action(
                 if next_index < len(tokens):
                     # `bash -c git push`（无引号）只取下一个 token 会漏掉参数
                     nested_command = " ".join(tokens[next_index - 1 :])
-                action = _external_action(
+                action, inner_wrapped = _external_action_info(
                     nested_command, depth=depth + 1, seen=seen
                 )
                 if action is not None:
-                    return action
+                    return action, wrapped or inner_wrapped
             continue
         if name in {"python", "python3"} or re.fullmatch(r"python[0-9.]*", name):
             action = _python_external_action(rest)
             if action is not None:
-                return action
+                return action, wrapped
             continue
         if name == "git":
             action = _git_external_action(rest)
             if action is not None:
-                return action
+                return action, wrapped
+            continue
+        if name in {"pip", "pip3"}:
+            action = _pip_external_action(rest)
+            if action is not None:
+                return action, wrapped
             continue
         if name in EXTERNAL_PROGRAMS:
             if name in {"npm", "pnpm", "yarn"}:
                 sub = next((item for item in rest if not item.startswith("-")), "")
                 if sub in {"install", "i", "add", "ci"}:
-                    return "install"
+                    return "install", wrapped
                 continue
-            return EXTERNAL_PROGRAMS[name]
+            return EXTERNAL_PROGRAMS[name], wrapped
         if name == "uv" and rest:
             first = next((item for item in rest if not item.startswith("-")), "")
             if first == "tool" or first in EXTERNAL_UV_SUBCOMMANDS:
-                return "install"
+                return "install", wrapped
         elif name == "mf" and rest:
             if any(item in {"--help", "-h"} for item in rest):
                 # GUARD-R02：help 只读，不视为外部或不可逆动作
                 continue
             action = next((item for item in rest if not item.startswith("-")), "")
             if action in EXTERNAL_MF_ACTIONS:
-                return f"mf {action}"
-    return None
+                return f"mf {action}", wrapped
+        elif (
+            name in BASH_READ_COMMANDS
+            or name in BASH_WRITE_COMMANDS
+            or name in CONTROL_PROGRAMS
+            or name in READ_TOOL_PROGRAMS
+        ):
+            continue
+        else:
+            # 未知程序可能把外部动作作为参数/子命令执行（如未登记 launcher）；
+            # 出现外部动作候选时无法证明，fail-closed（A3 未知形态）。
+            if _contains_external_program(rest):
+                return "无法判定的嵌套外部动作", True
+    return None, False
+
+
+def _external_action(
+    command: str, *, depth: int = 0, seen: set[str] | None = None
+) -> str | None:
+    """识别 maintainer 的外部/不可逆动作（DP-ROLE-01 §7.1）。"""
+    action, _wrapped = _external_action_info(command, depth=depth, seen=seen)
+    return action
 
 
 ROLE_ADMIN_ACTIONS = {
@@ -3252,12 +3596,41 @@ def _role_admin_action(command: str) -> str | None:
         program = _program_at(tokens)
         if program is None:
             continue
-        _index, name, rest = program
+        _index, name, rest, _base = program
         if name not in {"mf", "mf.exe"}:
             continue
         positional = [item.strip("'\"") for item in rest if not item.startswith("-")]
         if len(positional) >= 2 and (positional[0], positional[1]) in ROLE_ADMIN_ACTIONS:
             return f"mf {positional[0]} {positional[1]}"
+    return None
+
+
+def _archive_move_command_error(command: str, role: str) -> str | None:
+    """T106/0036：archive move 是命令级用户授权的写操作，角色侧 fail-closed。
+
+    manager/maintainer 由 CLI 授权门校验 ``--authorized-by/--reason``（AI 不得
+    自授权）；worker/designer 不得调用。guard 不放宽 archive 写路径，本检查
+    只增加角色防线（命令内受控迁移是唯一通道）。
+    """
+    if role in {"manager", "maintainer"}:
+        return None
+    for segment in _command_segments(command):
+        program = _segment_program(segment)
+        if program is None:
+            continue
+        name, rest = program
+        if name not in {"mf", "mf.exe", "meta_flow", "meta_flow.cli"}:
+            continue
+        positional = [item.strip("'\"") for item in rest if not item.startswith("-")]
+        if (
+            len(positional) >= 2
+            and positional[0] == "archive"
+            and positional[1] == "move"
+        ):
+            return (
+                "archive move 只允许 manager/maintainer 在命令级用户授权下执行；"
+                f"{role} 不得迁移归档（fail-closed）"
+            )
     return None
 
 
@@ -4235,6 +4608,11 @@ _LAUNCHER_FLAGS: dict[str, set[str]] = {
         "-s",
         "-i",
         "-P",
+        # F1（T102 返工）：-k/--reset-timestamp 可与命令同用（sudo -k cmd），
+        # 只重置凭据缓存，不改变“后续命令会被执行”；按 flag 跳过并继续解析
+        # 后续程序，避免被当作 no-exec 吞掉整条命令（外部动作/chdir 绕过）。
+        "-k",
+        "--reset-timestamp",
         "--askpass",
         "--background",
         "--non-interactive",
@@ -4292,7 +4670,6 @@ _LAUNCHER_NO_EXEC: dict[str, set[str]] = {
     "sudo": {
         "-v",
         "-V",
-        "-k",
         "-K",
         "-l",
         "--list",
@@ -4300,7 +4677,6 @@ _LAUNCHER_NO_EXEC: dict[str, set[str]] = {
         "--edit",
         "--validate",
         "--remove-timestamp",
-        "--reset-timestamp",
         "--version",
         "--help",
     },
@@ -4874,20 +5250,64 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
         )
     delivery = _worker_delivery(role_root) if role == "worker" else None
     tasks: list[dict[str, Any]] = []
+    reporting: list[dict[str, Any]] = []
     if role == "worker" and delivery:
         tasks = _active_tasks(contract, delivery)
+        reporting = _reporting_tasks(contract, delivery, payload.get("session_id"))
     elif role == "designer":
         tasks = _designer_tasks(contract)
-    audit_task = str(tasks[0].get("id")) if tasks else "无"
+    write_tasks = tasks + [task for task in reporting if task not in tasks]
+    audit_task = str(tasks[0].get("id")) if tasks else (
+        str(reporting[0].get("id")) if reporting else "无"
+    )
     authorized_external = False
     # ROLE-R18：外部/不可逆动作仅 manager/maintainer 可经用户确认授权执行；
     # designer/worker 不具备外部动作授权（git push 仍由 branch guard 校验当前分支）。
-    external = _external_action(command)
+    external, external_wrapped = _external_action_info(command)
     if external == "python -c 外部动作":
         lowered = command.lower()
         if "git" in lowered and "push" in lowered:
             # 交给 branch guard 的解释器内联 push 校验（fail-closed）
             external = "git push"
+    if (
+        external is not None
+        and external_wrapped
+        and role in {"manager", "maintainer"}
+    ):
+        # MFP-0052：launcher 包装的外部动作无法证明执行形态；授权只覆盖
+        # 直接形式，不得用包装器绕过（INV-2）。该授权绕过只针对具备外部
+        # 授权的 manager/maintainer；worker/designer 的外部动作由既有角色门
+        # 拒绝，git push 仍由 branch guard 校验当前分支（既有 allow 不回归）。
+        # branch guard 能给出的更具体拒绝原因（如“不是当前分支”）一并保留。
+        push_error = _git_push_command_error(
+            command,
+            cwd,
+            role=role,
+            role_root=role_root,
+            allow_unobservable=False,
+            contract=contract,
+        )
+        detail = f"；{push_error}" if push_error else ""
+        reason = (
+            f"launcher 包装的外部动作（{external}）不适用用户授权（MFP-0052）："
+            "sudo/env/command/nohup/time/nice/stdbuf/xargs/setsid/timeout 等"
+            "包装无法证明执行形态；请由用户在终端直接执行，或改用 guard "
+            "可证明的直接形式（如直接 git push ...）并取得授权；"
+            f"未知包装形态保守拒绝（fail-closed）{detail}"
+        )
+        _audit_guard(
+            contract,
+            role=role,
+            task=audit_task,
+            tool="Bash",
+            decision="deny",
+            command=command,
+            reason=reason,
+            project_id=project_id,
+        )
+        return _deny_with_hint(
+            reason, contract=contract, role=role, role_root=role_root
+        )
     if external is not None:
         if role in {"designer", "worker"} and external in {
             "network",
@@ -4931,7 +5351,8 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
             return _deny_with_hint(
                 f"{role} 不具备外部动作授权（{external}）："
                 "外部/不可逆动作仅 manager/maintainer 可在用户显式确认后执行；"
-                "无授权 BLOCKED，不得静默执行",
+                "无授权 BLOCKED，不得静默执行；无法证明的包装形态保守拒绝"
+                "（fail-closed）",
                 contract=contract,
                 role=role,
                 role_root=role_root,
@@ -4986,6 +5407,21 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
             return _deny_with_hint(
                 reason, contract=contract, role=role, role_root=role_root
             )
+    archive_move_error = _archive_move_command_error(command, role)
+    if archive_move_error is not None:
+        _audit_guard(
+            contract,
+            role=role,
+            task=audit_task,
+            tool="Bash",
+            decision="deny",
+            command=command,
+            reason=archive_move_error,
+            project_id=project_id,
+        )
+        return _deny_with_hint(
+            archive_move_error, contract=contract, role=role, role_root=role_root
+        )
     # SP-04：可证明解析的 git push 只允许当前分支（fail-closed）。
     # maintainer 已获用户显式外部授权时视为“用户显式授权 push”（uncovered 范围），
     # 仅在无法观察当前分支时豁免；可观察仓库仍校验目标 = 当前分支。
@@ -5213,11 +5649,12 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
                     )
                 if not delivery:
                     return f"交付库缺少 delivery.yaml，无法确定任务作用域: {role_root}"
-                task = _bundle_match(relative, tasks)
+                task = _bundle_match(relative, write_tasks)
                 if task is None:
                     return (
-                        "worker 只能写自己 in_progress 任务的 bundle；"
-                        "提交后不可编辑；review NEEDS_REWORK 后用 mf task rework <id> 开始，"
+                        "worker 只能写自己 in_progress 或 blocked 上报任务的 bundle；"
+                        "提交后不可编辑；blocked 仅可写 handoff.md 上报；"
+                        "review NEEDS_REWORK 后用 mf task rework <id> 开始，"
                         "不要用 mf task start"
                     )
                 stage = _task_current_stage(task)
@@ -5257,12 +5694,12 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
                 return f"交付库缺少 delivery.yaml，无法确定任务作用域: {role_root}"
             if path.is_relative_to(role_root):
                 relative = path.relative_to(role_root).as_posix()
-                for task in tasks:
+                for task in write_tasks:
                     if _matches(
                         relative, [str(item) for item in task.get("forbidden") or []]
                     ):
                         return f"路径在任务 forbidden 内: {relative}"
-                if _delivery_write_allowed(relative, tasks, base=role_root):
+                if _delivery_write_allowed(relative, write_tasks, base=role_root):
                     return None
                 return (
                     "worker 写入不在当前任务 allowed_paths 内: "
@@ -5315,6 +5752,8 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
                     )
                 if not delivery:
                     return f"交付库缺少 delivery.yaml，无法确定任务作用域: {role_root}"
+                if _reporting_handoff_match(relative, reporting) is not None:
+                    return None
                 if (
                     _bundle_match(relative, tasks) is not None
                     or _review_target_match(relative, tasks) is not None
@@ -5326,6 +5765,13 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
                     )
                     is not None
                     or _verifier_bundle_match(relative, tasks) is not None
+                    or _task_input_match(
+                        relative,
+                        tasks,
+                        contract,
+                        session_id=payload.get("session_id"),
+                    )
+                    is not None
                 ):
                     return None
                 review_output = _review_output_match(relative, tasks)
@@ -5353,6 +5799,8 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
                 return None
             if path.is_relative_to(role_root):
                 relative = path.relative_to(role_root).as_posix()
+                if _reporting_local_handoff(relative, reporting):
+                    return None
                 if not _delivery_read_allowed(
                     relative,
                     tasks,
@@ -5405,6 +5853,13 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
                 )
                 is not None
                 or _verifier_bundle_match(relative, tasks) is not None
+                or _task_input_match(
+                    relative,
+                    tasks,
+                    contract,
+                    session_id=payload.get("session_id"),
+                )
+                is not None
                 or _review_output_match(relative, tasks) is not None
             ):
                 return True
@@ -5493,11 +5948,16 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
         return None
     delivery = _worker_delivery(role_root) if role == "worker" else None
     tasks: list[dict[str, Any]] = []
+    reporting: list[dict[str, Any]] = []
     if role == "worker" and delivery:
         tasks = _active_tasks(contract, delivery)
+        reporting = _reporting_tasks(contract, delivery, payload.get("session_id"))
     elif role == "designer":
         tasks = _designer_tasks(contract)
-    audit_task = str(tasks[0].get("id")) if tasks else "无"
+    write_tasks = tasks + [task for task in reporting if task not in tasks]
+    audit_task = str(tasks[0].get("id")) if tasks else (
+        str(reporting[0].get("id")) if reporting else "无"
+    )
     anchor_error = _anchor_identity_error(cwd, payload.get("session_id"))
     role_identity = _role_project_identity(
         role, role_root, cwd, payload.get("session_id")
@@ -5568,7 +6028,8 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
             if path.is_relative_to(contract):
                 relative = path.relative_to(contract).as_posix()
                 if (
-                    _bundle_match(relative, tasks) is not None
+                    _reporting_handoff_match(relative, reporting) is not None
+                    or _bundle_match(relative, tasks) is not None
                     or _review_target_match(relative, tasks) is not None
                     or _review_output_match(relative, tasks) is not None
                 ):
@@ -5661,11 +6122,12 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
                     return deny(
                         f"交付库缺少 delivery.yaml，无法确定任务作用域: {role_root}"
                     )
-                task = _bundle_match(relative, tasks)
+                task = _bundle_match(relative, write_tasks)
                 if task is None:
                     return deny(
-                        "worker 只能写自己 in_progress 任务的 bundle；"
-                        "提交后不可编辑；review NEEDS_REWORK 后用 mf task rework <id> 开始，"
+                        "worker 只能写自己 in_progress 或 blocked 上报任务的 bundle；"
+                        "提交后不可编辑；blocked 仅可写 handoff.md 上报；"
+                        "review NEEDS_REWORK 后用 mf task rework <id> 开始，"
                         "不要用 mf task start"
                     )
                 stage = _task_current_stage(task)
@@ -5709,7 +6171,7 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
                 return deny(f"交付库缺少 delivery.yaml，无法确定任务作用域: {root}")
             if path.is_relative_to(root):
                 relative = path.relative_to(root).as_posix()
-                for task in tasks:
+                for task in write_tasks:
                     if _matches(
                         relative, [str(item) for item in task.get("forbidden") or []]
                     ):
@@ -5717,7 +6179,7 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
                 # R10/MFP-0025/MFP-0030：本地 MFP、当前任务本地副本与
                 # 构建产物（gitignored 运行时目录）是受控 write 白名单，
                 # 带审计；其余仍只允许 allowed_paths。
-                if _delivery_write_allowed(relative, tasks, base=root):
+                if _delivery_write_allowed(relative, write_tasks, base=root):
                     return allow()
                 return deny(
                     "worker 写入不在当前任务 allowed_paths 内；提交后不可编辑；"
@@ -5767,6 +6229,8 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
                 return deny(
                     f"交付库缺少 delivery.yaml，无法确定任务作用域: {role_root}"
                 )
+            if _reporting_handoff_match(relative, reporting) is not None:
+                return allow()
             if _bundle_match(relative, tasks) is not None:
                 return allow()
             if _review_target_match(relative, tasks) is not None:
@@ -5783,6 +6247,16 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
                 return allow()
             if _verifier_bundle_match(relative, tasks) is not None:
                 return allow()
+            if (
+                _task_input_match(
+                    relative,
+                    tasks,
+                    contract,
+                    session_id=payload.get("session_id"),
+                )
+                is not None
+            ):
+                return allow()
             review_output = _review_output_match(relative, tasks)
             if review_output is not None and Path(relative).name in {
                 "review.md",
@@ -5790,8 +6264,8 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
             }:
                 return allow()
             return deny(
-                "worker 只能读任务包/自己的 bundle、评审目标、review/verify "
-                "review_scope 或返工评审输出"
+                "worker 只能读任务包/自己的 bundle、任务 inputs/must_read、"
+                "评审目标、review/verify review_scope 或返工评审输出"
             )
         if role == "designer":
             if relative.startswith("archive/"):
@@ -5811,6 +6285,8 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
             return deny(f"交付库缺少 delivery.yaml，无法确定任务作用域: {root}")
         if path.is_relative_to(root):
             relative = path.relative_to(root).as_posix()
+            if _reporting_local_handoff(relative, reporting):
+                return allow()
             if _delivery_read_allowed(
                 relative,
                 tasks,

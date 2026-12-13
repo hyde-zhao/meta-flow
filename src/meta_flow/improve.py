@@ -178,7 +178,7 @@ def _next_id(directory: Path, prefix: str = "MFP") -> str:
     pattern = re.compile(rf"^{prefix}-([0-9]{{4}})\.yaml$")
     numbers = [
         int(match.group(1))
-        for path in directory.glob(f"{prefix}-*.yaml")
+        for path in directory.rglob(f"{prefix}-*.yaml")
         if (match := pattern.fullmatch(path.name))
     ]
     return f"{prefix}-{max(numbers, default=0) + 1:04d}"
@@ -195,7 +195,7 @@ def _next_local_id(directory: Path, project_id: str) -> str:
     pattern = re.compile(rf"^MFP-{re.escape(slug)}-([0-9]{{4}})\.yaml$")
     numbers = [
         int(match.group(1))
-        for path in directory.glob(f"MFP-{slug}-*.yaml")
+        for path in directory.rglob(f"MFP-{slug}-*.yaml")
         if (match := pattern.fullmatch(path.name))
     ]
     return f"MFP-{slug}-{max(numbers, default=0) + 1:04d}"
@@ -525,14 +525,110 @@ def project_kind(project: str | Path) -> str:
     return "production"
 
 
+# MFP 字段分层（MFP-0009 A1）：契约/提案层只保存契约事实与引用映射
+# （id/title/source/priority/acceptance/inbox_ref/映射）；实施细节
+# （problem/context/evidence/affected/testing_plan/rollback/privacy）与实施状态
+# （status/lifecycle/classification/resolution/digest/...）只存在全局 inbox
+# 传输快照与实施层，契约层不校验也不保存。
+CONTRACT_FIELDS: tuple[str, ...] = (
+    "id",
+    "title",
+    "priority",
+    "category",
+    "acceptance",
+    "source",
+    # 传输/实施引用映射：契约层只存指针，实施后回填记录与 resolution。
+    "inbox_ref",
+    "source_record",
+    "resolution",
+    # 重编号审计映射。
+    "original_id",
+    "source_project",
+    "renumbered_at",
+    "renumber_reason",
+    # 提案层评估记录（manager triage；非实施状态）。
+    "triage",
+    "decision",
+    "decision_note",
+    "target",
+)
+IMPLEMENTATION_FIELDS: tuple[str, ...] = (
+    "problem",
+    "context",
+    "testing_plan",
+    "rollback",
+    "privacy",
+    "status",
+    "classification",
+    "lifecycle",
+    "digest",
+    "submitted_at",
+    "imported_from",
+    "imported_at",
+    "archive_ref",
+    "archived_at",
+)
+# 兼容别名（1.3.6 S1 引入的旧名）；新代码使用 CONTRACT_FIELDS。
+PROPOSAL_FIELDS: tuple[str, ...] = CONTRACT_FIELDS
+
+
+def contract_view(data: dict[str, Any]) -> dict[str, Any]:
+    """只保留契约层字段的视图（白名单；实施细节不落契约层）。"""
+    return {
+        key: value for key, value in data.items() if key in CONTRACT_FIELDS
+    }
+
+
+def implementation_view(data: dict[str, Any]) -> dict[str, Any]:
+    """只保留实施层/传输层字段的视图（契约白名单之外的全部字段）。"""
+    return {
+        key: value for key, value in data.items() if key not in CONTRACT_FIELDS
+    }
+
+
+def split_mfp_fields(data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """按契约层/实施层拆分 MFP 字段（MFP-0009）。
+
+    契约层 = ``CONTRACT_FIELDS`` 白名单命中；其余（实施细节/状态/未知扩展）
+    只在全局 inbox 传输快照与实施层保存。
+    """
+    return contract_view(data), implementation_view(data)
+
+
+def proposal_view(data: dict[str, Any]) -> dict[str, Any]:
+    """契约/提案层视图（等价 ``contract_view``，保留旧 API 名称）。"""
+    return contract_view(data)
+
+
+def _delivery_package(
+    data: dict[str, Any],
+    *,
+    project_id: str,
+    mfp_id: str,
+    status: str,
+) -> dict[str, Any]:
+    """构造传递层完整快照：全部字段 + 统一注入的实施字段（不改提案层实现细节）。"""
+    package = {
+        key: value for key, value in data.items() if not str(key).startswith("_")
+    }
+    package["status"] = status
+    dedupe_key = f"{project_id}:{mfp_id}"
+    lifecycle = package.get("lifecycle")
+    if not isinstance(lifecycle, dict):
+        lifecycle = {}
+    lifecycle.update({"dedupe_key": dedupe_key, "lifecycle_status": status})
+    package["lifecycle"] = lifecycle
+    return package
+
+
 def _base_package(mfp_id: str, title: str, project_id: str, role: str) -> dict[str, Any]:
+    """契约层最小包：只含契约字段（MFP-0009）；实施细节由提案者在草稿中补充，
+    submit 后进入全局 inbox 完整快照，契约层回写只保留契约字段与 inbox_ref。"""
     return {
         "id": mfp_id,
         "title": title,
-        "status": "draft",
         "priority": "should",
         "category": "feature",
-        "classification": "undecided",
         "source": {
             "project": project_id,
             "role": role,
@@ -542,28 +638,7 @@ def _base_package(mfp_id: str, title: str, project_id: str, role: str) -> dict[s
             "platform": sys.platform,
             "agent": role,
         },
-        "problem": "",
-        "context": {
-            "scenario": "",
-            "reproduction": [],
-            "expected": "",
-            "actual": "",
-            "evidence": [],
-            "affected": [],
-        },
         "acceptance": [],
-        "testing_plan": "",
-        "rollback": "",
-        "privacy": {"sanitized": False, "removed": []},
-        "source_record": None,
-        "resolution": {
-            "version": None,
-            "commit": None,
-            "tests": [],
-            "verified_by": None,
-            "verified_at": None,
-            "note": None,
-        },
     }
 
 
@@ -601,10 +676,6 @@ def new_improvement(
         mfp_id = _next_id(target)
     data = _base_package(mfp_id, title, project_id, role)
     data["source"]["project_id"] = project_id
-    data["lifecycle"] = {
-        "dedupe_key": f"{project_id}:{mfp_id}",
-        "lifecycle_status": "draft",
-    }
     path = target / f"{mfp_id}.yaml"
     _dump(path, data)
     if local:
@@ -776,16 +847,15 @@ def find_improvement(
     raise ImproveError(f"找不到改进包: {mfp_id}（scope={scope}）")
 
 
-def validate_improvement(
+def _validate_identity_fields(
     data: dict[str, Any],
     *,
-    project_id: str | None = None,
-    project_kind: str | None = None,
+    project_id: str | None,
+    project_kind: str | None,
 ) -> list[str]:
+    """id 命名空间与 source 来源校验（契约层/实施层共用）。"""
     errors: list[str] = []
-    context = data.get("context")
     source = data.get("source")
-    privacy = data.get("privacy")
     mfp_id = str(data.get("id") or "").strip()
     if mfp_id:
         try:
@@ -804,27 +874,6 @@ def validate_improvement(
                         f"MFP ID 项目段 {_id_project(mfp_id)} 与当前项目 "
                         f"{project_id} 不一致（N3）"
                     )
-    if not str(data.get("title") or "").strip():
-        errors.append("缺少 title")
-    if not str(data.get("problem") or "").strip():
-        errors.append("缺少 problem")
-    if not isinstance(context, dict):
-        errors.append("缺少 context")
-    else:
-        if not context.get("reproduction"):
-            errors.append("缺少 context.reproduction")
-        if not str(context.get("expected") or "").strip():
-            errors.append("缺少 context.expected")
-        if not str(context.get("actual") or "").strip():
-            errors.append("缺少 context.actual")
-        if not context.get("affected"):
-            errors.append("缺少 context.affected")
-        if not context.get("evidence"):
-            errors.append("缺少 context.evidence")
-    if not isinstance(data.get("acceptance"), list) or not data["acceptance"]:
-        errors.append("缺少 acceptance")
-    if not str(data.get("testing_plan") or "").strip():
-        errors.append("缺少 testing_plan")
     if not isinstance(source, dict):
         errors.append("缺少 source")
     else:
@@ -842,6 +891,62 @@ def validate_improvement(
                 f"source.project={source.get('project')!r} 与当前项目 {project_id} "
                 "不一致（N8 伪造来源；需显式 --renumber）"
             )
+    return errors
+
+
+def validate_contract_improvement(
+    data: dict[str, Any],
+    *,
+    project_id: str | None = None,
+    project_kind: str | None = None,
+) -> list[str]:
+    """契约层最小校验（MFP-0009）：只要求契约字段，不强制实施细节。
+
+    契约层字段：id/title/source/priority/acceptance + inbox_ref/映射；
+    problem/context/testing_plan/rollback/privacy 等实施细节不在本层校验。
+    """
+    errors = _validate_identity_fields(
+        data, project_id=project_id, project_kind=project_kind
+    )
+    if not str(data.get("title") or "").strip():
+        errors.append("缺少 title")
+    if not str(data.get("priority") or "").strip():
+        errors.append("缺少 priority")
+    acceptance = data.get("acceptance")
+    if not isinstance(acceptance, list) or not acceptance:
+        errors.append("缺少 acceptance")
+    for key in ("inbox_ref", "source_record", "original_id", "source_project"):
+        value = data.get(key)
+        if value is not None and not isinstance(value, str):
+            errors.append(f"{key} 必须是字符串")
+    triage = data.get("triage")
+    if triage is not None and not isinstance(triage, dict):
+        errors.append("triage 必须是映射")
+    return errors
+
+
+def validate_implementation_improvement(data: dict[str, Any]) -> list[str]:
+    """传递层/实施层完整校验：契约字段 + 实施细节（submit/import/archive 使用）。"""
+    errors: list[str] = []
+    context = data.get("context")
+    privacy = data.get("privacy")
+    if not str(data.get("problem") or "").strip():
+        errors.append("缺少 problem")
+    if not isinstance(context, dict):
+        errors.append("缺少 context")
+    else:
+        if not context.get("reproduction"):
+            errors.append("缺少 context.reproduction")
+        if not str(context.get("expected") or "").strip():
+            errors.append("缺少 context.expected")
+        if not str(context.get("actual") or "").strip():
+            errors.append("缺少 context.actual")
+        if not context.get("affected"):
+            errors.append("缺少 context.affected")
+        if not context.get("evidence"):
+            errors.append("缺少 context.evidence")
+    if not str(data.get("testing_plan") or "").strip():
+        errors.append("缺少 testing_plan")
     lifecycle = data.get("lifecycle")
     if lifecycle is not None:
         if not isinstance(lifecycle, dict):
@@ -873,6 +978,24 @@ def validate_improvement(
     return errors
 
 
+def validate_improvement(
+    data: dict[str, Any],
+    *,
+    project_id: str | None = None,
+    project_kind: str | None = None,
+    level: str = "full",
+) -> list[str]:
+    """分层校验：``level=contract`` 只校验契约字段；``full`` 另校验实施细节。"""
+    if level not in {"contract", "full"}:
+        raise ImproveError(f"validate level 非法: {level}（contract|full）", 3)
+    errors = validate_contract_improvement(
+        data, project_id=project_id, project_kind=project_kind
+    )
+    if level == "full":
+        errors.extend(validate_implementation_improvement(data))
+    return errors
+
+
 def _safe_dir(directory: Path, base: Path) -> Path:
     if directory.is_symlink():
         raise ImproveError(f"MFP 目录不得为符号链接: {directory}", 3)
@@ -898,6 +1021,26 @@ def _safe_target(directory: Path, mfp_id: str, *, base: Path | None = None) -> P
     return target
 
 
+def _has_implementation_details(data: dict[str, Any]) -> bool:
+    """是否包含非空实施细节（用于契约层同 ID 冲突判定）。"""
+    for key in ("problem", "context", "testing_plan", "rollback"):
+        value = data.get(key)
+        if value not in (None, "", [], {}):
+            return True
+    return False
+
+
+def _proposal_conflict(existing: dict[str, Any], incoming: dict[str, Any]) -> bool:
+    """契约层同 ID 冲突判定（MFP-0009）。
+
+    - 双方都带实施细节（历史/传递快照）时按完整内容比较，保留 N2 保护；
+    - 至少一方已收敛为契约摘要时只比较契约字段（实施细节只存 inbox 快照）。
+    """
+    if _has_implementation_details(existing) and _has_implementation_details(incoming):
+        return not _same_content(existing, incoming)
+    return not _same_content(contract_view(existing), contract_view(incoming))
+
+
 def _ensure_mfp_target(
     directory: Path,
     data: dict[str, Any],
@@ -910,6 +1053,7 @@ def _ensure_mfp_target(
     mover_role: str,
     action: str,
     ledger_base: Path | None = None,
+    contract_layer: bool = False,
 ) -> tuple[Path, str, str]:
     """同 ID 保护（DP §3.1D）：noop / write / renumber；绝不覆盖不同内容。"""
     mfp_id = _safe_mfp_id(str(data.get("id") or ""))
@@ -917,7 +1061,12 @@ def _ensure_mfp_target(
     if not target.is_file():
         return target, mfp_id, "write"
     existing = _load(target)
-    if _same_content(existing, data):
+    conflict = (
+        _proposal_conflict(existing, data)
+        if contract_layer
+        else not _same_content(existing, data)
+    )
+    if not conflict:
         return target, mfp_id, "noop"
     if not renumber:
         raise ImproveError(
@@ -967,37 +1116,78 @@ def submit_improvement(
     *,
     actor_role: str | None = None,
 ) -> Path:
-    """提交 MFP 到全局 inbox：校验后写 ``inbox/<project_id>/``，保留草稿（DP §3.1B）。"""
+    """提交 MFP 到全局 inbox（MFP-0009）。
+
+    - 全局 inbox 保存**完整传输快照**（提案字段 + 实施细节 + status/lifecycle/
+      inbox_ref/digest/submitted_at）；
+    - 契约/提案层文件只回写契约字段 + ``inbox_ref`` 指针（不写 status/lifecycle/
+      digest/problem/context 等实施细节）；
+    - 提案层已收敛（只有契约字段）时，重新提交从既有 inbox 快照补齐实施细节。
+    """
     project_id, kind, project_path = _project_identity(project)
     kind = _namespace_kind(project_path)
     mfp_id = _safe_mfp_id(mfp_id)
     path = find_improvement(project_path, mfp_id)
     data = _load(path)
-    errors = validate_improvement(data, project_id=project_id, project_kind=kind)
-    if errors:
-        raise ImproveError("改进包不完整: " + "; ".join(errors))
     target = _safe_target(
         inbox_dir(project_id), mfp_id, base=global_store.global_home() / MFP_DIR
     )
+    # 完整传输包：提案文件内容 + 既有 inbox 快照中的实施细节（收敛后的重提交）。
+    full = dict(data)
+    snapshots: list[Path] = []
     if target.is_file():
+        snapshots.append(target)
+    ref = str(data.get("inbox_ref") or "").strip()
+    if ref:
+        ref_path = Path(ref).expanduser()
+        if ref_path.is_file() and ref_path != target:
+            snapshots.append(ref_path)
+    for snapshot in snapshots:
+        try:
+            previous = _load(snapshot)
+        except ImproveError:
+            continue
+        # B3：复制快照中全部非契约字段（含白名单外扩展字段），确保契约层收敛后
+        # re-submit 与既有快照同内容、幂等，不误判同 ID 不同内容（N2）。
+        for key, value in implementation_view(previous).items():
+            if str(key).startswith("_"):
+                continue
+            if key not in full:
+                full[key] = value
+    errors = validate_improvement(full, project_id=project_id, project_kind=kind)
+    if errors:
+        raise ImproveError("改进包不完整: " + "; ".join(errors))
+    existing_snapshot = target.is_file()
+    if existing_snapshot:
         existing = _load(target)
-        if _same_content(existing, data):
-            return target
-        raise ImproveError(
-            f"全局 inbox 已存在同 ID 不同内容: {target}；默认拒绝覆盖（N2/N7）",
-            3,
-        )
+        if not _same_content(existing, full):
+            raise ImproveError(
+                f"全局 inbox 已存在同 ID 不同内容: {target}；默认拒绝覆盖（N2/N7）",
+                3,
+            )
     role = str(actor_role or (data.get("source") or {}).get("role") or "manager")
-    lifecycle = data.setdefault("lifecycle", {})
-    lifecycle.update(
-        {"dedupe_key": f"{project_id}:{mfp_id}", "lifecycle_status": "submitted"}
+    package = _delivery_package(
+        full, project_id=project_id, mfp_id=mfp_id, status="submitted"
     )
-    data["status"] = "submitted"
-    data["submitted_at"] = _now()
-    data["inbox_ref"] = str(target)
-    data["digest"] = _content_digest(data)
-    _dump(target, data)
-    _dump(path, data)
+    package["submitted_at"] = _now()
+    package["inbox_ref"] = str(target)
+    package["digest"] = _content_digest(package)
+    inbox_root = (global_store.global_home() / MFP_DIR / "inbox").resolve()
+    if not existing_snapshot:
+        _dump(target, package)
+    contract_data = contract_view(full)
+    contract_data["inbox_ref"] = str(target)
+    contract_changed = False
+    if not path.resolve().is_relative_to(inbox_root):
+        try:
+            current = _load(path)
+        except ImproveError:
+            current = None
+        if current != contract_data:
+            _dump(path, contract_data)
+            contract_changed = True
+    if existing_snapshot and not contract_changed:
+        return target
     _ledger_move(
         _resolve_contract_or_none(project_path),
         mover_role=role if role in {"manager", "worker", "maintainer"} else "manager",
@@ -1028,7 +1218,13 @@ def import_improvement(
     kind = _namespace_kind(project_path)
     source_path = Path(source).expanduser().resolve()
     data = _load(source_path)
-    errors = validate_improvement(data)
+    # MFP-0009：导入契约/提案层只做契约层校验；实施细节保留在来源/全局 inbox 快照。
+    # 显式 --renumber 时，来源/ID 不匹配由下方导入逻辑重编号处理（N1/N8 先行）。
+    errors = validate_contract_improvement(
+        data,
+        project_id=None if renumber else project_id,
+        project_kind=None if renumber else kind,
+    )
     if errors:
         raise ImproveError("改进包不完整: " + "; ".join(errors))
     source_project = str((data.get("source") or {}).get("project") or "")
@@ -1094,16 +1290,17 @@ def import_improvement(
         mover_role=mover_role,
         action="import",
         ledger_base=ledger_base,
+        contract_layer=True,
     )
     if decision == "noop":
         return target
-    data["imported_from"] = str(source_path)
-    data["status"] = "draft"
-    lifecycle = data.setdefault("lifecycle", {})
-    lifecycle["dedupe_key"] = f"{project_id}:{final_id}"
-    lifecycle.setdefault("lifecycle_status", "draft")
-    data["digest"] = _content_digest(data)
-    _dump(target, data)
+    # MFP-0009：导入到契约/提案层（meta-flow contract 或生产 drafts）只写契约字段；
+    # 实施细节只在全局 inbox 传输快照与实施层。来自全局 inbox 的文件记录 inbox_ref 指针。
+    contract_data = contract_view(data)
+    home_inbox = (global_store.global_home() / MFP_DIR / "inbox").resolve()
+    if source_path.resolve().is_relative_to(home_inbox):
+        contract_data["inbox_ref"] = str(source_path)
+    _dump(target, contract_data)
     _ledger_move(
         contract,
         mover_role=mover_role,
@@ -1129,6 +1326,11 @@ def _source_root(source: str | Path | None) -> Path:
 
 
 def _find_inbox(ref: str) -> Path:
+    """解析全局 inbox 引用；兼容历史平铺 shard（MFP-0147）。
+
+    现行布局 ``inbox/<project_id>/<MFP>.yaml``；历史平铺 ``inbox/<MFP>.yaml``
+    只在只读兼容时接受（项目段/来源与 ref 一致），迁移用 ``migrate_inbox``。
+    """
     inbox = global_store.global_home() / MFP_DIR / "inbox"
     raw = str(ref or "").strip()
     if "/" in raw:
@@ -1136,31 +1338,255 @@ def _find_inbox(ref: str) -> Path:
         project = _safe_project(project)
         mfp_id = _safe_mfp_id(mfp_part)
         path = inbox / project / f"{mfp_id}.yaml"
-        if not path.is_file():
-            raise ImproveError(f"找不到 inbox 改进包: {path}")
-        return path
+        if path.is_file():
+            return path
+        legacy = inbox / f"{mfp_id}.yaml"
+        if legacy.is_file():
+            data = _load(legacy)
+            source_project = str((data.get("source") or {}).get("project") or "")
+            id_project = _id_project(mfp_id) if _is_project_qualified_id(mfp_id) else None
+            if id_project == project or source_project == project:
+                return legacy
+        raise ImproveError(f"找不到 inbox 改进包: {path}")
     mfp_id = _safe_mfp_id(raw)
-    matches = list(inbox.glob(f"*/{mfp_id}.yaml"))
+    matches = [inbox / f"{mfp_id}.yaml"]
+    if inbox.is_dir():
+        matches.extend(sorted(inbox.glob(f"*/{mfp_id}.yaml")))
+    matches = [path for path in matches if path.is_file()]
     if len(matches) != 1:
         raise ImproveError(f"改进包引用不唯一或不存在: {raw}；请使用 <project>/<MFP>")
     return matches[0]
 
 
+def migrate_inbox(
+    *,
+    apply: bool = False,
+    authorized_by: str | None = None,
+    reason: str | None = None,
+    actor_role: str = "maintainer",
+    contract: str | Path | None = None,
+) -> dict[str, Any]:
+    """全局 inbox 历史平铺 shard → ``inbox/<project_id>/`` 迁移（MFP-0147）。
+
+    默认 dry-run；``--apply`` 仅 meta-flow maintainer，需用户授权 + reason，写
+    ``mfp.moved`` ledger。同 ID 目标已存在且内容相同按 dedupe 处理；内容不同/
+    无法判定项目段一律冲突报告，不覆盖、不部分写入。
+    """
+    if apply and actor_role != "maintainer":
+        raise ImproveError("inbox 布局迁移 --apply 只允许 meta-flow maintainer", 3)
+    if apply and (
+        not str(authorized_by or "").strip() or not str(reason or "").strip()
+    ):
+        raise ImproveError(
+            "inbox 布局迁移 --apply 需要 --authorized-by 与 --reason（fail-closed）",
+            3,
+        )
+    home = global_store.global_home()
+    inbox = home / MFP_DIR / "inbox"
+    ledger_contract = (
+        Path(contract).expanduser().resolve() if contract else None
+    )
+    moves: list[dict[str, Any]] = []
+    conflicts: list[dict[str, Any]] = []
+    if not inbox.is_dir():
+        return {
+            "apply": apply,
+            "inbox": str(inbox),
+            "moves": moves,
+            "conflicts": conflicts,
+        }
+    for path in sorted(inbox.glob("MFP-*.yaml")):
+        if path.is_symlink():
+            conflicts.append({"path": str(path), "error": "symlink 文件拒绝（N4）"})
+            continue
+        try:
+            data = _load(path)
+        except ImproveError as exc:
+            conflicts.append({"path": str(path), "error": str(exc)})
+            continue
+        raw_id = str(data.get("id") or path.stem)
+        source_project = str((data.get("source") or {}).get("project") or "")
+        entry: dict[str, Any] = {
+            "id": raw_id,
+            "path": str(path),
+            "project": None,
+            "target": None,
+            "status": "planned",
+        }
+        if raw_id != path.stem:
+            entry["status"] = "conflict"
+            conflicts.append(
+                {
+                    "path": str(path),
+                    "error": f"文件名与 id 不一致: {path.stem} != {raw_id}",
+                }
+            )
+            moves.append(entry)
+            continue
+        project = _id_project(raw_id) if _is_project_qualified_id(raw_id) else None
+        project = project or source_project
+        if not project:
+            entry["status"] = "conflict"
+            conflicts.append(
+                {
+                    "path": str(path),
+                    "error": "无法确定 project_id（ID 无项目段且 source.project 缺失）",
+                }
+            )
+            moves.append(entry)
+            continue
+        try:
+            project = _safe_project(project)
+        except ImproveError as exc:
+            entry["status"] = "conflict"
+            conflicts.append({"path": str(path), "error": str(exc)})
+            moves.append(entry)
+            continue
+        entry["project"] = project
+        target = inbox / project / f"{raw_id}.yaml"
+        entry["target"] = str(target)
+        if target.is_symlink():
+            entry["status"] = "conflict"
+            conflicts.append(
+                {"path": str(target), "error": "目标为符号链接，拒绝 dedupe/写入（N4）"}
+            )
+            moves.append(entry)
+            continue
+        if target.is_file():
+            try:
+                existing = _load(target)
+            except ImproveError as exc:
+                entry["status"] = "conflict"
+                conflicts.append({"path": str(target), "error": str(exc)})
+            else:
+                if _same_content(existing, data):
+                    if not apply:
+                        entry["status"] = "noop"
+                    else:
+                        path.unlink()
+                        entry["status"] = "deduped"
+                        _ledger_move(
+                            ledger_contract,
+                            mover_role="maintainer",
+                            source_project=project,
+                            mfp_id=raw_id,
+                            action="cleanup",
+                            target_project=project,
+                            target_dir=_path_for_ledger(target.parent, home),
+                            reason=reason or "inbox 平铺重复 shard 合并",
+                            authorized_by=authorized_by,
+                        )
+                else:
+                    entry["status"] = "conflict"
+                    conflicts.append(
+                        {
+                            "path": str(path),
+                            "error": f"目标已存在同 ID 不同内容: {target}",
+                        }
+                    )
+            moves.append(entry)
+            continue
+        if not apply:
+            moves.append(entry)
+            continue
+        try:
+            _safe_dir(target.parent, home / MFP_DIR)
+            if target.is_symlink():
+                raise ImproveError(f"目标为符号链接: {target}")
+            path.replace(target)
+        except (OSError, ImproveError) as exc:
+            entry["status"] = "failed"
+            conflicts.append({"path": str(path), "error": f"迁移失败: {exc}"})
+        else:
+            entry["status"] = "applied"
+            _ledger_move(
+                ledger_contract,
+                mover_role="maintainer",
+                source_project=project,
+                mfp_id=raw_id,
+                action="cleanup",
+                target_project=project,
+                target_dir=_path_for_ledger(target.parent, home),
+                reason=reason or "inbox 布局迁移",
+                authorized_by=authorized_by,
+            )
+        moves.append(entry)
+    return {
+        "apply": apply,
+        "inbox": str(inbox),
+        "moves": moves,
+        "conflicts": conflicts,
+    }
+
+
 def _find_mfp_copy(
     dirs: dict[str, Path], mfp_id: str
 ) -> tuple[str, Path, dict[str, Any]] | None:
-    """跨 inbox/open/closed/archive 查找同 ID 副本（canonical 优先 archive/closed/open）。"""
+    """跨 inbox/open/closed/archive 查找同 ID 副本（canonical 优先 archive/closed/open）。
+
+    inbox 支持现行 ``<project_id>/`` shard 与历史平铺（MFP-0147）两种布局。
+    """
     for name in ("archive", "closed", "open", "inbox"):
         directory = dirs.get(name)
         if directory is None:
             continue
-        path = directory / f"{mfp_id}.yaml"
-        if path.is_file():
+        candidates = [directory / f"{mfp_id}.yaml"]
+        if directory.is_dir():
+            candidates.extend(sorted(directory.glob(f"*/{mfp_id}.yaml")))
+        for path in candidates:
+            if not path.is_file():
+                continue
             try:
                 return name, path, _load(path)
             except ImproveError:
                 continue
     return None
+
+
+def _source_inbox_target(source_root: Path, mfp_id: str, project_id: str) -> Path:
+    """源码仓 inbox 扁平目标：``improvements/inbox/<MFP>.yaml``（MFP-0147）。
+
+    源码实施队列禁止 project 子目录 shard；新导入一律扁平。历史 shard 由
+    ``mf dev improve migrate-shards`` / ``reconcile`` 迁移（去重、冲突不覆盖）。
+    ``project_id`` 仅保留调用签名兼容，不参与路径。
+    """
+    inbox = _mfp_subdir(source_root, "inbox", create=True)
+    return _mfp_file(inbox, f"{mfp_id}.yaml")
+
+
+def _backfill_contract_mapping(
+    contract: Path | None,
+    mfp_id: str,
+    *,
+    source_record: str | None = None,
+    resolution: dict[str, Any] | None = None,
+) -> Path | None:
+    """实施后回填契约层映射（MFP-0009）：只追加 source_record/resolution 指针。
+
+    找不到对应提案副本（如生产项目 MFP）时返回 None；生产项目状态通过
+    ``mf improve sync`` 的 ``.meta-flow/state.json`` 传递。已归档 MFP 不受影响。
+    """
+    if contract is None:
+        return None
+    path = contract / MFP_DIR / f"{mfp_id}.yaml"
+    if path.is_symlink() or not path.is_file():
+        return None
+    data = _load(path)
+    changed = False
+    if source_record and data.get("source_record") != source_record:
+        data["source_record"] = source_record
+        changed = True
+    if resolution:
+        merged = dict(data.get("resolution") or {})
+        merged.update({key: value for key, value in resolution.items() if value is not None})
+        if merged and merged != (data.get("resolution") or {}):
+            data["resolution"] = merged
+            changed = True
+    if not changed:
+        return None
+    # 就地更新映射字段（不整体重写遗留字段，避免破坏历史快照）。
+    _dump(path, data)
+    return path
 
 
 def source_import(
@@ -1269,7 +1695,7 @@ def source_import(
     else:
         data["status"] = "accepted"
     data["digest"] = _content_digest(data)
-    inbox_target = _mfp_file(dirs["inbox"], f"{mfp_id}.yaml")
+    inbox_target = _source_inbox_target(source_root, mfp_id, source_project or target_project)
     _dump(inbox_target, data)
 
     record_id = None
@@ -1296,7 +1722,10 @@ def source_import(
         _dump(_mfp_file(dirs["records"], f"{record_id}.yaml"), record)
 
     if already_implemented:
-        data["resolution"].update(
+        # B1：新式 submit 传输快照（MFP-0009 字段分层后）不含 resolution 骨架，
+        # 导入已实现 MFP 时先补建再合并，避免 KeyError 回归。
+        resolution = data.setdefault("resolution", {})
+        resolution.update(
             {
                 "version": version,
                 "commit": commit,
@@ -1309,6 +1738,12 @@ def source_import(
     else:
         destination = _mfp_file(dirs["open"], f"{mfp_id}.yaml")
     _dump(destination, data)
+    backfill_path = _backfill_contract_mapping(
+        ledger_contract,
+        mfp_id,
+        source_record=record_id,
+        resolution=data.get("resolution") if already_implemented else None,
+    )
     _ledger_move(
         ledger_contract,
         mover_role=actor_role,
@@ -1327,9 +1762,21 @@ def source_import(
         "classification": classification,
         "record": record_id,
         "destination": str(destination),
+        "inbox": str(inbox_target),
+        "contract_backfill": str(backfill_path) if backfill_path else None,
         "decision": decision,
         "original_id": original_id,
     }
+
+
+def _inbox_layout(source_root: Path, path: Path) -> str:
+    """源码 inbox 文件布局：``flat``（现行）或 ``shard``（待迁移，MFP-0147）。"""
+    inbox = (source_root / MFP_DIR / "inbox").resolve()
+    try:
+        relative = path.resolve().relative_to(inbox)
+    except ValueError:
+        return "flat"
+    return "flat" if len(relative.parts) == 1 else "shard"
 
 
 def source_list(
@@ -1337,18 +1784,23 @@ def source_list(
     source: str | Path | None = None,
     scope: str = "open",
 ) -> dict[str, list[dict[str, Any]]]:
+    """列出源码实施队列；inbox 含 ``_layout`` 标记（shard 未归类条目可见）。"""
     source_root = _source_root(source)
     result: dict[str, list[dict[str, Any]]] = {}
-    for name in ("open", "closed", "records"):
+    for name in ("inbox", "open", "closed", "records"):
         directory = source_root / MFP_DIR / name
         items = []
         if directory.is_dir():
-            for path in sorted(directory.glob("*.yaml")):
+            for path in sorted(directory.rglob("*.yaml")):
+                if path.name == "index.json":
+                    continue
                 try:
                     data = _load(path)
                 except ImproveError:
                     continue
                 data["_path"] = str(path)
+                if name == "inbox":
+                    data["_layout"] = _inbox_layout(source_root, path)
                 items.append(data)
         result[name] = items
     if scope in result:
@@ -1418,6 +1870,7 @@ def source_update(
     ledger_contract = (
         Path(contract).expanduser().resolve() if contract else _resolve_contract_or_none(source_root)
     )
+    _backfill_contract_mapping(ledger_contract, mfp_id, resolution=resolution)
     source_project = str((data.get("source") or {}).get("project") or "")
     _ledger_move(
         ledger_contract,
@@ -1611,6 +2064,10 @@ def archive_improvement(
     target = _safe_target(
         archive_dir, mfp_id, base=source_root / MFP_DIR
     )
+    shard_copies = sorted(
+        str(path)
+        for path in (source_root / MFP_DIR / "inbox").glob(f"*/{mfp_id}.yaml")
+    )
     if target.is_file():
         existing = _load(target)
         if _same_content(existing, data):
@@ -1620,6 +2077,7 @@ def archive_improvement(
                 "index": str(_index_path(source_root)),
                 "status": existing.get("status") or "archived",
                 "decision": "noop",
+                "inbox_shard_warnings": shard_copies,
             }
         raise ImproveError(
             f"archive 已存在同 ID 不同内容: {target}；拒绝覆盖（N7）", 3
@@ -1661,6 +2119,9 @@ def archive_improvement(
         if contract
         else _resolve_contract_or_none(source_root)
     )
+    _backfill_contract_mapping(
+        ledger_contract, mfp_id, resolution=data.get("resolution")
+    )
     _ledger_move(
         ledger_contract,
         mover_role="maintainer",
@@ -1677,6 +2138,7 @@ def archive_improvement(
         "status": data["status"],
         "lifecycle_status": previous_status,
         "decision": "write",
+        "inbox_shard_warnings": shard_copies,
     }
 
 
@@ -1705,14 +2167,9 @@ def triage_improvement(
         raise ImproveError(f"{decision} 必须写理由 reason")
     path = find_improvement(project, mfp_id, scope=scope)
     data = _load(path)
-    data["status"] = decision
+    # MFP-0009：triage 只写提案/评估记录（triage/target/decision 映射）；
+    # 不向提案层写 status/lifecycle/digest（实施状态只在传递/实施层）。
     data["target"] = target or data.get("target")
-    lifecycle = data.setdefault("lifecycle", {})
-    lifecycle["lifecycle_status"] = decision
-    lifecycle.setdefault(
-        "dedupe_key",
-        f"{str((data.get('source') or {}).get('project') or '').strip()}:{mfp_id}",
-    )
     data["triage"] = {
         "decision": decision,
         "reason": reason,
@@ -1721,8 +2178,7 @@ def triage_improvement(
         "decided_by": "manager",
         "decided_at": _now(),
     }
-    data["digest"] = _content_digest(data)
-    _dump(path, data)
+    _dump(path, contract_view(data))
     contract = resolve_contract(Path(project).expanduser().resolve())
     from .state import ledger_append
 
@@ -1747,7 +2203,19 @@ def triage_improvement(
         target_dir=_path_for_ledger(path.parent, contract),
         reason=reason,
     )
-    return data
+    # 返回值供调用方/旧流程读取评估结果；status/lifecycle 为计算视图，
+    # 不落提案层文件（MFP-0009：实施状态只在传递/实施层）。
+    result = dict(data)
+    result["status"] = decision
+    lifecycle = result.get("lifecycle")
+    lifecycle = dict(lifecycle) if isinstance(lifecycle, dict) else {}
+    lifecycle.setdefault(
+        "dedupe_key",
+        f"{str((data.get('source') or {}).get('project') or '').strip()}:{mfp_id}",
+    )
+    lifecycle["lifecycle_status"] = decision
+    result["lifecycle"] = lifecycle
+    return result
 
 
 SYNC_STATUS_MAP = {
@@ -1902,6 +2370,26 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
             pass
 
 
+def _transfer_target_conflict(inbox_target: str, preview: dict[str, Any]) -> str | None:
+    """全局 inbox 传递层目标冲突判定（B2：cleanup move-to-drafts）。
+
+    返回冲突原因（symlink/坏 YAML/同 ID 不同内容）；``None`` 表示目标不存在或
+    同内容（可写/可复用）。只读判定，不创建目录、不写文件。
+    """
+    path = Path(inbox_target)
+    if path.is_symlink():
+        return "传递层目标为符号链接（N4）"
+    if not path.is_file():
+        return None
+    try:
+        existing = _load(path)
+    except ImproveError as exc:
+        return str(exc)
+    if not _same_content(existing, preview):
+        return "全局 inbox 已存在同 ID 不同内容（N2/N7），拒绝覆盖"
+    return None
+
+
 def cleanup_improvements(
     project: str | Path,
     *,
@@ -2001,13 +2489,20 @@ def cleanup_improvements(
                 if not keep_id or target_path.exists():
                     target_id = _next_project_id(drafts, project_id)
                     target_path = drafts / f"{target_id}.yaml"
-                if target_path.exists():
+                # B2：drafts 只写契约视图；完整实施包写全局 inbox 传递层副本。
+                preview = dict(data)
+                current_id = str(data.get("id") or path.stem)
+                if target_id != current_id:
+                    preview["original_id"] = current_id
+                    preview["source_project"] = entry["source_project"]
+                    preview["renumbered_at"] = "planned"
+                    preview["renumber_reason"] = reason or "cleanup 迁移重编号"
+                    preview["id"] = target_id
+                entry["target"] = str(target_path)
+                entry["inbox"] = str(inbox_dir(project_id) / f"{target_id}.yaml")
+                if target_path.is_file():
                     existing = _load(target_path)
-                    if _same_content(existing, data):
-                        entry["action"] = "no-op"
-                        entry["target"] = str(target_path)
-                        entry["status"] = "planned"
-                    else:
+                    if _proposal_conflict(existing, contract_view(preview)):
                         entry["status"] = "conflict"
                         conflicts.append(
                             {
@@ -2018,8 +2513,19 @@ def cleanup_improvements(
                         )
                         actions.append(entry)
                         continue
+                    entry["action"] = "no-op"
+                    entry["status"] = "planned"
                 else:
-                    entry["target"] = str(target_path)
+                    transfer_error = _transfer_target_conflict(
+                        entry["inbox"], preview
+                    )
+                    if transfer_error:
+                        entry["status"] = "conflict"
+                        conflicts.append(
+                            {"path": entry["inbox"], "error": transfer_error}
+                        )
+                        actions.append(entry)
+                        continue
         actions.append(entry)
     if not apply:
         return {
@@ -2059,24 +2565,44 @@ def cleanup_improvements(
         elif entry["action"] == "move-to-drafts":
             data = _load(path)
             target_path = Path(entry["target"])
+            inbox_target = Path(entry["inbox"])
             _safe_dir(drafts, global_store.global_home() / MFP_DIR)
+            _safe_dir(inbox_target.parent, global_store.global_home() / MFP_DIR)
             if target_path.is_symlink():
                 entry["status"] = "failed"
                 conflicts.append({"path": str(target_path), "error": "目标为符号链接（N4）"})
                 continue
             target_id = target_path.stem
+            full_data = dict(data)
             if target_id != entry["id"]:
-                data["original_id"] = entry["id"]
-                data["source_project"] = entry["source_project"]
-                data["renumbered_at"] = _now()
-                data["renumber_reason"] = reason or "cleanup 迁移重编号"
-                data["id"] = target_id
-            lifecycle = data.setdefault("lifecycle", {})
-            lifecycle["dedupe_key"] = f"{project_id}:{target_id}"
-            lifecycle.setdefault("lifecycle_status", str(data.get("status") or "draft"))
-            data["digest"] = _content_digest(data)
+                full_data["original_id"] = entry["id"]
+                full_data["source_project"] = entry["source_project"]
+                full_data["renumbered_at"] = _now()
+                full_data["renumber_reason"] = reason or "cleanup 迁移重编号"
+                full_data["id"] = target_id
+            transfer_error = _transfer_target_conflict(str(inbox_target), full_data)
+            if transfer_error:
+                entry["status"] = "conflict"
+                conflicts.append({"path": str(inbox_target), "error": transfer_error})
+                continue
+            if not inbox_target.is_file():
+                # B2：完整实施包保留在全局 inbox 传递层副本；drafts 只写契约视图，
+                # 不再向契约/提案层新写 problem/context/testing_plan/rollback/
+                # lifecycle/digest。
+                snapshot = _delivery_package(
+                    full_data,
+                    project_id=project_id,
+                    mfp_id=target_id,
+                    status="submitted",
+                )
+                snapshot["submitted_at"] = _now()
+                snapshot["inbox_ref"] = str(inbox_target)
+                snapshot["digest"] = _content_digest(snapshot)
+                _dump(inbox_target, snapshot)
+            draft_data = contract_view(full_data)
+            draft_data["inbox_ref"] = str(inbox_target)
             try:
-                _dump(target_path, data)
+                _dump(target_path, draft_data)
                 path.unlink()
             except OSError as exc:
                 entry["status"] = "failed"
@@ -2111,7 +2637,7 @@ def _scan_source_mfp(source_root: Path) -> list[tuple[str, Path, dict[str, Any] 
         directory = source_root / MFP_DIR / name
         if not directory.is_dir():
             continue
-        for path in sorted(directory.glob("MFP-*.yaml")):
+        for path in sorted(directory.rglob("MFP-*.yaml")):
             if name == "records":
                 continue
             data = None
@@ -2139,31 +2665,12 @@ def _reconcile_status(data: dict[str, Any]) -> str:
     }.get(status, status or "accepted")
 
 
-def reconcile_source(
-    source: str | Path | None = None,
-    *,
-    apply: bool = False,
-    authorized_by: str | None = None,
-    reason: str | None = None,
-    actor_role: str = "maintainer",
-    contract: str | Path | None = None,
-) -> dict[str, Any]:
-    """meta-flow source MFP 重复/消费标记/index 派生对账（DP §3.5C）。
-
-    默认 dry-run；``--apply`` 仅 maintainer，需授权 + ledger；相同内容重复只保留
-    canonical（archive > closed > open > inbox），内容冲突报告但不删除。
-    """
-    if apply and actor_role != "maintainer":
-        raise ImproveError("mf dev improve reconcile --apply 只允许 meta-flow maintainer", 3)
-    if apply and (
-        not str(authorized_by or "").strip() or not str(reason or "").strip()
-    ):
-        raise ImproveError(
-            "reconcile --apply 需要用户授权（--authorized-by）与 --reason（fail-closed）",
-            3,
-        )
-    source_root = _source_root(source)
-    items = _scan_source_mfp(source_root)
+def _reconcile_groups(
+    items: list[tuple[str, Path, dict[str, Any] | None]],
+) -> tuple[
+    list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]
+]:
+    """按 ID 分组派生 duplicates / missing_lifecycle / conflicts（不写文件）。"""
     groups: dict[str, list[tuple[str, Path, dict[str, Any] | None]]] = {}
     for name, path, data in items:
         mfp_id = str((data or {}).get("id") or path.stem)
@@ -2191,10 +2698,326 @@ def reconcile_source(
             if data is None:
                 conflicts.append({"path": str(path), "error": "YAML 非法或 symlink"})
                 continue
-            if name in {"open", "closed", "archive"}:
+            # A6：归档 MFP 的 ID/digest/lifecycle 不因对账/迁移改写；缺 lifecycle
+            # 的存量归档只读并派生 archived-legacy，不补齐、不重写。
+            if name in {"open", "closed"}:
                 lifecycle = data.get("lifecycle")
                 if not isinstance(lifecycle, dict) or not lifecycle.get("consumed_by"):
                     missing_lifecycle.append({"id": mfp_id, "dir": name, "path": str(path)})
+    return duplicates, missing_lifecycle, conflicts
+
+
+def _scan_archive_legacy(
+    items: list[tuple[str, Path, dict[str, Any] | None]],
+) -> list[dict[str, Any]]:
+    """归档 MFP 缺消费标记的只读报告（A6：不补齐、不改写归档文件）。"""
+    legacy: list[dict[str, Any]] = []
+    for name, path, data in items:
+        if name != "archive" or not data:
+            continue
+        lifecycle = data.get("lifecycle")
+        if not isinstance(lifecycle, dict) or not lifecycle.get("consumed_by"):
+            legacy.append({"id": data.get("id") or path.stem, "path": str(path)})
+    return legacy
+
+
+def _scan_source_inbox_shards(
+    source_root: Path,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """源码仓 inbox shard 子目录扫描（MFP-0147；只读，不写文件）。
+
+    现行布局必须扁平 ``inbox/<MFP>.yaml``；任何 ``inbox/<dir>/...`` 都视为
+    待迁移 shard。只允许一层 ``<project>/<MFP>.yaml``；更深层级、symlink、
+    文件名与 id 不一致、非法 ID 均报告为 conflict（不猜测、不迁移）。
+    """
+    inbox = source_root / MFP_DIR / "inbox"
+    entries: list[dict[str, Any]] = []
+    conflicts: list[dict[str, Any]] = []
+    if not inbox.is_dir():
+        return entries, conflicts
+    for path in sorted(inbox.rglob("*.yaml")):
+        if path.parent == inbox:
+            continue  # 扁平 canonical
+        relative = path.relative_to(inbox)
+        if len(relative.parts) != 2:
+            conflicts.append(
+                {
+                    "path": str(path),
+                    "error": "inbox shard 层级非法（只允许一层 <project>/<MFP>.yaml）",
+                }
+            )
+            continue
+        if path.is_symlink():
+            conflicts.append({"path": str(path), "error": "symlink 文件拒绝（N4）"})
+            continue
+        try:
+            _safe_mfp_id(path.stem)
+            data = _load(path)
+        except ImproveError as exc:
+            conflicts.append({"path": str(path), "error": str(exc)})
+            continue
+        raw_id = str(data.get("id") or path.stem)
+        if raw_id != path.stem:
+            conflicts.append(
+                {
+                    "path": str(path),
+                    "error": f"文件名与 id 不一致: {path.stem} != {raw_id}",
+                }
+            )
+            continue
+        source_project = str((data.get("source") or {}).get("project") or "")
+        id_project = _id_project(raw_id) if _is_project_qualified_id(raw_id) else None
+        entries.append(
+            {
+                "id": raw_id,
+                "path": str(path),
+                "project": id_project or source_project or None,
+                "target": str(inbox / f"{raw_id}.yaml"),
+            }
+        )
+    return entries, conflicts
+
+
+def migrate_source_inbox_shards(
+    *,
+    source: str | Path | None = None,
+    apply: bool = False,
+    authorized_by: str | None = None,
+    reason: str | None = None,
+    actor_role: str = "maintainer",
+    contract: str | Path | None = None,
+) -> dict[str, Any]:
+    """源码 inbox shard → 扁平迁移（MFP-0147）。
+
+    默认 dry-run；``--apply`` 仅 meta-flow maintainer，需用户授权 + reason，逐文件
+    写 ``mfp.moved`` ledger。扁平目标同 ID 同内容按 dedupe 合并；不同内容/层级非法/
+    symlink/文件名与 id 不一致一律 conflict，不覆盖、不部分破坏。迁移只动 inbox
+    shard 副本，不改 archive/open/closed 的 ID/digest/lifecycle。
+    """
+    if apply and actor_role != "maintainer":
+        raise ImproveError("inbox shard 迁移 --apply 只允许 meta-flow maintainer", 3)
+    if apply and (
+        not str(authorized_by or "").strip() or not str(reason or "").strip()
+    ):
+        raise ImproveError(
+            "inbox shard 迁移 --apply 需要 --authorized-by 与 --reason（fail-closed）",
+            3,
+        )
+    source_root = _source_root(source)
+    inbox = source_root / MFP_DIR / "inbox"
+    entries, conflicts = _scan_source_inbox_shards(source_root)
+    moves: list[dict[str, Any]] = []
+    if not entries and not conflicts:
+        return {
+            "apply": apply,
+            "source": str(source_root),
+            "inbox": str(inbox),
+            "moves": moves,
+            "conflicts": conflicts,
+        }
+    ledger_contract = (
+        Path(contract).expanduser().resolve()
+        if contract
+        else _resolve_contract_or_none(source_root)
+    )
+    target_project = _project_meta(source_root)[0]
+    for entry in entries:
+        path = Path(entry["path"])
+        target = Path(entry["target"])
+        move: dict[str, Any] = {
+            "id": entry["id"],
+            "path": str(path),
+            "project": entry.get("project"),
+            "target": str(target),
+            "action": "inbox-flatten",
+            "status": "planned",
+        }
+        if not path.is_file():
+            move["status"] = "failed"
+            conflicts.append({"id": entry["id"], "path": str(path), "error": "源文件不存在"})
+            moves.append(move)
+            continue
+        if target.is_symlink():
+            move["status"] = "conflict"
+            conflicts.append(
+                {"id": entry["id"], "path": str(target), "error": "扁平目标为符号链接（N4）"}
+            )
+            moves.append(move)
+            continue
+        try:
+            data = _load(path)
+        except ImproveError as exc:
+            move["status"] = "conflict"
+            conflicts.append({"id": entry["id"], "path": str(path), "error": str(exc)})
+            moves.append(move)
+            continue
+        if target.is_file():
+            try:
+                existing = _load(target)
+            except ImproveError as exc:
+                move["status"] = "conflict"
+                conflicts.append({"id": entry["id"], "path": str(target), "error": str(exc)})
+                moves.append(move)
+                continue
+            if not _same_content(existing, data):
+                move["status"] = "conflict"
+                conflicts.append(
+                    {
+                        "id": entry["id"],
+                        "path": str(path),
+                        "error": f"扁平目标已存在同 ID 不同内容: {target}（不覆盖）",
+                    }
+                )
+                moves.append(move)
+                continue
+            if not apply:
+                move["status"] = "noop"
+                moves.append(move)
+                continue
+            path.unlink()
+            move["status"] = "deduped"
+            move["action"] = "inbox-dedupe"
+            move["canonical"] = str(target)
+            _ledger_move(
+                ledger_contract,
+                mover_role="maintainer",
+                source_project=str(entry.get("project") or target_project),
+                mfp_id=str(entry["id"]),
+                action="cleanup",
+                target_project=target_project,
+                target_dir=_path_for_ledger(target.parent, source_root),
+                reason=reason or "inbox shard dedupe",
+                authorized_by=authorized_by,
+            )
+            moves.append(move)
+            continue
+        if not apply:
+            moves.append(move)
+            continue
+        try:
+            if target.is_symlink():
+                raise ImproveError(f"扁平目标为符号链接: {target}")
+            path.replace(target)
+        except (OSError, ImproveError) as exc:
+            move["status"] = "failed"
+            conflicts.append(
+                {"id": entry["id"], "path": str(path), "error": f"迁移失败: {exc}"}
+            )
+            moves.append(move)
+            continue
+        move["status"] = "applied"
+        _ledger_move(
+            ledger_contract,
+            mover_role="maintainer",
+            source_project=str(entry.get("project") or target_project),
+            mfp_id=str(entry["id"]),
+            action="cleanup",
+            target_project=target_project,
+            target_dir=_path_for_ledger(target.parent, source_root),
+            reason=reason or "inbox shard flatten",
+            authorized_by=authorized_by,
+        )
+        moves.append(move)
+    return {
+        "apply": apply,
+        "source": str(source_root),
+        "inbox": str(inbox),
+        "moves": moves,
+        "conflicts": conflicts,
+    }
+
+
+def _scan_dangling_refs(
+    items: list[tuple[str, Path, dict[str, Any] | None]],
+    *,
+    contract: Path | None = None,
+) -> list[dict[str, Any]]:
+    """悬空引用报告（只报告，不自动改写）。
+
+    - ``inbox_ref``：契约/传递指针指向的 inbox 快照不存在；
+    - ``lifecycle.consumed_path``：消费标记指向的文件不存在。
+    """
+    dangling: list[dict[str, Any]] = []
+
+    def check(name: str, path: Path, data: dict[str, Any]) -> None:
+        mfp_id = data.get("id") or path.stem
+        inbox_ref = str(data.get("inbox_ref") or "").strip()
+        if inbox_ref and not Path(inbox_ref).expanduser().exists():
+            dangling.append(
+                {
+                    "id": mfp_id,
+                    "dir": name,
+                    "path": str(path),
+                    "kind": "inbox_ref",
+                    "inbox_ref": inbox_ref,
+                }
+            )
+        lifecycle = data.get("lifecycle")
+        if isinstance(lifecycle, dict):
+            consumed = str(lifecycle.get("consumed_path") or "").strip()
+            if consumed and not Path(consumed).expanduser().exists():
+                dangling.append(
+                    {
+                        "id": mfp_id,
+                        "dir": name,
+                        "path": str(path),
+                        "kind": "consumed_path",
+                        "consumed_path": consumed,
+                    }
+                )
+
+    for name, path, data in items:
+        if data:
+            check(name, path, data)
+    if contract is not None:
+        directory = contract / MFP_DIR
+        if directory.is_dir():
+            for path in sorted(directory.glob("*.yaml")):
+                if path.is_symlink():
+                    continue
+                try:
+                    data = _load(path)
+                except ImproveError:
+                    continue
+                check("contract", path, data)
+    return dangling
+
+
+def reconcile_source(
+    source: str | Path | None = None,
+    *,
+    apply: bool = False,
+    authorized_by: str | None = None,
+    reason: str | None = None,
+    actor_role: str = "maintainer",
+    contract: str | Path | None = None,
+) -> dict[str, Any]:
+    """meta-flow source MFP 重复/消费标记/index 派生对账（DP §3.5C）。
+
+    默认 dry-run；``--apply`` 仅 maintainer，需授权 + ledger；相同内容重复只保留
+    canonical（archive > closed > open > inbox），内容冲突报告但不删除。
+    """
+    if apply and actor_role != "maintainer":
+        raise ImproveError("mf dev improve reconcile --apply 只允许 meta-flow maintainer", 3)
+    if apply and (
+        not str(authorized_by or "").strip() or not str(reason or "").strip()
+    ):
+        raise ImproveError(
+            "reconcile --apply 需要用户授权（--authorized-by）与 --reason（fail-closed）",
+            3,
+        )
+    source_root = _source_root(source)
+    ledger_contract = (
+        Path(contract).expanduser().resolve()
+        if contract
+        else _resolve_contract_or_none(source_root)
+    )
+    items = _scan_source_mfp(source_root)
+    inbox_shards, shard_conflicts = _scan_source_inbox_shards(source_root)
+    duplicates, missing_lifecycle, conflicts = _reconcile_groups(items)
+    conflicts.extend(shard_conflicts)
+    archive_legacy = _scan_archive_legacy(items)
+    dangling_refs = _scan_dangling_refs(items, contract=ledger_contract)
 
     derived = derive_archive_entries(source_root)
     existing = {
@@ -2221,12 +3044,35 @@ def reconcile_source(
 
     actions: list[dict[str, Any]] = []
     if apply:
-        ledger_contract = (
-            Path(contract).expanduser().resolve()
-            if contract
-            else _resolve_contract_or_none(source_root)
-        )
         target_project = _project_meta(source_root)[0]
+        # MFP-0147：先做 inbox shard → 扁平迁移（去重/冲突不覆盖），再重算队列对账。
+        migrated = False
+        if inbox_shards:
+            migration = migrate_source_inbox_shards(
+                source=source_root,
+                apply=True,
+                authorized_by=authorized_by,
+                reason=reason,
+                actor_role=actor_role,
+                contract=str(ledger_contract) if ledger_contract else None,
+            )
+            actions.extend(migration["moves"])
+            conflicts.extend(migration["conflicts"])
+            migrated = any(
+                item.get("status") in {"applied", "deduped"}
+                for item in migration["moves"]
+            )
+        if migrated:
+            items = _scan_source_mfp(source_root)
+            duplicates, missing_lifecycle, group_conflicts = _reconcile_groups(items)
+            conflicts.extend(group_conflicts)
+            archive_legacy = _scan_archive_legacy(items)
+            dangling_refs = _scan_dangling_refs(items, contract=ledger_contract)
+            # N3：迁移后重扫 shard，返回剩余未归类条目/冲突，不报告迁移前陈旧列表。
+            inbox_shards, shard_conflicts = _scan_source_inbox_shards(source_root)
+            for item in shard_conflicts:
+                if item not in conflicts:
+                    conflicts.append(item)
         for item in missing_lifecycle:
             path = Path(item["path"])
             data = _load(path)
@@ -2260,7 +3106,17 @@ def reconcile_source(
         preference = {"archive": 0, "closed": 1, "open": 2, "inbox": 3}
         for group in duplicates:
             copies = group["copies"]
-            ordered = sorted(copies, key=lambda item: preference.get(item["dir"], 9))
+            ordered = sorted(
+                copies,
+                key=lambda item: (
+                    preference.get(item["dir"], 9),
+                    # 同层 inbox：扁平 canonical 优先于 shard 副本。
+                    1
+                    if item["dir"] == "inbox"
+                    and Path(item["path"]).parent.name != "inbox"
+                    else 0,
+                ),
+            )
             canonical = ordered[0]
             canonical_path = Path(canonical["path"])
             if not canonical_path.is_file():
@@ -2322,6 +3178,9 @@ def reconcile_source(
         "apply": apply,
         "duplicates": duplicates,
         "missing_lifecycle": missing_lifecycle,
+        "inbox_shards": inbox_shards,
+        "archive_legacy": archive_legacy,
+        "dangling_refs": dangling_refs,
         "index_drift": index_drift,
         "actions": actions,
         "conflicts": conflicts,

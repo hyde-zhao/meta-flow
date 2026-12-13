@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 
 import pytest
@@ -32,6 +33,23 @@ def _env(tmp_path, monkeypatch):
     with (sub / ".gitignore").open("a", encoding="utf-8") as handle:
         handle.write("*.egg-info/\n")
     return root, root / "demo-contract", sub
+
+
+def _workspace_task(root, *, projects, operations, allowed_paths):
+    """workspace scope 契约文档任务（T097/BUG-0037 形态）。"""
+    return create_task(
+        root,
+        "workspace 契约文档",
+        kind="document",
+        risk="low",
+        scope_mode="workspace",
+        scope_projects=list(projects),
+        scope_operations=list(operations),
+        scope_justification="workspace 契约文档任务；子项目只读引用",
+        actor_role="manager",
+        allowed_paths=list(allowed_paths),
+        acceptance=_acceptance(),
+    )
 
 
 def _worker_files(contract, task_id):
@@ -118,6 +136,79 @@ def test_submit_still_rejects_out_of_scope_source(tmp_path, monkeypatch):
     _worker_files(contract, "R1-P1-T001")
     with pytest.raises(TaskError, match="allowed_paths"):
         submit_task(sub, "R1-P1-T001")
+
+
+def test_unchanged_snapshot_entries_allowed(tmp_path, monkeypatch):
+    """A1/N1：start 与 submit 目录不同（workspace 根 vs contract）时，只比较实际变更。"""
+    root, contract, sub = _env(tmp_path, monkeypatch)
+    guide = sub / "docs" / "guide.md"
+    guide.parent.mkdir(parents=True)
+    guide.write_text("original\n", encoding="utf-8")
+    _workspace_task(
+        root,
+        projects=["frontend"],
+        operations=["read"],
+        allowed_paths=["CLAUDE.md", ".claude/**"],
+    )
+    start_task(root, "R1-P1-T001")
+    # 只读子项目文件 touch（mtime 变化、内容不变）不算变更。
+    stat = guide.stat()
+    os.utime(guide, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+    bundle = contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / "T001"
+    snapshot = json.loads(
+        (bundle / "evidence" / "worktree-start.json").read_text(encoding="utf-8")
+    )
+    assert "frontend/docs/guide.md" in snapshot
+    _worker_files(contract, "R1-P1-T001")
+    data = submit_task(contract, "R1-P1-T001")
+    assert data["status"] == "submitted"
+    assert not data.get("snapshot_warnings")
+
+
+def test_workspace_contract_task_submit(tmp_path, monkeypatch):
+    """N5：workspace scope 契约文档任务的实际允许变更可提交。"""
+    root, contract, _sub = _env(tmp_path, monkeypatch)
+    _workspace_task(
+        root,
+        projects=["frontend"],
+        operations=["read"],
+        allowed_paths=["CLAUDE.md", ".claude/**"],
+    )
+    start_task(root, "R1-P1-T001")
+    (root / "CLAUDE.md").write_text("# workspace 契约文档更新\n", encoding="utf-8")
+    _worker_files(contract, "R1-P1-T001")
+    bundle = contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / "T001"
+    snapshot_before = (bundle / "evidence" / "worktree-start.json").read_bytes()
+    data = submit_task(contract, "R1-P1-T001")
+    assert data["status"] == "submitted"
+    # 合法变更在 start 根内被识别（未被误判为越界），证据快照不被重写。
+    assert (bundle / "evidence" / "worktree-start.json").read_bytes() == snapshot_before
+
+
+def test_legacy_snapshot_compat(tmp_path, monkeypatch):
+    """A4/N4：旧快照无 root 元数据且路径完全错位时只读兼容（warning，不重写证据）。"""
+    root, contract, _sub = _env(tmp_path, monkeypatch)
+    _workspace_task(
+        root,
+        projects=["frontend"],
+        operations=["read"],
+        allowed_paths=["CLAUDE.md", ".claude/**"],
+    )
+    start_task(root, "R1-P1-T001")
+    bundle = contract / "roadmap" / "R1" / "phases" / "P1" / "tasks" / "T001"
+    meta_path = bundle / "evidence" / "worktree-start-meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta.pop("root", None)
+    meta.pop("exclude", None)
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    snapshot_path = bundle / "evidence" / "worktree-start.json"
+    snapshot_before = snapshot_path.read_bytes()
+    _worker_files(contract, "R1-P1-T001")
+    data = submit_task(contract, "R1-P1-T001")
+    assert data["status"] == "submitted"
+    warnings = data.get("snapshot_warnings") or []
+    assert any("旧快照" in item for item in warnings)
+    assert snapshot_path.read_bytes() == snapshot_before
 
 
 def test_guard_allows_worker_cleaning_build_artifacts(tmp_path, monkeypatch):

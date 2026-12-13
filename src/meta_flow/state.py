@@ -169,6 +169,8 @@ def write_current(contract: Path, data: dict[str, Any]) -> dict[str, Any]:
         "active_leases": list(data.get("active_leases") or []),
         "submitted_tasks": list(data.get("submitted_tasks") or []),
         "ready_tasks": list(data.get("ready_tasks") or []),
+        # MFP-0044：draft/待 manager 激活任务同样受 current.json 大小限制。
+        "draft_tasks": list(data.get("draft_tasks") or []),
     }
     text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     if len(text.encode("utf-8")) > MAX_STATE_BYTES:
@@ -176,6 +178,7 @@ def write_current(contract: Path, data: dict[str, Any]) -> dict[str, Any]:
         data["active_leases"] = original["active_leases"][:10]
         data["submitted_tasks"] = original["submitted_tasks"][:10]
         data["ready_tasks"] = original["ready_tasks"][:20]
+        data["draft_tasks"] = original["draft_tasks"][:20]
         data["active_tasks_total"] = len(original["active_tasks"])
         data["truncated"] = True
         text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
@@ -184,6 +187,7 @@ def write_current(contract: Path, data: dict[str, Any]) -> dict[str, Any]:
         data.pop("active_leases", None)
         data.pop("submitted_tasks", None)
         data.pop("ready_tasks", None)
+        data.pop("draft_tasks", None)
         data["truncated"] = True
         data["references"] = "mf task summary"
         text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
@@ -378,6 +382,9 @@ def task_summary(contract: Path) -> dict[str, Any]:
     submitted: list[str] = []
     submitted_details: list[dict[str, Any]] = []
     ready: list[str] = []
+    # MFP-0044：draft 任务（含 review draft 卡）是 manager 激活前状态，必须
+    # 在 status/next_action 可见，不能只留 counts 导致被误判为“无待办”。
+    draft: list[str] = []
     blocked: list[str] = []
     rework: list[str] = []
     stale_rework: list[str] = []
@@ -416,6 +423,8 @@ def task_summary(contract: Path) -> dict[str, Any]:
             )
         if status == "ready":
             ready.append(task_id)
+        if status == "draft":
+            draft.append(task_id)
         if status == "blocked":
             blocked.append(task_id)
     for detail in submitted_details:
@@ -474,6 +483,7 @@ def task_summary(contract: Path) -> dict[str, Any]:
         "submitted_tasks": submitted[:20],
         "submitted_details": submitted_details[:20],
         "ready_tasks": ready[:50],
+        "draft_tasks": draft[:20],
         "blocked_tasks": blocked[:20],
         "rework_tasks": rework[:20],
         "stale_rework_tasks": stale_rework[:20],
@@ -610,6 +620,19 @@ def refresh_current(contract: Path) -> dict[str, Any]:
             data["next_action"] = {"type": "fix_bug", "bug": bugs[0].get("id")}
     elif summary["ready_tasks"]:
         data["next_action"] = {"type": "execute", "task": summary["ready_tasks"][0]}
+    elif summary.get("draft_tasks"):
+        # MFP-0044：只剩 draft 任务时不能报“规划下一任务”（会误导为无待办）；
+        # 明确指向 manager 激活。已有 ready/active/submitted 时不抢优先级。
+        draft_task_id = summary["draft_tasks"][0]
+        data["next_action"] = {
+            "type": "activate_task",
+            "task": draft_task_id,
+            "text": (
+                f"draft 任务 {draft_task_id} 待 manager 激活："
+                f'review 卡用 mf task release {draft_task_id} --reason "<原因>" 激活；'
+                "其他任务由 manager 补全后激活；不得当作可执行任务派发"
+            ),
+        }
     else:
         data["next_action"] = {"type": "plan", "text": "规划下一任务或阶段"}
     return write_current(contract, data)
@@ -673,6 +696,14 @@ def reconcile(contract: Path) -> list[str]:
             "投影不一致: state stale_rework_tasks "
             f"期望={expected_stale} 实际={listed_stale}；修复: mf state rebuild"
         )
+    # MFP-0044：draft（待 manager 激活）任务必须进投影，不能只留 counts。
+    expected_draft = [str(item) for item in summary.get("draft_tasks") or []]
+    listed_draft = [str(item) for item in raw.get("draft_tasks") or []]
+    if listed_draft != expected_draft:
+        issues.append(
+            "投影不一致: state draft_tasks "
+            f"期望={expected_draft} 实际={listed_draft}；修复: mf state rebuild"
+        )
     next_action = raw.get("next_action")
     if isinstance(next_action, dict):
         action_type = str(next_action.get("type") or "")
@@ -689,6 +720,12 @@ def reconcile(contract: Path) -> list[str]:
             issues.append(
                 "投影不一致: state next_action recover_rework "
                 f"期望∈{expected_stale} 实际={action_task or '-'}；修复: mf state rebuild"
+            )
+        elif action_type == "activate_task" and action_task not in expected_draft:
+            expected_task = expected_draft[0] if expected_draft else "（无 draft_tasks）"
+            issues.append(
+                "投影不一致: state next_action activate_task "
+                f"期望={expected_task} 实际={action_task or '-'}；修复: mf state rebuild"
             )
     if raw.get("counts") != summary["counts"]:
         issues.append(

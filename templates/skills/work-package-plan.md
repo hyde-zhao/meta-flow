@@ -40,6 +40,17 @@ budget: 按 manager 预算
 
 锚点不是 worker 时立即停止且不得写入；恢复会话可能继承 user-tty 的 manager 锚点（MFP-0039/MFP-0072）。
 
+## 安全与成本（1.3.6）
+
+- 安全/角色/guard/权限类工作包必须按 `standards/SECURITY-CARD.md`（v3）写安全卡、
+  负向不变量、负向矩阵与 fail_closed 可证明范围；`review_budget` 默认
+  `max_rounds: 3`、`delta_only_from_round: 2`、`class_closure_required: true`。
+- 规划时给出 effort/VU、证据分层（directed → compatibility → full）与派发预算；
+  安全类任务预留一次独立评审，禁止用“完全防绕过”作为验收承诺。
+- 残余风险/不可防范围写进计划与任务卡（范围/接受人/日期），未接受不得进入实现。
+- 成本：只对需要度量的任务启用 token/耗时统计，不把统计报告作为常态交付物；
+  证据按场景汇总并索引路径，不复制全量日志。
+
 ## 门禁
 
 - 工作包必须有 DP/SPEC/SP 引用、allowed_paths、预算、验收；未 accepted SP 不得派发 IT。

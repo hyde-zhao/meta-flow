@@ -32,10 +32,30 @@ watch_incomplete_action: background-watcher  # keep-watching|background-watcher|
 watch_command: "mf task watch <task-id> --until-terminal --timeout 3600 --stale 300 --interval 30 --json"
 watch_log: <后台 watcher 日志路径>
 watch_pid: <后台 watcher pid>
+preflight:                 # spawn 前检查，全部 ok 才派发（fail-closed）
+  role_anchor: ok          # ok|fail：cwd 执行 mf role --json 为目标角色
+  task_ready: ok           # ok|fail：任务包/验收/依赖/路径已就绪
+  allowed_paths: ok        # ok|fail：写域无重叠、目标路径存在
+  budget: ok               # ok|fail：effort/packet_budget 可满足
+attempt_count: 0           # 第 3 次失败停止自动重试并升级 manager/user
+attempts: []               # [{at, action, result, evidence}]；问题定位须留研究证据
+effort: {vu: 0, effort_hours: 0, packet_budget: {files: 0, bytes: 0}}
+excluded: []               # 明确不在本派发范围的路径/事项（如其他任务未提交改动）
+stop_conditions: [submitted, blocked, accepted, rejected, cancelled, stuck]
 ```
 
 ## 规则
 
+- **preflight（1.3.6）**：spawn 前检查角色锚点、任务就绪、allowed_paths 写域与预算，
+  四项全部 `ok` 才派发；任一项 `fail` 按 fail-closed 停止并写证据，不得带病启动。
+- **attempts（1.3.6）**：每次尝试记录 action/result/evidence；同一问题 3 次仍未解决
+  必须查官方文档/规范/RFC、项目/依赖 issues/discussions/源码并留 URL/版本/结论，
+  再写 BLOCKED；缺研究证据的 submit 会被拒绝。
+- **effort/excluded（1.3.6）**：effort 与 packet_budget 取自任务卡；`excluded` 列明
+  不在派发范围的路径/事项（如其他任务的未提交改动），不修改、不回退、不提交、
+  不纳入 diff.patch。
+- **stop_conditions（1.3.6）**：命中任一条件即停止并写终态；`stuck` 先写 stuck-report，
+  `--stop-on-stuck` 才停止且不自动 kill。
 - **终态契约（DP-R3-P4-1.3.3 §A.4）**：`terminal_states` 默认
   `[submitted, blocked, accepted, rejected, cancelled]`；`watch_until=terminal`。
   `mf task watch --until-terminal` 返回 classification=`terminal`（exit 0/2）才算完成。

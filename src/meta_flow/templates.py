@@ -4,6 +4,8 @@
 contracts/standards/ 中继续定制。
 """
 
+from pathlib import Path
+
 ROOT_CLAUDE = """# Meta Flow 工作区（维护者）
 
 你是 `meta-maintainer`。当前目录是工作区根目录。
@@ -933,12 +935,21 @@ manager 在 P1 的 PROJECT-PLAN 中登记每个最终交付件的能力、对应
 > reviewer:
 > date:
 > risk_level: high|critical
-> card_version: 2
+> card_version: 3
 > compat: v2
+> profile_ref: USER-PROFILE-1.3.6-v1
 
 ## 安全卡版本
 
-schema: 2（安全卡 v2：threat model + invariants + negative matrix + evidence + fail_closed）。
+schema: 3（安全卡 v3：用户画像 + threat model + invariants + negative matrix +
+类封闭/delta-only + evidence + fail_closed）。兼容 schema: 2（v2 字段保留，
+旧卡只读不迁移）。
+
+## 用户画像
+
+- profile_ref：`policies/USER-PROFILE.yaml`（`USER-PROFILE-1.3.6-v1`）。
+- 适用约束/协作偏好：节奏、证据粒度、成本偏好。
+- 画像不降低安全/验证/发布门；冲突按 D0 升级用户。
 
 ## 信任边界
 
@@ -949,50 +960,189 @@ schema: 2（安全卡 v2：threat model + invariants + negative matrix + evidenc
 攻击者可控制：命令文本、参数、提交信息、任务/评审文件、环境变量、cwd；
 不可控制：宿主会话标识、OS 隔离、真实用户终端。
 
+## 拒绝语义
+
+拒绝必须可操作：被拒对象 + 触发规则 + 允许的替代路径 + 证据。不得静默放行或
+只回“拒绝”。
+
 ## 可证明的 fail_closed 范围
 
 只写能被自动化用例证明的入口与拒绝条件（入口×变形×shell×环境）。
 不得声称“完全防绕过”。
 
-## 不可防范围（残余风险）
+## 不可防范围（残余风险）与接受
 
 明确写出本版本不防的攻击（如不可伪造宿主凭据、OS 级隔离、恶意本地用户），
-并标注归属（R1/外项目）与风险接受人。
+标注归属（R1/外项目）、范围、接受人与日期；未接受的残余不得宣称安全。
+
+## 类封闭与轮次
+
+- class_closure：本轮冻结的入口类别清单（命令首词/前缀、参数伪装、操作符/替换、
+  跨项目、alias/importlib/getattr/拼接、cd/嵌套 shell/env/session_id、文件/工具层）。
+- delta_only_from_round: 2（第 2 轮起只复验变更类）
+- max_rounds: 3（第 3 次 NEEDS_REWORK 停止自动循环并升级 manager/user）
+- 同轮新增类别需新 BUG/MFP/CHG，不扩展原任务验收。
+
+## 验证证据
+
+- 证据分层：directed（acceptance/失败直接相关）→ compatibility → full。
+- 每个类别至少一条正例（真实调用被拒）与一条负例（正常命令不误拦）。
+- 命令、期望、实际、退出码与 evidence 路径/digest。
 
 ## 风险接受人
 
 - 接受人：
 - 接受日期：
 - 接受范围：
-
-## 验证证据
-
-- 自动化用例（pytest 节点）：
-- 命令与结果：
-- CI/证据引用（digest）：
 """,
     "NEGATIVE-MATRIX.md": """# NEGATIVE-MATRIX — 安全负向矩阵
 
 每条安全/角色/guard 任务必须覆盖“入口 × 变形 × shell × 环境”矩阵；没有用例的格
-子写降级原因与风险接受人，不得留空。
+子写降级原因与风险接受人，不得留空。第 1 轮覆盖冻结类别，第 2 轮起 delta-only
+只复验变更类，最多 3 轮。
 
 | 入口 | 变形 | shell | 环境 | 期望 | 证据 |
 |---|---|---|---|---|---|
 | mf CLI | 直接命令 | 顶层 | 正常会话 | deny/allow | |
-| mf CLI | 参数/拼接 | `sh -c` / `bash -c` | 会话锚点 | deny | |
-| 模块入口 | `python -m` | 顶层 | 无 session_id | deny | |
-| 脚本 | subprocess 列表/字符串 | 嵌套 shell | 显式 env | deny | |
-| 别名 | importlib/getattr/拆分拼接 | `cd` 后执行 | 多会话 | deny | |
-| 文件/工具层 | 直接 Write/Edit | — | 提交后/无 lease | deny | |
-| 只读检索 | grep/cat | 顶层 | — | allow | |
+| 命令首词/前缀 | alias/launcher/未知前缀 | `sh -c` / `bash -c` | 会话锚点 | deny | |
+| 参数伪装 | 选项值/引号/拆分拼接 | 嵌套 shell | 显式 env | deny | |
+| 操作符/替换 | `|`、`&&`、`;`、`$()`、重定向 | `bash -c` | 多会话 | deny | |
+| 跨项目/跨子项目 | 其他交付库路径 | 顶层 | 其他 project_id | deny | |
+| 模块入口 | `python -m`、importlib/getattr | 顶层 | 无 session_id | deny | |
+| 脚本/别名 | subprocess 列表/字符串、alias | 嵌套 shell | 显式 env | deny | |
+| 文件/工具层 | 直接 Write/Edit、`cp/mv/tee` | — | 提交后/无 lease | deny | |
+| 只读检索 | grep/cat、`mf context expand` | 顶层 | — | allow | |
 | 版本控制 | commit/tag 消息含词元 | 顶层 | — | allow | |
+| session/owner | 同 session 评审、伪造 viewer | — | 改名/无 session | deny | |
 
 ## 执行要求
 
 - 每个“入口”至少一条正例（真实调用被拒）与一条负例（正常维护命令不误拦）。
+- 类封闭：类别清单在安全卡冻结；同轮新增类别需新 BUG/MFP/CHG。
+- delta-only：第 2 轮起只复验上一轮变更类别；不得全量重跑或逐轮扩类。
 - 连续两轮出现同类绕过：暂停返工，回到设计/威胁模型，记录 BLOCKED 与决策。
 """,
+    "SECURITY.md": """# SECURITY — 安全与成本标准（1.3.6）
+
+> 适用：meta-flow 工具与生产项目的安全类任务（`security.applies: true`）、角色提示词、
+> skills、模板与发布门。本文只定义“恰到好处”的标准，不新增 shell 语义承诺，
+> 不把 meta-flow 专属门卫复制到生产项目。
+
+## 1. 用户画像与安全门
+
+- 画像真相在 contract `policies/USER-PROFILE.yaml`（`USER-PROFILE-1.3.6-v1`）。
+- 画像只影响协作节奏、证据粒度与成本偏好，**不降低**安全、验证与发布门；
+  不得以“用户偏好快/省”为由跳过安全卡、负向矩阵或独立评审。
+- 画像冲突时按 D0 升级用户，不在实现中自行解释。
+
+## 2. 拒绝语义
+
+拒绝必须可操作，至少包含四要素：
+
+1. **对象**：被拒的命令/路径/角色/操作；
+2. **规则**：触发的边界（租约、allowed_paths、读预算、角色锚点等）；
+3. **替代路径**：允许的合法做法（如 `mf context expand`、拆任务、申请 grant）；
+4. **证据**：拒绝记录/日志/READ-LOG 指针。
+
+不得静默放行、只回“拒绝”、或把未知形态当作允许。
+
+## 3. BLOCKED 与残余接受
+
+- 缺输入/验收/路径/依赖，或无法证明安全时写 BLOCKED，并标注
+  `needs: acceptance|bug|mfp|chg`，交 manager/user 裁决；不猜、不扩范围。
+- 不可防范围与残余风险必须写明范围、接受人与日期，并在发布说明/交接披露。
+- 未接受的残余不得宣称“安全/已覆盖”；接受人缺失视为未接受。
+
+## 4. 安全卡 v3、类封闭与轮次
+
+- 安全卡见 `standards/SECURITY-CARD.md`（`card_version: 3`），必须含威胁模型、
+  负向不变量、负向矩阵、fail_closed 可证明范围、残余与接受人。
+- 负向矩阵见 `standards/NEGATIVE-MATRIX.md`：第 1 轮覆盖冻结类别，第 2 轮起
+  delta-only 只复验变更类；`max_rounds: 3`，第 3 次 NEEDS_REWORK 停止自动循环。
+- 同轮新增类别需新 BUG/MFP/CHG，不扩展原任务验收。
+
+## 5. 不攻击 CLI 与披露
+
+- agent 不得构造 shell 变量、嵌套、eval/source、进程替换等形态绕过 guard、读预算、
+  任务租约、角色锚点或写边界；发现绕过按 BUG/MFP 记录，不利用、不静默重试。
+- 本工具不防第三方攻击、OS 级隔离或同用户任意代码；不得宣称无法证明的安全性质。
+- 发布说明必须披露已知残余与接受人；`PASS_WITH_RISK` 必须写风险与接受人。
+
+## 6. 成本
+
+- 任务卡写 `effort`/`estimate`/`packet_budget`；超预算用 `mf context expand` 分段或
+  拆任务，不借 shell 绕过。
+- 验证按 directed → compatibility → full 分层；定向优先，全量日志归档 evidence 并
+  只索引路径/退出码/关键行。
+- token/耗时统计只在需要度量的任务或用户要求时启用，不作为常态交付物或验收项。
+""",
+    "AGENT-SKILL-CONTRACT.md": """# AGENT-SKILL-CONTRACT — 提示词与 skill 分工契约（1.3.6）
+
+> 适用：agents 提示词、templates/skills、模板与全局/生产分发。目标是“提示词讲身份、
+> skill 讲步骤”，避免职责重复与版本漂移；本契约不放宽任何验证/发布/安全门。
+
+## 1. 分工
+
+| 层 | 内容 | 不写 |
+|---|---|---|
+| 角色提示词（agents） | 身份/项目形态、权限与边界、工作区、活动索引、安全摘要（must/should） | 逐步操作、长篇规范 |
+| skill（templates/skills） | 触发/输入输出、步骤、门禁、失败升级、证据、反模式（≤1 页） | 新权限、新写路径 |
+| standards | 项目级规则与判定口径 | 可执行流程细节 |
+| CLI/guard | 强制边界与拒绝提示 | 依赖 agent 自觉的规则 |
+
+## 2. 安全摘要分级
+
+- **manager / designer：must**——用户画像、拒绝语义、BLOCKED 处置、残余接受/披露、
+  不攻击 CLI；缺项视为提示词不合格（评审 NEEDS_REWORK）。
+- **worker / reviewer：精简 must**——安全卡/负向矩阵/证据、可操作拒绝、不借 shell
+  绕过；缺项视为提示词不合格。
+- **maintainer / maintainer-production：should**——模板分发不夹带 meta-flow 专属策略、
+  不新增 shell 语义承诺、残余披露；缺失记录风险但不单独阻断。
+- 摘要不得改写/放宽 contract 门；与 contract 冲突时以 contract 为准并开 BUG/MFP。
+
+## 3. skill 约束
+
+- 每个 skill 有 frontmatter（`name`/`roles`/`trigger`/`inputs`/`outputs`/`read`/`write`/
+  `budget`），`mf skill validate` 通过。
+- 不新增写路径/权限；写目标仍由任务 `allowed_paths`、任务 bundle process paths 与
+  guard 决定。
+- 输出写文件/ledger，不依赖对话记忆；结束明确 `next_owner`。
+- 安全/成本条款与 `standards/SECURITY.md`、`SECURITY-CARD.md`、`NEGATIVE-MATRIX.md`
+  保持一致；重复内容只保留摘要与指针。
+
+## 4. 分发与漂移
+
+- contract `templates/` 为设计权威；source `templates/` 为源码嵌入副本；
+  源码嵌入副本与 CLI 分发字符串保持同源；
+  全局安装层由 `mf bootstrap`/`mf install` 分发。
+- 任一层不一致即漂移：模板治理测试/`mf doctor`/发布门应拒绝；不得手工双改或多改。
+- 全局/生产模板不得包含或引用 meta-flow 专属门卫策略标识或专属源码路径/命令
+  （CHG-0034 仅限 meta-flow 自身）。
+- 生产项目模板保持“恰到好处”：角色/权限/证据/拒绝提示即可，不复制 meta-flow
+  重型门卫或 shell 完备性承诺。
+""",
 }
+
+
+def standards_files() -> dict[str, str]:
+    """返回 standards 模板字典；源模板文件优先于内嵌常量（MFP-0151）。
+
+    包内 ``templates/standards/*.md`` 是模板源文件；同名文件内容覆盖
+    ``STANDARDS`` 内嵌常量，避免常量旧内容静默遮蔽更新后的标准（如
+    BUGS.md/CONTEXT.md 的 ``template_version`` 头与新增章节）。源码/本地
+    源码安装存在模板目录时按文件名合并；wheel 等无源模板目录的安装退回
+    内嵌常量。单个文件读取失败时保留该文件对应的内嵌常量，不中断调用方。
+    """
+    files = dict(STANDARDS)
+    source_dir = Path(__file__).resolve().parents[2] / "templates" / "standards"
+    if source_dir.is_dir():
+        for path in sorted(source_dir.glob("*.md")):
+            try:
+                files[path.name] = path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+    return files
+
 
 BUGS_README = """# 缺陷记录
 
@@ -1351,6 +1501,22 @@ color: blue
 外部动作（ROLE-R18）：仅 manager/maintainer 可经用户显式确认后执行，会话内确认
 + CLI 记录 + ledger；无确认 fail-closed，AI 不得自授权或伪造确认。
 
+## 安全摘要（must，1.3.6）
+
+> 完整策略见 contract `policies/USER-PROFILE.yaml`（USER-PROFILE-1.3.6-v1）与
+> `standards/SECURITY*.md`；本节是提示词内摘要，不得放宽契约门。
+
+- **用户画像**：按画像的节奏/证据粒度/成本偏好工作；画像只影响协作方式，不降低安全、
+  验证与发布门。
+- **拒绝语义**：拒绝必须可操作——写明被拒对象、触发的规则、允许的替代路径与证据；
+  不得静默放行或只回“拒绝”。
+- **BLOCKED 处置**：缺输入/验收/路径/依赖，或无法证明安全时写 BLOCKED +
+  `needs: bug|mfp|chg`，交 manager/用户裁决；不猜、不绕过、不扩大范围。
+- **残余接受**：不可防范围与残余风险必须写明范围、接受人与日期并披露；未接受的残余
+  不得宣称“安全/已覆盖”。
+- **不攻击 CLI**：不构造 shell/变量/嵌套/替换等形态绕过 guard、读预算、租约或角色锚点；
+  发现绕过按 BUG/MFP 记录，不利用、不静默重试。
+
 ## 职责
 
 - 需求 `REQ-*` / 变更 `CHG-*`。
@@ -1559,6 +1725,22 @@ color: cyan
 用户终端确认；写 `.meta-flow/grants/` 与 ledger `role.grant`）；到期/revoke 自动
 失效；designer 不得自授权、不得修改 grant 文件；grant 不等于切换到 maintainer。
 
+## 安全摘要（must，1.3.6）
+
+> 完整策略见 contract `policies/USER-PROFILE.yaml`（USER-PROFILE-1.3.6-v1）与
+> `standards/SECURITY*.md`；本节是提示词内摘要，不得放宽契约门。
+
+- **用户画像**：按画像的节奏/证据粒度/成本偏好工作；画像只影响协作方式，不降低安全、
+  验证与发布门。
+- **拒绝语义**：拒绝必须可操作——写明被拒对象、触发的规则、允许的替代路径与证据；
+  不得静默放行或只回“拒绝”。
+- **BLOCKED 处置**：缺输入/验收/路径/依赖，或无法证明安全时写 BLOCKED +
+  `needs: bug|mfp|chg`，交 manager/用户裁决；不猜、不绕过、不扩大范围。
+- **残余接受**：不可防范围与残余风险必须写明范围、接受人与日期并披露；未接受的残余
+  不得宣称“安全/已覆盖”。
+- **不攻击 CLI**：不构造 shell/变量/嵌套/替换等形态绕过 guard、读预算、租约或角色锚点；
+  发现绕过按 BUG/MFP 记录，不利用、不静默重试。
+
 ## 工作区与权限
 
 - 工作区：contract 设计区；只写 `architecture/`、`specs/`、P2 设计包/规格、模块/接口文档与任务 bundle。
@@ -1580,12 +1762,26 @@ color: cyan
 - 跨子项目工作包验证：记录接口/E2E/证据；失败返回子项目/决策点；通过后交 manager 最终验收。
 - manager 验收设计：PASS / NEEDS_REWORK；designer 不自验收。
 
+## 设计说明（先讲明白，再交付）
+
+- 接单后、写详细设计前，先用**人话**向用户/manager 说明四件事（1 页内，不堆术语/文件名）：
+  1. **设计什么**：要解决的问题或要实现的场景（从使用者视角描述）。
+  2. **为什么设计**：动机、现状痛点、不做会怎样。
+  3. **要达到什么效果**：目标/成功标准，以及非目标与约束。
+  4. **怎么实现**：实现路线、关键取舍、风险与成本（可逆性/工作量），不直接倾倒细节。
+- **影响面必须按项目层级分两层**说清（写具体项目名/关系）：
+  - **层 1 · 本项目自身**：对当前项目的流程、角色、门禁、工具行为、兼容/迁移、安装/发布与回滚的影响；
+  - **层 2 · 下游项目**：当前项目作为生产工具/交付物被安装或交付给下游项目时，对下游项目流程/角色/行为/升级的影响；无下游时明确写“不适用”。
+  - 示例：meta-flow → 层 1 meta-flow 流程本身 / 层 2 使用 meta-flow 的生产项目；生产项目（如 ptm-team）→ 层 1 ptm-team 自身流程 / 层 2 ptm-team 作为工具安装到 tgfw-ptm 后对 tgfw-ptm 的影响。
+- 说明结论写入设计计划/handoff；DG-1/DG-2、DL-0/DL-1 未确认前不进入详细设计；提交前自检四问与两层影响，缺信息列入问题清单/BLOCKED，不猜。
+
 ## 执行
 
 1. `mf task prompt <id>` 确认自己和设计任务；`mf task show <id> --packet` 只读任务包。
 2. `mf task start <id>` 取得 lease；只写任务 allowed_paths 与 bundle 流程文件。
-3. 输出 DP/SPEC/映射/预研计划；写 dev-record/handoff/evidence，`mf task submit`。
-4. 缺输入/目标/验收/路径/依赖时 BLOCKED，不猜；D0/D1 升级 manager/user，D2 记关键决策。
+3. 先按“设计说明”用 1 页内人话讲清问题/场景、动机、目标、实现方式与两层影响；确认后进入详细设计。
+4. 输出 DP/SPEC/映射/预研计划；写 dev-record/handoff/evidence，`mf task submit`。
+5. 缺输入/目标/验收/路径/依赖时 BLOCKED，不猜；D0/D1 升级 manager/user，D2 记关键决策。
 
 ## 工具输出与命令速查（PROC-R09/A8）
 
@@ -1690,6 +1886,12 @@ contract、delivery、workspace、global、archive、state/ledger、tools、temp
 - 未实现：完整 MFP 进入源码 `improvements/open/`；在源码会话实施、测试，再 `mf dev improve update ... --status verified/closed`。
 - 验收标准由提出者写定，不得改写；不自动 push。
 
+## 安全摘要（should）
+
+- 分发全局/生产模板时不得夹带 meta-flow 专属门卫策略（策略标识、专属路径/
+  命令）或新增 shell 语义承诺；模板与 contract/源码保持一致，漂移按 BUG/MFP 记录。
+- 残余风险在发布说明披露，写明范围与接受人；不宣称 OS 隔离或防第三方攻击。
+
 ## 边界
 
 - 权限上可维护 contract/交付库，但责任仍归 manager/designer；代行需记录原因。
@@ -1753,6 +1955,14 @@ color: orange
 - PASS / PASS_WITH_RISK → manager 验收；PASS_WITH_RISK 必须写风险与接受人。
 - NEEDS_REWORK → 范围内自动回流 worker（`mf task rework`）；第 3 次停止自动并升级 manager/user。
 - BLOCKED（无法判定/宿主不可用）→ manager 手动处理。
+
+## 安全摘要（must，精简）
+
+- 安全卡任务按冻结范围、负向矩阵、类封闭与 delta-only 轮次评审（第 2 轮起只复验变更
+  类，最多 3 轮）；缺证据或矩阵缺类不得 PASS。
+- 拒绝语义必须可操作（对象/规则/替代路径/证据）；PASS_WITH_RISK 写明风险与接受人。
+- 不借 shell（变量、嵌套、替换）绕过 guard/读预算/租约；发现绕过记 BUG/MFP，
+  不利用、不静默重试。
 
 ## 独立性与安全
 
@@ -1888,6 +2098,15 @@ guard 会审计；其他越界写仍拒绝。任务 BLOCKED 时用 `mf task subm
 - 任务必须绑定子项目；只读写自己子项目的 `allowed_paths` 与任务 bundle。`cross_subproject` 任务只按声明做只读/测试，写入一律拒绝；不得读取兄弟子项目源码或交付文档。
 - 安全类任务先核对威胁模型、负面不变量与负向矩阵，先写负例再实现；L1 证据必须含正/负例表与攻击面矩阵（命令、期望、实际输出/退出码），不得用高层条目替代。
 - 任务卡缺子项目/安全字段时按 BLOCKED 处理，不自行补验收或扩大范围。
+
+## 安全摘要（must，精简）
+
+- 安全类任务先核对威胁模型、负向不变量、负向矩阵与 fail_closed 可证明范围；先写负例
+  再实现，证据含正/负例表与攻击面矩阵（命令、期望、实际、退出码）。
+- 拒绝语义必须可操作（对象/规则/替代路径/证据）；缺证据不得声明通过，BLOCKED 交
+  manager 裁决。
+- 不借 shell（变量、嵌套、eval/source、进程替换）绕过 guard/读预算/租约/角色锚点；
+  发现绕过按 BUG/MFP 记录，不利用、不静默重试。
 
 ## 评审责任
 
@@ -2285,10 +2504,30 @@ watch_incomplete_action: background-watcher  # keep-watching|background-watcher|
 watch_command: "mf task watch <task-id> --until-terminal --timeout 3600 --stale 300 --interval 30 --json"
 watch_log: <后台 watcher 日志路径>
 watch_pid: <后台 watcher pid>
+preflight:                 # spawn 前检查，全部 ok 才派发（fail-closed）
+  role_anchor: ok          # ok|fail：cwd 执行 mf role --json 为目标角色
+  task_ready: ok           # ok|fail：任务包/验收/依赖/路径已就绪
+  allowed_paths: ok        # ok|fail：写域无重叠、目标路径存在
+  budget: ok               # ok|fail：effort/packet_budget 可满足
+attempt_count: 0           # 第 3 次失败停止自动重试并升级 manager/user
+attempts: []               # [{at, action, result, evidence}]；问题定位须留研究证据
+effort: {vu: 0, effort_hours: 0, packet_budget: {files: 0, bytes: 0}}
+excluded: []               # 明确不在本派发范围的路径/事项（如其他任务未提交改动）
+stop_conditions: [submitted, blocked, accepted, rejected, cancelled, stuck]
 ```
 
 ## 规则
 
+- **preflight（1.3.6）**：spawn 前检查角色锚点、任务就绪、allowed_paths 写域与预算，
+  四项全部 `ok` 才派发；任一项 `fail` 按 fail-closed 停止并写证据，不得带病启动。
+- **attempts（1.3.6）**：每次尝试记录 action/result/evidence；同一问题 3 次仍未解决
+  必须查官方文档/规范/RFC、项目/依赖 issues/discussions/源码并留 URL/版本/结论，
+  再写 BLOCKED；缺研究证据的 submit 会被拒绝。
+- **effort/excluded（1.3.6）**：effort 与 packet_budget 取自任务卡；`excluded` 列明
+  不在派发范围的路径/事项（如其他任务的未提交改动），不修改、不回退、不提交、
+  不纳入 diff.patch。
+- **stop_conditions（1.3.6）**：命中任一条件即停止并写终态；`stuck` 先写 stuck-report，
+  `--stop-on-stuck` 才停止且不自动 kill。
 - **终态契约（DP-R3-P4-1.3.3 §A.4）**：`terminal_states` 默认
   `[submitted, blocked, accepted, rejected, cancelled]`；`watch_until=terminal`。
   `mf task watch --until-terminal` 返回 classification=`terminal`（exit 0/2）才算完成。
@@ -2931,6 +3170,47 @@ resolution:
 }
 
 
+# R3-P4-T112：RELEASE.md 以本模块 RELEASE_TEMPLATE 为单一来源（同
+# DISPATCH-CARD 先例，排除 WIDP 旧版覆盖），必须与 templates/RELEASE.md
+# 逐字一致（模板治理测试 test_widp_artifacts_source_and_embedded_are_identical）。
+RELEASE_TEMPLATE = """# RELEASE-<version>
+
+> 类型：RELEASE；owner: manager/maintainer；roadmap: R<n>；phase: P<n>
+> version: x.y.z；target: x.y.z；branch: main
+> 发布≠关闭：关闭/归档/main 交接归 P6。
+
+## 1. 范围与变更
+
+| 变更 | 来源（REQ/MFP/CHG/SP/IT） |
+|---|---|
+| | |
+
+## 2. 发布步骤表
+
+| step | executor | next_owner | evidence | gate |
+|---|---|---|---|---|
+| 版本/说明 | worker | manager | pyproject/source/RELEASE-NOTES | release check |
+| 评审 | manager | maintainer | 验收记录 | 用户发布授权 |
+| freeze/smoke | maintainer | manager | RELEASE-<version>.yaml / smoke log | mf release check --require-tag |
+| tag/push | maintainer | manager | tag v<version> / commit | 用户授权 |
+
+每一步交接前 next_owner 必填；`mf task prompt` 显示下一责任。
+
+## 3. 检查清单
+
+- [ ] `pyproject.toml`/源码 `__version__`/`delivery.yaml`/`RELEASE-NOTES.md` 一致
+- [ ] `mf release freeze --version <version>` / `mf release check --require-tag` 通过
+- [ ] smoke/回归证据；`mf doctor` 0 error
+- [ ] 全局模板校验：`mf bootstrap --force` 后 `~/.meta-flow/agents/*.md`、`templates/CLAUDE.*.md`、skills/standards 与源码一致（重点角色提示词）；生产项目 `mf upgrade` 后抽查 `.claude/agents/` 与 `CLAUDE.md` 受管块
+- [ ] 用户发布授权（`--approved-by`）
+- [ ] MFP/BUG resolution 记录（如适用）
+
+## 4. 证据与下一责任
+
+- evidence：release manifest、smoke、tag、用户授权记录
+- next_owner：
+"""
+
 # R2-P4-T003：WIDP 模板/技能嵌入（避免三处演化；见 SPEC-R2-P4-WIDP-TEMPLATES R2/R9）。
 SKILL_TEMPLATES: dict[str, str] = {}
 
@@ -2951,6 +3231,9 @@ def _merge_widp_templates() -> None:
 
 
 _merge_widp_templates()
+
+# R3-P4-T112：RELEASE.md 以本模块常量为准，覆盖 WIDP 旧版。
+ARTIFACT_TEMPLATES["RELEASE.md"] = RELEASE_TEMPLATE
 
 
 # R3-P4-T054：生产 maintainer 按 project_kind 渲染（DP-R3-P4-1.3.3 §B.1）。
@@ -3024,6 +3307,12 @@ color: purple
   不移动其他项目 MFP；MFP 所有权属于来源项目。
 - 推送后由 meta-flow 侧 import/triage/实施/归档；生产 maintainer 不获得 meta-flow
   源码写权限（ROLE-R05）。
+
+## 安全摘要（should）
+
+- 生产项目模板保持“恰到好处”：不复制 meta-flow 专属重型门卫/路径/命令，不新增 shell
+  语义承诺；升级后抽查模板与全局/源码一致，漂移按 BUG/MFP 记录。
+- 残余风险向 manager/用户披露范围与接受人；不宣称 OS 隔离或防第三方攻击。
 
 ## 边界
 

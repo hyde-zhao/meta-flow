@@ -1,5 +1,54 @@
 # Changelog
 
+## 1.3.6 — 2026-12-13
+
+R3 P4 维护发布（1.3.6 变更包：安全提示词/证据治理/模板治理/发布链；
+R3-P4-T099–T114）。完整内容见 [RELEASE-NOTES](RELEASE-NOTES.md)。
+
+### Added
+
+- 安全提示词与标准（T099）：agents 安全摘要分级、`security-review` 技能、
+  DISPATCH/TASK/VERIFICATION 模板安全/证据字段、`templates/standards`
+  （SECURITY/AGENT-SKILL-CONTRACT/IMPROVEMENTS/SECURITY-CARD v3/
+  NEGATIVE-MATRIX）。
+- 证据治理（T103，0143/0142/0133）：submit `evidence_summary`、standalone
+  verify evidence bundle 基座、fix 任务前置 verify evidence 受控读取、
+  `mf doctor process` 阈值。
+- MFP 分层与 inbox 治理（T104，0009/0147）：契约/传递/实施三字段层；
+  `mf dev improve migrate-shards`/`reconcile`；源码 inbox 扁平布局。
+- 全局模板治理（T107/T114，0145/MFP-0151）：模板版本头；`mf upgrade
+  --dry-run` 受管文件三态与 `diff_summary`/`sidecars`；`doctor --global`
+  模板版本报告；`bootstrap` 源模板文件优先于内嵌常量。
+- 发布链（T101）：release pipeline S3 freeze 窗口、聚合门放宽与审计、
+  发布单卡、release scope 一次授权覆盖 freeze/tag/push/install-smoke/upgrade。
+
+### Changed
+
+- 任务状态机与派发/评审链（T100；0134+0069+0135+0136+0137+0130）。
+- 并行快照最小隔离与 status manager-pending（T105；0011+0044）。
+- archive move 受控授权（T106；0036）；跨 PC 路径可移植（T108；0146）。
+- 1.3.6 变更包编号 0145/0146/0149/0150/0152/0153 的说明与残余见
+  RELEASE-NOTES known issues；T107 以 T114 闭环。
+
+### Fixed
+
+- BUG-0035/MFP-0052（T102）：guard launcher chdir（`env -C/--chdir`、
+  `sudo -D/--chdir`）更新读 base；外部动作 deny-with-hint；BUG-0035 closed
+  verification。
+- BUG-0037（T113）：workspace scope submit 快照误判全部文件越界；改为只校验
+  活动窗口内实际变更并豁免只读项目；external 终关待用户确认
+  （`pending_user_close`）。
+- 全量回归唯一基线漂移：`templates/RELEASE.md` 与 contract 模板不一致
+  （缺全局模板校验清单行），已同步（R3-P4-T112 S1）。
+
+### 未交付 / 已知问题（不声称完成）
+
+- BUG-0034 残余（R16 `+` 前缀 shell 选项，wontfix）沿用披露，接受人
+  user+manager，目标后续版本。
+- MFP-0124 按 R3 计划排期；MFP-0146 随 T108 实施，残余由发布门复核。
+- 1.3.2/1.3.3/1.3.5 已接受风险不变（preflight 记录非防篡改、MFP-0011
+  并行快照、宿主 `worktree.bgIsolation` 语义等）。
+
 ## 1.3.5 — 2026-12-11
 
 R3 P4 维护发布（REQ-0030/0031/0032；跳过 1.3.4，用户 2026-12-10 决定；

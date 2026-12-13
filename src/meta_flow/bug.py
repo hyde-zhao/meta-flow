@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -704,10 +705,93 @@ def update_bug(
     return result
 
 
+def _recorded_sessions(contract: Path) -> set[str]:
+    """0148：契约中记录过的任务/ledger 会话集合。
+
+    合法来源：任务 lease/implemented/reviewed session、heartbeat.json、
+    state/ledger.ndjson 的 session_id。供 host/锚点 viewer 会话真实性校验。
+    """
+    sessions: set[str] = set()
+    for path in sorted(
+        (contract / "roadmap").glob("*/phases/*/tasks/T*/TASK.yaml")
+    ):
+        try:
+            data = _load(path)
+        except BugError:
+            continue
+        for field in ("implemented_session_id", "reviewed_session_id"):
+            value = str(data.get(field) or "").strip()
+            if value:
+                sessions.add(value)
+        lease = data.get("lease")
+        if isinstance(lease, dict):
+            value = str(lease.get("session_id") or "").strip()
+            if value:
+                sessions.add(value)
+        heartbeat = path.parent / "heartbeat.json"
+        if heartbeat.is_file():
+            try:
+                payload = json.loads(heartbeat.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                payload = None
+            if isinstance(payload, dict):
+                value = str(payload.get("session_id") or "").strip()
+                if value:
+                    sessions.add(value)
+    ledger = contract / "state" / "ledger.ndjson"
+    if ledger.is_file():
+        try:
+            lines = ledger.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(event, dict):
+                value = str(event.get("session_id") or "").strip()
+                if value:
+                    sessions.add(value)
+    return sessions
+
+
+def known_session(contract: Path, session: str) -> bool:
+    """0148：session 是否出现在任务 lease/heartbeat/实现评审记录或 ledger。
+
+    ``--viewer-session`` 只能指向真实发生过的任务会话，防止用伪造字符串
+    绕过 fix_session/viewer 同一会话校验（fail-closed）。
+    """
+    text = str(session or "").strip()
+    if not text:
+        return False
+    return text in _recorded_sessions(contract)
+
+
+def has_recorded_sessions(contract: Path) -> bool:
+    """契约中是否记录过任何任务/ledger 会话（host/锚点校验的可比较基线）。
+
+    无任何会话记录的 legacy/直接 CLI 场景无法与任务会话比对，调用方可保留
+    纯解析兼容；一旦存在任一会话记录，未记录会话即 fail-closed。
+    """
+    return bool(_recorded_sessions(contract))
+
+
 def mark_fixed(
-    contract: Path, bug_id: str, task_id: str, *, fix_owner: str | None = None
+    contract: Path,
+    bug_id: str,
+    task_id: str,
+    *,
+    fix_owner: str | None = None,
+    fix_session: str | None = None,
 ) -> dict[str, Any] | None:
-    """fix 任务验收后把关联 BUG 推进到 fixed。"""
+    """fix 任务验收后把关联 BUG 推进到 fixed，并写 fix_owner/fix_session。
+
+    0138：归属来自任务提交记录（implemented_by / implemented_session_id），
+    viewer 复验关闭依赖 fix_owner/fix_session；缺失时调用方不得自动调用。
+    """
     try:
         path, data = _find(contract, bug_id)
     except BugError:
@@ -717,9 +801,20 @@ def mark_fixed(
         data["fix_task"] = task_id
         if fix_owner:
             data["fix_owner"] = fix_owner
+        if fix_session:
+            data["fix_session"] = fix_session
         _save(path, data)
         refresh_current(contract)
-        ledger_append(contract, {"event": "bug.fixed", "bug": bug_id, "task": task_id})
+        ledger_append(
+            contract,
+            {
+                "event": "bug.fixed",
+                "bug": bug_id,
+                "task": task_id,
+                "fix_owner": data.get("fix_owner"),
+                "fix_session": data.get("fix_session"),
+            },
+        )
     return data
 
 
