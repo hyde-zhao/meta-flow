@@ -1,24 +1,68 @@
 # UPGRADE 1.3.6 — 安全提示词/skills、模板与“恰到好处”标准
 
-**状态**：1.3.6 发布准备文档（R3-P4-T099 起草，R3-P4-T112 S1 按 1.3.6 变更包
-更新）；发布动作（freeze/preflight/安装升级 smoke/tag/push）仍需按发布清单
-（`release/RELEASE-CHECKLIST-1.3.6.md`）与用户显式授权由 maintainer 执行，
-本文不构成已发布声明。
+**状态**：1.3.6 已于 2026-12-13 发布（commit `3382aca`、annotated tag `v1.3.6`，
+origin main/tag 已推送）。本文为 1.3.6 升级指导；2026-12-14 勘误 §1/§1.1/§4：
+**wheel 安装下 `mf bootstrap`/`mf upgrade` 会回退旧内嵌 standards 常量**
+（BUG-0038，target 1.3.7），全局模板分发与项目升级必须用源码树 CLI 执行
+（§1.1），否则升级结果不一致。
 
 1.3.6 建立在 1.3.5 之上，安全卡与负向矩阵向 v3/类封闭演进；不新增 shell 门卫，
 旧任务卡/旧安全卡只读兼容。
 
 ## 1. 升级步骤
 
-1. `mf dev install --yes`（同版本号源码迭代带 `UV_NO_CACHE=1`/`--reinstall`），安装后
-   自检 `mf --version` 为目标版本。
-2. `mf bootstrap --force`（如需要）或 `mf bootstrap`：分发 agents/CLAUDE/skills/standards；
+> **重要（BUG-0038）**：wheel 安装（`uv tool install`/`mf dev install`）不含
+> `templates/standards/` 源目录，wheel 版 `mf bootstrap`/`mf upgrade` 会退回旧
+> 内嵌 `STANDARDS` 常量，把全局 `BUGS.md`/`CONTEXT.md`/`IMPROVEMENTS.md` 回退为
+> 旧内容。**全局模板分发与项目升级必须用源码树 CLI 执行**（见 §1.1）；该缺陷
+> 计划在 1.3.7 修复（MFP-0154），修复发布前所有设备按本节操作。
+
+1. `mf dev install --yes`（同版本号源码迭代带 `UV_NO_CACHE=1`/`--reinstall`）或
+   `UV_NO_CACHE=1 uv tool install --force .`：刷新全局 CLI；安装后自检
+   `mf --version` 为目标版本（1.3.6）。
+2. 用**源码树 CLI**分发全局模板（不要用 wheel 版 `mf bootstrap`）：
+
+   ```bash
+   uv run --project <源码仓路径> --no-sync mf bootstrap --force
+   # 或：<源码仓路径>/.venv/bin/mf bootstrap --force
+   ```
+
    覆盖前写 `.bak`，自定义内容写 `.new`。
-3. 对项目根、contract、`<workspace>/.meta-flow/maintainer` 与每个注册子项目执行
-   `mf upgrade --dry-run`，确认 `plan.mutations`，再实际 `mf upgrade`（必要时 `--force`）。
-4. 校验：`mf doctor --global`、`mf doctor --path <根/子项目>`、`mf skill validate`；
-   manager/designer 或发布门执行 `mf docs check`。
+3. 用**源码树 CLI** 对项目根、contract、`<workspace>/.meta-flow/maintainer` 与
+   每个注册子项目执行 `mf upgrade --dry-run`，确认 `plan.mutations`，再实际
+   `mf upgrade`（必要时 `--force`）。
+4. 校验：源码树 CLI 执行 `mf doctor --global`、`mf doctor --path <根/子项目>`、
+   `mf skill validate`；manager/designer 或发布门执行 `mf docs check`；并按
+   §1.1 核对全局 standards 与源码逐字一致。
 5. 连续两次 `mf upgrade --dry-run`，`plan.mutations` 应为 0（幂等）。
+
+### 1.1 wheel 安装限制与升级校验（BUG-0038，1.3.7 修复）
+
+- **原因**：wheel（uv tool）安装的 `src/meta_flow/templates.py` 用
+  `Path(__file__).parents[2]/"templates"/"standards"` 查找源模板；site-packages
+  上层无 `templates/`，`standards_files()` 退回内嵌 `STANDARDS` 常量，而该常量
+  在 1.3.6 未同步新内容（无 `template_version` 头，BUGS.md 约 1053B）。
+- **影响**：wheel 版 `mf bootstrap --force` 分发旧 `BUGS.md`/`CONTEXT.md`/
+  `IMPROVEMENTS.md`；wheel 版 `mf upgrade --dry-run` 把已正确的全局内容判为
+  3 处 drift（回退更新）。
+- **规避**：§1 的 bootstrap/upgrade 用源码树 CLI（`uv run --project
+  <源码仓路径> --no-sync mf ...` 或 `.venv/bin/mf ...`），参考 1.3.6 发布 S3
+  的 `evidence/s3-bootstrap-source.log`。
+- **升级后必检**：
+
+  ```bash
+  head -1 ~/.meta-flow/templates/standards/BUGS.md    # 应为 <!-- template_version: 1.3.6 -->
+  head -1 ~/.meta-flow/templates/standards/CONTEXT.md # 应为 <!-- template_version: 1.3.6 -->
+  diff -q ~/.meta-flow/templates/standards/BUGS.md <源码仓路径>/templates/standards/BUGS.md
+  diff -q ~/.meta-flow/templates/standards/CONTEXT.md <源码仓路径>/templates/standards/CONTEXT.md
+  ```
+
+  已回退时：用源码树 CLI 重跑 `mf bootstrap --force`（旧内容写 `.bak`），
+  再执行上述校验。
+- **跟踪**：BUG-0038（发布文档/升级路径缺陷，triage=fix，target 1.3.7）；
+  MFP-0154（工具缺口：内嵌常量与 `templates/standards` 单一来源、wheel 打包
+  `templates/`、wheel 形态回归测试）。修复发布后本节限制解除，升级恢复常规
+  命令；修复发布前不得宣称 wheel 版 `mf bootstrap`/`mf upgrade` 可用。
 
 ## 2. 行为变化
 
@@ -53,7 +97,8 @@
 - **standards 分发语义（T114/MFP-0151）**：`mf bootstrap` 对 standards 采用
   `templates/standards/*.md` 源文件优先合并内嵌 `STANDARDS` 常量——同名文件内容
   覆盖旧常量，`BUGS.md`/`CONTEXT.md` 的版本头与新章节随源文件分发；无源模板目录
-  （wheel 安装）退回内嵌常量。全局目标端仍按增量分发：未修改的旧版更新前写
+  （wheel 安装）退回内嵌常量（1.3.6 wheel 下该常量未同步新内容，升级必须按 §1.1
+  用源码树 CLI；BUG-0038，1.3.7 修复）。全局目标端仍按增量分发：未修改的旧版更新前写
   `.bak`，本地定制内容写 `.new`，不静默覆盖；全局分发内容应与包内文件逐字一致。
 - **upgrade --dry-run 三态**：`plan.managed_files` 对受管文件（`.claude/agents/*.md`、
   `CLAUDE.md` 受管块）输出 `identical`/`template_newer`/`customized`，差异项附
@@ -110,14 +155,19 @@ evidence：定向测试 `tests/test_install.py tests/test_cli.py tests/test_doct
 
 ## 4. 已知残余与未交付
 
-1. R16（`+` 前缀 shell 选项）沿用 1.3.5 披露（BUG-0034，wontfix，接受人
+1. **wheel 安装 standards 回退（BUG-0038/MFP-0154，1.3.7 修复）**：wheel 版
+   `mf bootstrap`/`mf upgrade` 会把全局 `BUGS.md`/`CONTEXT.md`/`IMPROVEMENTS.md`
+   回退为旧内嵌常量；升级必须按 §1.1 用源码树 CLI 执行分发与校验。1.3.6 发布
+   S3/S4 已用源码树 CLI 完成正确分发并记录残余（见
+   `roadmap/R3/phases/P4/tasks/T112/evidence/s3-bootstrap-source.log`）。
+2. R16（`+` 前缀 shell 选项）沿用 1.3.5 披露（BUG-0034，wontfix，接受人
    user+manager，目标后续版本）；**BUG-0035/MFP-0052 已由 T102 修复**
    （launcher chdir 更新读 base、外部动作 deny-with-hint，BUG-0035 closed
    verification），不再作为 1.3.6 残余。未接受不得视为关闭。
-2. 模板对比覆盖安装镜像受管文件三态与全局模板版本头；不做全局模板内容的全量
+3. 模板对比覆盖安装镜像受管文件三态与全局模板版本头；不做全局模板内容的全量
    diff（定制内容由 bootstrap/upgrade 的 `.bak`/`.new` 承接）；不证明 agent 一定
    阅读提示词，以独立评审+试点度量补足。
-3. 生产项目模板“恰到好处”的边界依赖后续试用度量；1.3.6 不追求生产项目 shell 级完备性。
+4. 生产项目模板“恰到好处”的边界依赖后续试用度量；1.3.6 不追求生产项目 shell 级完备性。
 
 ## 5. MFP 队列升级与清理（0009/0147）
 
@@ -192,8 +242,9 @@ mf dev improve migrate-shards --source <meta-flow-source> --apply \
 
 ## 6. 回滚
 
-- 模板/skills/standards 为增量字段与新增文件；回退源码后用 `mf bootstrap --force` +
-  `mf upgrade --force` 恢复旧分发，`.bak` 可恢复自定义内容。
+- 模板/skills/standards 为增量字段与新增文件；回退源码后用源码树 CLI 执行
+  `mf bootstrap --force` + `mf upgrade --force` 恢复旧分发（wheel 版会回退旧
+  内嵌常量，见 §1.1），`.bak` 可恢复自定义内容。
 - 旧任务卡/旧安全卡无需数据迁移；如已按 v3 填写，回退后多余字段按未知字段容忍。
 - 回滚后重跑 `mf doctor --global`、`mf skill validate`、两次 `mf upgrade --dry-run`。
 - 不 force push 已推送的 commit/tag；发布回滚按发布清单与用户授权执行。
