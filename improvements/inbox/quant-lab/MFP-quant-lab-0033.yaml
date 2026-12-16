@@ -1,0 +1,82 @@
+id: MFP-quant-lab-0033
+title: manager 任务创建缺少计划约束与生命周期控制：可随意建卡、ready 僵尸任务无原生 supersede/取消通道
+priority: should
+category: process
+classification: change
+source:
+  project: quant-lab
+  role: manager
+  created_by: manager
+  created_at: '2026-12-16T14:16:29.249566+00:00'
+  mf_version: 1.3.6
+  platform: linux
+  agent: manager
+  project_id: quant-lab
+problem: manager 创建任务缺少计划约束与生命周期控制：mf task create 可随时建卡并直接进入 ready（state.ready_tasks
+  / next_action 可见），没有强制引用已批准计划/阶段/需求或 用户门的条目，没有重复/相似任务检查，也没有 draft→激活分离；同时缺少对非 manager
+  自持 ready 任务（designer/worker）的原生 supersede/cancel/defer 转换。R3 过程已 出现副作用：T020 建 ready
+  后 HOLD；T027（design，3 套参考方向）因用户直接用 OpenPencil 交付而从未执行，却无法由 manager 用 mf task reject/withdraw
+  关闭，仍 留在 ready；T031 为解决 manager 提交被拦而临时建 document workaround 任务；其他 manager 在任务列表看到“未实施
+  ready 任务”，造成任务创建失控/僵尸任务/职责错位。
+context:
+  scenario: R3 P4 S5-C3：manager 连续创建 T020（implement，后 HOLD）、T022（design）、 T027（design，实际未执行，由用户
+    OpenPencil 交付取代）、T031（document， commit workaround）。T027 状态 ready 无法关闭（2026-12-16
+    实测 mf task reject 被拒：executor_role=designer kind=design；manager 只能 reject 自己拥有的
+    review/verify/document/decision ready/draft 任务；pipeline ready 不可 withdraw）。
+  reproduction:
+  - 2026-12-13 建 R3-P4-T020（ready，后因方向设计 HOLD）；同一时期建 R3-P4-T022（design，design-review）；2026-12-15
+    建 R3-P4-T027（design，ready，从未 start）
+  - 2026-12-16 mf task reject R3-P4-T027 --reason ... → 错误：任务 R3-P4-T027 的 executor_role=designer
+    kind=design；manager 只能 reject 自己拥有的 review/verify/document/decision ready/draft
+    任务；worker/designer 任务请由其执行者开始或另开 CHG
+  - 2026-12-16 mf task create --from ... 直接生成 ready 任务（T031）并进入 state；T027 在 SUPERSEDED.md
+    记录后仍保留 ready 于 mf task list / state
+  - mf task create 无 --plan/REQ/阶段批准引用校验、无 duplicate 检查、无默认 draft/激活门
+  expected: 任务创建前必须有计划/批准约束与可见的生命周期控制：① 新任务必须引用已批准计划条目 （PLAN/ROADMAP/REQ/E2E 表 ID）或显式
+    manager/user 批准记录，缺项拒绝或 warning； ② mf task create 默认 draft 或需显式 activate（--activate
+    --reason）；仅激活任务进入 ready/state.next_action；③ 支持原生 supersede/cancel/defer 非 manager
+    自持的 ready 任务（manager 凭理由关闭未开始任务，写 ledger；或 owner/manager 授权），并让 state.ready_tasks/next_action
+    不再展示已 superseded/cancelled/held 任务；④ 创建前 重复/相似任务检查；⑤ 未开始/长期无人执行的 ready 任务可检测报告（zombie
+    detector）； ⑥ 上述变更均写 ledger 可审计、有文档与测试且保持越权 fail-closed。
+  actual: mf task create 直接产生 ready（无计划引用校验）；manager 无法关闭 designer/worker 拥有的 ready
+    任务；pipeline ready 不可 withdraw；只能写 SUPERSEDED.md 等文档但机械 状态仍 ready；manager 可随意连续新建任务（含
+    workaround），缺少创建前检查与生命周期 出口；state/next_action 反映未实施 ready 任务。
+  evidence:
+  - roadmap/R3/phases/P4/tasks/T027/SUPERSEDED.md（T027 ready 但已 superseded；2026-12-16
+    mf task reject 被拒输出见 DISPATCH-CARD 记录/对话）
+  - roadmap/R3/phases/P4/tasks/T020/HOLD.md（T020 建 ready 后 HOLD）
+  - roadmap/R3/phases/P4/tasks/T031/DISPATCH-CARD.md（commit workaround 任务 + 职责更正）
+  - state/current.json ready_tasks 曾含 R3-P4-T002、T003、T020、T027（2026-12-16）；mf task
+    list 显示未实施任务
+  - roadmap/R3/phases/P4/R3-E2E-MASTER-PLAN.md §5.1/§10（任务链纪律/批次收口）
+  affected:
+  - mf task create/activate/state/next_action/prompt 与任务生命周期
+  - manager 派发与批次收口；其他 manager 读取任务列表的可靠性
+  - 所有 production 项目
+acceptance:
+- mf task create 强制引用已批准计划/REQ/阶段/E2E 条目（或显式批准记录），缺项拒绝/警告并可由 validate 检查；重复/相似任务检测
+- 新增原生 task supersede/cancel/withdraw 转换：manager 可关闭未开始（ready/draft）的非自持任务并写 ledger（或定义并文档化合法关闭路径）；state.ready_tasks/next_action
+  不再展示已 superseded/cancelled/deferred/held 任务
+- 任务创建支持 draft→activate 分离（仅激活任务进入 ready/可见/可派发），或等价审批门；未开始/长期无人执行的 ready 任务可被检测/报告
+- 以上行为有自动化测试与文档更新；不新增未授权通道/越权写，越权仍 fail-closed
+testing_plan: 用临时 contract 测试：无计划引用的 task create 被拒/警告；draft 不进入 ready_tasks； manager
+  对 designer/worker 持有的 ready 任务执行 supersede/cancel 后状态与 ledger 正确，next_action/ready_tasks
+  不再包含；越权路径/角色仍 fail-closed。
+rollback: 若新增强制校验影响历史任务，提供兼容开关/legacy 跳过与 warning；回滚后不影响既有 TASK.yaml 与状态机。
+privacy:
+  sanitized: true
+  removed: []
+resolution:
+  version: null
+  commit: null
+  tests: []
+  verified_by: null
+  verified_at: null
+  note: null
+status: submitted
+lifecycle:
+  dedupe_key: quant-lab:MFP-quant-lab-0033
+  lifecycle_status: submitted
+submitted_at: '2026-12-16T14:17:19.482813+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-lab/MFP-quant-lab-0033.yaml
+digest: sha256:9d9510204edf92f10d55a188fad5bd53b053c97663af4e2f279e942dee792ecd
