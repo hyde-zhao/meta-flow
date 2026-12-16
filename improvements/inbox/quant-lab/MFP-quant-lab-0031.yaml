@@ -1,0 +1,78 @@
+id: MFP-quant-lab-0031
+title: worker 读守卫与 packet 预算使任务包声明的上游只读输入不可读（上游 sha 无法逐字节复核）
+priority: should
+category: feature
+classification: undecided
+source:
+  project: quant-lab
+  role: worker
+  created_by: manager（合并 worker drafts MFP-quant-lab-0006 + MFP-quant-lab-0007）
+  created_at: '2026-12-16T13:55:45+00:00'
+  mf_version: 1.3.5
+  platform: linux
+  agent: worker
+problem: 'worker 会话无法读取任务卡 packet 声明的上游只读输入（inputs.artifacts / must_read / inputs.evidence
+  等）： (1) Read/Bash PreToolUse hook 以“不在活动任务 allowed_paths/review_scope”拒绝读取跨任务已验收证据；
+  (2) `mf context expand` 对 packet 已声明的输入同步拒绝； (3) packet inputs 数量超过 packet_budget.files（默认
+  30）时 `mf task show --packet` 直接失败。 结果 R3-P4-T019（E2E-03，EP-02 evidence 绑定）、R3-P4-T023（E2E-05，inputs
+  37>30 + 读守卫拒读 EP-04/EP-03 evidence）、R3-P4-T025/T026（E2E-06/07，inputs 40/51 超预算、EP-06
+  evidence 被拒读） 只能用同仓代码确定性重算并记录 accepted_copies_read=false，无法按 sha 逐字节复核已验收上游证据； 高风险任务复用审计存在证据缺口。
+
+  '
+context:
+  scenario: E2E-03/05/06/07 需要只读消费已验收上游 evidence（EP-02/EP-03/EP-04/EP-06）并做 sha 逐字节绑定。
+  reproduction:
+  - mf task show R3-P4-T023 --packet
+  - mf context expand evidence/R3/EP-04/run-manifest.json --reason packet_missing
+  - Read evidence/R3/EP-02/fixtures/kab_a_assertions.json（hook 拒绝）
+  expected: '任务卡 packet 声明的只读 inputs（artifacts/must_read/evidence）应自动并入 worker 执行
+    scope （只读、一次性、写 READ-LOG），或提供等效受控读取通道（packet-inputs-only / context expand 输入白名单）；packet
+    inputs 超 packet_budget.files 时可由任务卡/CLI 显式上调或不被误拒； 未声明路径仍拒绝。
+
+    '
+  actual: 'packet 渲染 fail-closed；Read/Bash/context expand 对 packet 声明 inputs 全部拒绝；worker
+    以 tests/fixtures 同仓代码确定性重算，evidence/R3/EP-05/SUMMARY.json#upstream 记录 accepted_copies_read=false；T025/T026
+    同样被拒读并以同仓重算替代；T026 manager 上调 packet_budget.files=60 只绕过渲染，读守卫仍拒绝已声明上游证据。
+
+    '
+  affected:
+  - R3-P4-T019 A4 真实快照绑定无法在 worker 会话执行
+  - R3-P4-T023/T025/T026 上游已验收证据 sha 无法逐字节复核（accepted_copies_read=false）
+  - 任何声明跨任务已验收 evidence 为 inputs 的 worker/reviewer 任务
+  evidence:
+  - evidence/R3/EP-03/T019/SNAPSHOT-BINDING.md
+  - evidence/R3/EP-03/T019/out-run-a/INPUT-STATUS.json
+  - evidence/R3/EP-05/SUMMARY.json#upstream.limitation
+  - evidence/R3/EP-05/C1-AUDIT.json#upstream_provenance
+  - quant-contract/roadmap/R3/phases/P4/tasks/T023/handoff.md
+  - quant-contract/roadmap/R3/phases/P4/tasks/T026/handoff.md
+acceptance:
+- packet 声明的 inputs.artifacts/must_read/evidence 只读路径自动加入 worker 执行 scope（或 expand
+  放行并写 READ-LOG）
+- packet inputs 可由 mf task show --packet 渲染，或任务卡/CLI 显式上调 packet_budget.files/bytes
+- 提供等效受控读取通道（packet-inputs-only 或 context expand 输入白名单），上游 sha 可按字节复核；未声明路径仍拒绝
+testing_plan: '构造声明跨任务 evidence 为 inputs 的测试任务，在 worker 会话验证 mf context expand 与 Read
+  放行且写 READ-LOG；packet inputs 超 budget 场景验证可显式上调或提示；未声明的跨任务路径仍拒绝；回归现有 packet/guard
+  测试。
+
+  '
+rollback: 移除 packet 声明 inputs 的自动放行/预算上调逻辑，恢复显式 allowed_paths 与默认 packet_budget。
+privacy:
+  sanitized: true
+  removed: []
+related:
+- MFP-quant-lab-0026
+- MFP-quant-lab-0027
+merged_from:
+- MFP-quant-lab-0006（worker draft，R3-P4-T019）
+- MFP-quant-lab-0007（worker draft，R3-P4-T023）
+references:
+- TASK-R09 / PROC-R09 输出压缩
+- worker 角色提示词 packet 预算/读守卫
+status: submitted
+lifecycle:
+  dedupe_key: quant-lab:MFP-quant-lab-0031
+  lifecycle_status: submitted
+submitted_at: '2026-12-16T13:55:56.518631+00:00'
+inbox_ref: /home/hyde/.meta-flow/improvements/inbox/quant-lab/MFP-quant-lab-0031.yaml
+digest: sha256:f92a253f8dcf1df6d28cee40f4bbab4865139e4abde6f27e2f1c2436246e361b
