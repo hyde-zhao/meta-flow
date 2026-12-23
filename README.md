@@ -8,7 +8,7 @@
 再执行 `mf install codex --workspace`。在各角色目录启动独立 Codex 会话，
 审查并信任项目 hooks 后重启，用 `mf role --json` 验证角色和会话锚点。
 
-[启动、安装和守卫范围](docs/CODEX.md)
+[启动、安装和守卫范围](docs/CODEX.md) · [存储实测与改进建议](docs/STORAGE-ASSESSMENT.md)
 
 ## 状态
 
