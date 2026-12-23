@@ -1,4 +1,5 @@
-# IMPROVEMENTS — MFP 改进包标准（1.3.6）
+<!-- template_version: 1.3.7 -->
+# IMPROVEMENTS — MFP 改进包标准（1.3.7）
 
 本文件是 MFP（Meta Flow Improvement）的分发标准，由 `mf bootstrap`/`mf upgrade`
 同步到项目 `standards/`。MFP 数据分两层，字段、目录与生命周期口径如下。

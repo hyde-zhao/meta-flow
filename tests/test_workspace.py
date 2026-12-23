@@ -734,3 +734,200 @@ def test_workspace_ref_traversal_fail_closed(ws):
     result = validate_task(root, "R1-P1-T001")
     assert result["ok"] is False
     assert any("project_dir" in item for item in result["errors"])
+
+
+def test_contract_standards_and_customization_converge(ws):
+    from meta_flow.install import upgrade_project
+    from meta_flow.templates import standards_files
+
+    root = ws["root"]
+    contract = ws["contract"] / "standards"
+    standards = standards_files()
+    assert {path.name: path.read_text() for path in contract.glob("*.md")} == standards
+    custom = contract / "BUGS.md"
+    custom.write_text("# custom\n", encoding="utf-8")
+    upgrade_project(root)
+    assert custom.with_suffix(".md.new").read_text() == standards["BUGS.md"]
+    for _ in range(2):
+        plan = upgrade_project(root, dry_run=True)["plan"]
+        assert plan["mutations"] == 0
+        assert custom.read_text() == "# custom\n"
+
+
+@pytest.mark.parametrize("worker", [False, True])
+def test_stale_install_binding_denied_before_upgrade(ws, worker):
+    from meta_flow.install import upgrade_project
+    from meta_flow.workspace import resolve_contract
+
+    root, contract = ws["root"], ws["contract"]
+    project = root
+    if worker:
+        workspace_add_project(root, "frontend", "frontend")
+        project = root / "frontend"
+    path = project / ".meta-flow/install.yaml"
+    data = load_install_manifest(project)
+    data["contract_dir"] = str(contract)
+    path.write_text(yaml.safe_dump(data))
+    assert resolve_contract(project) == contract
+    old = root / "old-contract"
+    data["contract_dir"] = str(old)
+    path.write_text(yaml.safe_dump(data))
+    before = (project / "CLAUDE.md").read_bytes()
+    for action in (resolve_contract, upgrade_project):
+        with pytest.raises(WorkspaceError, match="contract_dir.*不一致") as exc:
+            action(project)
+        assert exc.value.code == 3
+    assert (project / "CLAUDE.md").read_bytes() == before
+    assert not old.exists()
+
+
+def test_stale_user_anchor_rejected_and_new_codex_session_works(ws, monkeypatch):
+    from meta_flow import roles
+
+    root = ws["root"]
+    workspace_add_project(root, "frontend", "frontend")
+    sub = root / "frontend"
+    monkeypatch.setenv("CODEX_THREAD_ID", "fresh")
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    legacy = roles.user_anchor_path(root)
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_text(yaml.safe_dump({
+        "role": "manager", "source": "user-tty", "root": str(root),
+        "workspace_root": str(root), "contract_dir": str(root / "old-contract"),
+        "updated_at": "2020-01-01",
+    }))
+    with pytest.warns(UserWarning, match="user-tty.*contract_dir"):
+        assert roles.describe(sub)["effective"] == "worker"
+    roles.session_start(sub, session_id="fresh")
+    anchor = roles.read_anchor(sub)
+    assert anchor["session_id"] == "fresh"
+    assert anchor["contract_dir"] == str(ws["contract"])
+    path = roles.anchor_path(sub)
+    data = yaml.safe_load(path.read_text())
+    data["contract_dir"] = str(root / "old-contract")
+    path.write_text(yaml.safe_dump(data))
+    with pytest.raises(roles.RoleError, match="contract_dir"):
+        roles.read_anchor(sub)
+
+
+def test_replaced_contract_id_denied_before_writes(ws):
+    import shutil
+
+    from meta_flow import roles
+    from meta_flow.install import upgrade_project
+    from meta_flow.workspace import resolve_contract
+
+    root, contract = ws["root"], ws["contract"]
+    workspace_add_project(root, "front", "front")
+    front = root / "front"
+    roles.session_start(front, session_id="before")
+    other = root.parent / "other"
+    other.mkdir()
+    install_root(other)
+    workspace_init(other, "Other")
+    contract.rename(root / "saved-contract")
+    shutil.copytree(other / "other-contract", contract, symlinks=True)
+    bugs = contract / "standards/BUGS.md"
+    bugs.rename(bugs.with_suffix(".old"))
+
+    def snapshot():
+        return {
+            file: file.read_bytes()
+            for base in (root, ws["home"])
+            for file in base.rglob("*")
+            if file.is_file()
+        }
+
+    before = snapshot()
+    for directory in (root, front, contract):
+        with pytest.raises(WorkspaceError, match=r"contract project\.id=other"):
+            resolve_contract(directory)
+    for action in (workspace_upgrade, upgrade_project):
+        with pytest.raises(WorkspaceError, match=r"contract project\.id=other") as exc:
+            action(root)
+        assert exc.value.code == 3
+    with pytest.raises(roles.RoleError, match=r"contract project\.id=other"):
+        roles.session_start(root, session_id="wrong")
+    with pytest.raises(roles.RoleError, match=r"contract project\.id=other"):
+        roles.read_anchor(root, session_id="before")
+    assert not bugs.exists()
+    assert snapshot() == before
+
+
+@pytest.mark.parametrize("local_id", ["demo-app", None, "pending"])
+def test_explicit_install_identity_must_match_contract_even_for_legacy_workspace(ws, local_id):
+    from meta_flow.install import upgrade_project
+    from meta_flow.workspace import resolve_contract
+
+    root = ws["root"]
+    local = root / ".meta-flow/workspace.yaml"
+    data = yaml.safe_load(local.read_text())
+    data["project_id"] = local_id
+    local.write_text(yaml.safe_dump(data))
+    path = root / ".meta-flow/install.yaml"
+    install = load_install_manifest(root)
+    install["project_id"] = "other"
+    path.write_text(yaml.safe_dump(install))
+    for action in (resolve_contract, upgrade_project):
+        with pytest.raises(WorkspaceError, match="install.yaml project_id=other"):
+            action(root)
+
+
+@pytest.mark.parametrize("field", ["contract_dir", "workspace_root", "project_id"])
+def test_worker_anchor_checks_role_install_and_recovers(ws, field):
+    from meta_flow import roles
+    from meta_flow.install import upgrade_project
+    from meta_flow.workspace import resolve_contract
+
+    root, contract = ws["root"], ws["contract"]
+    workspace_add_project(root, "front", "front", delivery="ui")
+    front = root / "front"
+    path = front / ".meta-flow/install.yaml"
+    install = load_install_manifest(front)
+    assert install["delivery"] == "ui"
+    assert install["project_id"] == "demo-app"
+    roles.session_start(front, session_id="before")
+    roles.session_start(root, session_id="manager")
+    install[field] = "stale"
+    path.write_text(yaml.safe_dump(install))
+    for action in (resolve_contract, upgrade_project):
+        with pytest.raises(WorkspaceError, match=field):
+            action(front)
+    with pytest.raises(roles.RoleError, match=field):
+        roles.session_start(front, session_id="wrong")
+    assert not roles.anchor_path(front, "wrong").exists()
+    with pytest.raises(roles.RoleError, match=field):
+        roles.read_anchor(root, session_id="before")
+    assert roles.read_anchor(front, session_id="manager")["role"] == "manager"
+
+    # 人工锚点若有冲突只拒绝该候选，仍可读取合法会话。
+    legacy = roles.user_anchor_path(root)
+    legacy.write_text(yaml.safe_dump({
+        "role": "worker", "source": "user-tty", "root": str(front),
+        "workspace_root": str(root), "updated_at": "9999-01-01",
+    }))
+    with pytest.warns(UserWarning, match=f"user-tty.*{field}"):
+        assert roles.read_anchor(root, session_id="manager")["role"] == "manager"
+
+    legacy.write_text(legacy.read_text().replace("9999-01-01", "2020-01-01"))
+    install.update(project_id="pending", contract_dir=contract.name)
+    install.pop("workspace_root")
+    path.write_text(yaml.safe_dump(install))
+    assert resolve_contract(front) == contract
+    fresh = roles.session_start(front, session_id="fresh")
+    assert fresh["project_id"] == "demo-app"
+    assert fresh["contract_dir"] == str(contract)
+    actual = roles.read_anchor(root, session_id="fresh")
+    assert actual["root"] == front
+    assert actual["session_id"] == "fresh"
+    upgrade_project(front)
+    assert load_install_manifest(front)["project_id"] == "demo-app"
+
+
+def test_unbound_directory_has_no_anchor(tmp_path, monkeypatch):
+    from meta_flow import roles
+
+    monkeypatch.setenv("META_FLOW_HOME", str(tmp_path / "global"))
+    assert roles.session_start(tmp_path, session_id="unbound") is None
+    assert roles.read_anchor(tmp_path, session_id="unbound") is None
+    assert not (tmp_path / roles.ANCHOR_DIR).exists()

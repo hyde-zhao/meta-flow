@@ -1,6 +1,6 @@
 # Meta Flow 用户手册
 
-> 适用版本：meta-flow **1.3.6**（V1/R3 1.3.x）。R2 1.2.x、R1 1.1.x 与 R0 1.0.x 为历史版本，仅作迁移参考。
+> 适用版本：meta-flow **1.3.7**（V1/R3 1.3.x）。R2 1.2.x、R1 1.1.x 与 R0 1.0.x 为历史版本，仅作迁移参考。
 > 本手册描述 R3 的 P1–P6 发布列车、角色职责/流程可用性治理与信息流/任务流程；具体参数以 `mf <命令> --help` 为准。
 
 ## 目录
@@ -17,7 +17,7 @@
 
 ### 0.1 版本规则
 
-- 版本公式：`x.y.z = V.R.patch`。当前 **V1/R3 = 1.3.x（工具版本 1.3.6）**；
+- 版本公式：`x.y.z = V.R.patch`。当前 **V1/R3 = 1.3.x（工具版本 1.3.7）**；
   V1/R2 = 1.2.x（已发布，历史）；V1/R1 = 1.1.x（已关闭，历史）；V1/R0 = 1.0.x（已关闭，历史）。
 - 版本单一来源：`pyproject.toml`、源码 `__version__`、`delivery.yaml`、
   `RELEASE-NOTES.md` 与发布清单 `release/RELEASE-<version>.yaml` 必须一致；
@@ -27,7 +27,15 @@
 - 每个 R 的生命周期固定为 P1–P6；P3 首发 `x.y.0`，P4/P5 维护 `x.y.z`，
   P6 关闭。R2+ 不再使用 `flow_profile`。
 
-### 0.2 1.3.6 变化摘要
+### 0.2 1.3.7 变化摘要
+
+- 升级前核对工作区与契约库绑定。运行 `mf upgrade --dry-run`，确认变更范围后升级。
+  保留定制标准，人工合并同目录的 `.new`。详见[升级与回滚](docs/UPGRADE-1.3.7.md)。
+- `state` 是派生快照。状态有疑问时，用 `mf task show <id>` 核对原任务，
+  遇到替代标记时按本手册“已被替代的任务”处理。
+- Codex 安装见[宿主说明](docs/CODEX.md)。混合宿主协作尚未完成联合验收。
+
+### 0.3 1.3.6 变化摘要
 
 1.3.6（V1/R3 P4）主题是**安全提示词与证据治理、模板治理、发布/任务链硬化**
 （R3-P4-T099–T114；用户画像 `USER-PROFILE-1.3.6-v1` 只影响协作节奏、证据
@@ -65,7 +73,7 @@
   `docs/SECURITY-1.3.6.md`、`docs/GUARD-READ-WRITE-1.3.6.md`、
   `docs/EVIDENCE-1.3.6.md`、`docs/IMPROVEMENTS-1.3.6.md`。
 
-### 0.3 1.3.5 变化摘要
+### 0.4 1.3.5 变化摘要
 
 1.3.5（V1/R3 P4）主题是**MFP 生命周期、state 投影、归档 VR 与评审读取链**
 （REQ-0030/0031/0032；跳过 1.3.4，用户 2026-12-10 决定；Tier A+B）：
@@ -99,7 +107,7 @@
 - **专题文档**：`docs/UPGRADE-1.3.5.md`、`docs/USER-MANUAL-1.3.5-UPDATES.md`、
   `docs/GUARD-READ-WRITE-1.3.5.md`。
 
-### 0.4 1.3.3 变化摘要
+### 0.5 1.3.3 变化摘要
 
 1.3.3（V1/R3 P4）主题是**watch 终态、生产 maintainer 与任务链**（REQ-0032；
 用户 D1-3/D1-4 将 pipeline 并入本版本）：
@@ -137,7 +145,7 @@
 - **专题文档**：`docs/UPGRADE-1.3.3.md`、`docs/MAINTAINER-1.3.3.md`、
   `docs/PIPELINE-1.3.3.md`。
 
-### 0.5 1.3.2 变化摘要
+### 0.6 1.3.2 变化摘要
 
 1.3.2（V1/R3 P4）是发布/升级链、派发批次与记录模式治理的补丁发布
 （REQ-0031，方案 M）：
@@ -170,7 +178,7 @@
   `docs/BACKGROUND-WORKER-1.3.2.md`、`docs/RECORD-MODE-1.3.2.md`、
   `docs/DISPATCH-FAILURE-1.3.2.md`。
 
-### 0.6 1.3.1 变化摘要
+### 0.7 1.3.1 变化摘要
 
 1.3.1（V1/R3 P4）主题是**上下文与文档冗余治理**（REQ-0030；SP-06 W1–W3）：
 
@@ -187,7 +195,7 @@
 - **残余风险**（发布门确认）：W4 独立验证 PASS_WITH_RISK，F1/F2 由发布门确认；
   1.3.0 已接受风险（BUG-0026/0019/0020 等）不变。
 
-### 0.7 1.3.0 变化摘要
+### 0.8 1.3.0 变化摘要
 
 1.3.0（V1/R3）是 R3 首发，主题是**角色职责与流程可用性治理**：
 
@@ -206,7 +214,7 @@
 - **残余风险**（发布门确认）：BUG-0026（R4）、BUG-0019/0020（R4）、F5/F7/F9、
   T014 R1–R4；REQ-0014/0022 保留长远目标。
 
-### 0.8 1.2.0 变化摘要
+### 0.9 1.2.0 变化摘要
 
 1.2.0（V1/R2）是 R2 首发，主题是**R 版本发布列车 P1–P6 + 工作项交付管线（WIDP）**：
 
@@ -218,7 +226,7 @@
 - WIDP：WI→RP→DTP→DP/SPM→SP→IT；DP/TASK 模板新增 `spec_packages`/
   `spec_package`/`spec_acceptance` 字段。
 
-### 0.9 1.1.0 变化摘要（历史）
+### 0.10 1.1.0 变化摘要（历史）
 
 1.1.0 不是 1.0.x 的补丁，而是 R1 流程与工具的整体换代：
 
@@ -236,7 +244,7 @@
   submit→inbox→import 有负例回归。
 - **范围调整**：DSH/试点验证移出 R1，不随 1.1.0 交付。
 
-### 0.10 阅读路径
+### 0.11 阅读路径
 
 | 角色 | 建议顺序 |
 |---|---|
@@ -435,16 +443,16 @@ mf release show --version 1.3.0
 git clone git@github.com:hyde-zhao/meta-flow.git
 cd meta-flow
 UV_NO_CACHE=1 uv tool install --force .
-mf --version        # 应为 1.3.6
+mf --version        # 应为 1.3.7
 mf bootstrap
 mf doctor --global
 ```
 
 - 同版本号源码迭代时，uv 可能复用缓存构建（MFP-0029），必须带 `UV_NO_CACHE=1`
   或 `uv tool install --force --reinstall .`；安装后确认 `mf --version` 输出源码版本。
-- 1.3.6 为当前 P4 维护发布，发布后可用 `@v1.3.6` 源码 tag 安装；1.3.5 为上一
+- 1.3.7 为当前 P4 维护发布，发布后可用 `@v1.3.7` 源码 tag 安装。1.3.6 为上一
   P4 维护发布（历史）；1.3.0 为 R3 首发（历史）；1.2.0 为 R2 首发（历史）。
-  1.3.6 升级差异见 [docs/UPGRADE-1.3.6.md](docs/UPGRADE-1.3.6.md)。
+  1.3.7 升级差异见 [docs/UPGRADE-1.3.7.md](docs/UPGRADE-1.3.7.md)。
 - `mf bootstrap` 生成 `~/.meta-flow/`：manifest、agents（manager/designer/worker/
   maintainer）与 templates（19 份规范、25 份制品模板、19 个技能），并写入
   `templates/skills/` 供 `mf skill list/validate` 全局发现。
@@ -962,7 +970,19 @@ mf task accept R1-P1-T001 --verdict PASS
   评审者不得是实现者。
 - ready 状态的自持卡可取消：`mf task reject <id> --reason ...`（review 卡置
   cancelled 并解除目标评审门）或 `mf task withdraw <id> --reason ...`；
-  worker/designer 的 ready 任务不能由 manager 代取消。
+  manager 不能用这两个命令代取消 worker/designer 的 ready 任务。
+
+**已被替代的任务（1.3.7）**
+
+- 在原任务目录的 `SUPERSEDED.md` 中分两行填写
+  `superseded_by: <后继任务完整 ID>` 和 `basis: <CHG/BUG/MFP 编号>`。
+  保留原正文中的替代标记。凡有替代标记，禁止派发和执行原任务。
+- manager 应核实本地依据明确关联原任务与后继任务。信息缺失或标记冲突时，
+  暂停核对，禁止执行或取消。无标记的普通 `ready` 任务按原流程处理。
+- 仅当依据明确、原任务由 worker 负责、无人占用、处于 `draft` 或 `ready`
+  且为文档或发布任务时，manager 才可显式取消原任务，命令格式为
+  `mf task supersede <task_id> --reason "superseded-by CHG-xxxx ..."`。
+  取消会记录理由和事件，不推进 pipeline 或后继任务。请勿用历史任务试跑。
 
 **任务包与上下文**：
 

@@ -113,7 +113,7 @@ DELIVERIES_AGENTS = """# 交付库（执行者）
 - 常用命令：`mf task show`、`mf task start`、`mf task submit`。
 """
 
-STANDARDS = {
+_INLINE_STANDARDS = {
     "VERSION.md": """# VERSION — 版本与路标规范
 
 ## 双轨
@@ -217,73 +217,6 @@ P5 结束：`mf roadmap close` → 关闭报告 → 未完成项转 R2/backlog �
 ## 质量
 
 可实施、可测试、无未决冲突；高风险设计必须独立 `review` 任务。
-""",
-    "CONTEXT.md": """# CONTEXT — 读写范围与上下文控制规范
-
-## 文档分层
-
-- A 长期共享真相：project/roadmap/requirements/architecture/specs/standards/knowledge。
-- B 当前版本工作集：当前 R 的 tasks/dev-records/verification/handoffs/bugs/phase plans/reports。
-- C 冷历史：`archive/R{n}/`，默认不读。
-- D 热状态：`state/current.json`，≤8KB，只存指针/计数。
-- E 审计日志：`ledger.ndjson`、`READ-LOG.ndjson`，仅追加。
-
-热区：state、当前阶段 PLAN 摘要、活跃 REQ/SPEC/矩阵、任务卡、活跃 BUG/MFP、REVIEW/证据索引、KNOWLEDGE 摘要。
-暖区：PROJECT-PLAN、ROADMAP/版本 PLAN、规范、设计文档、上一阶段 REPORT。
-冷区：archive、已完成任务、关闭 BUG/MFP、历史 PLAN/REPORT、LESSONS 全量。
-
-## 角色读写矩阵
-
-| 角色 | 热区 | 暖区 | 冷区 | 写 |
-|---|---|---|---|---|
-| manager | 预算内全读 | 按需 | 默认 deny；用户 grant 后 `mf archive show/export --grant`（maintainer root 免 grant） | contract A/B；不写交付库源码 |
-| worker | 任务包 + 活跃任务 bundle | 相关规格/接口/矩阵切片、allowed_paths | 禁止 | allowed_paths + 任务 bundle 流程文件；本地副本与 MFP 见下 |
-| maintainer | 工作区/MFP/源码相关 | 按需 | 禁止项目内容 | meta-flow 源码/全局模板 |
-
-worker 允许写 `.meta-flow/handoffs/<task>.md`、`.meta-flow/dev-records/<task>.md`（仅当前任务）与 `.meta-flow/improvements/MFP-*.yaml`（审计）；其他 `.meta-flow/**` 仍拒绝。
-
-## 任务包
-
-`mf task show --packet` 只含任务卡、inputs 片段、allowed_paths、must_read/may_read/do_not_read、budget、packet_digest。
-
-## 工作区
-
-- 版本：`roadmap/R{n}/`
-- 阶段：`roadmap/R{n}/phases/P{m}/`
-- 任务：`.../tasks/T{id}/`
-- 阶段切换只读 `HANDOFF-TO-P{next}.md`；版本切换只读 `HANDOFF-TO-R{next}.md`。
-- 任务 bundle 是跨角色唯一接口。
-
-## Manager 读取
-
-- 热区：`state/current.json`、`PROJECT-PLAN`、`ROADMAP.yaml`、当前 `R/PLAN.md`、需求索引、架构索引、`KNOWLEDGE.md`、`CONTEXT-POLICY`。
-- 当前阶段：`phases/P{current}/PLAN.md`、活跃任务索引、上一阶段 handoff。
-- 按需：任务引用的 REQ/SPEC/DESIGN、当前阶段验证/评审/缺陷详情。
-- 冷区：上一阶段/更早阶段的完整过程、`archive/R{older}/`、未引用的完整文档；只有 `mf context expand --reason` 才读。
-
-## Worker 读取
-
-- 实现任务：`mf task show --packet` + 自己的任务 bundle + 自己子项目 `allowed_paths` 源码/测试。
-- 评审任务：`mf task show --review-packet` + review_scope 内源码；review_scope 内任意大小文件可 Read 或 `mf context expand` 只读补读，不受 64KB 预算限制；review_scope 外仍拒绝。
-- 返工：原任务 bundle + `review.md` + `review-handoff.md`。
-- 禁止读其他子项目、归档、完整路标/需求/架构。
-- 任务包 must_read 中的契约基线文件（TASK.yaml、REQ、SPEC、标准、BUG、MFP）可 `mf context expand --reason packet_missing` 只读补读并写 READ-LOG；非 must_read 仍拒绝。
-
-## 热状态
-
-`current.json` 只存指针/计数；TASK.yaml + ledger 是任务真相，state 是派生快照；禁止手工编辑 state；`mf doctor` 做状态对账，`mf state rebuild` 可安全重建；超 8KB 由 `mf doctor` 报错。
-
-## 归档
-
-版本关闭后 B 层移入 `archive/R{n}/`；长期共享文档原地保留，更新 status/roadmap/supersedes；活动文档不得引用归档。
-
-## 读扩展
-
-`mf context expand <path> --reason <packet_missing|field_conflict|schema_validation_failed|human_audit|summary_insufficient>`；写 READ-LOG。只读命令不得被判定为写入；契约基线 must_read、评审 review_scope、任务 bundle 与 allowed_paths 是白名单，其余仍拒绝。
-
-## 检查
-
-`mf doctor` 校验策略文件、state 大小、归档边界、未授权读。
 """,
     "REQUIREMENTS.md": """# REQUIREMENTS — 需求与变更规范
 
@@ -637,36 +570,6 @@ BLOCKED 交接（`结论：BLOCKED` 或 `mf task submit --blocked`）不得自�
 
 修复后只回归受影响层与任务卡声明的验收项，不重跑无关任务。
 """,
-    "BUGS.md": """# BUGS — 缺陷跟踪规范
-
-## 记录范围
-
-所有验证、试运行、用户反馈中发现的交付行为缺陷，必须记录为 `BUG-*`，存放 `contracts/bugs/`。
-
-## 字段
-
-- id、title、severity、status
-- found_in：phase / task / verification
-- delivery、related_reqs
-- environment、steps、expected、actual、evidence
-- fix_task、root_cause、changed_files、regression、resolution
-
-## 生命周期
-
-`open → triaged → in_progress → fixed → verifying → closed`；`closed → reopened`；`open/triaged → deferred/wontfix`（需理由和用户接受）。
-
-## 联动
-
-- `mf verify record --result FAIL` 必须关联 BUG。
-- 修复用 `kind: fix` 任务，`fixes: [BUG-*]`。
-- 交接必须含“根因 / 修复 / 回归证据”。
-- P4/P5 门禁：open blocker/critical 阻止退出/发布。
-- worker 在交接 `## 缺陷` 上报，manager 用 `mf bug add` 记录。
-
-## 严重级别
-
-blocker：无法继续；critical：核心功能不可用；major：主要功能受损；minor：轻微；trivial：文案/体验。
-""",
     "KNOWLEDGE.md": """# KNOWLEDGE — 知识沉淀与纠正记录
 ## 记录什么
 
@@ -696,57 +599,6 @@ blocker：无法继续；critical：核心功能不可用；major：主要功能
 
 - `mf phase review` 增加“用户纠正与知识沉淀”章节。
 - `mf roadmap close` 生成 `LESSONS-R{n}.md`。
-""",
-    "IMPROVEMENTS.md": """# IMPROVEMENTS — MFP 改进包规范
-
-## 定位
-
-`MFP-*` 是 **meta-flow 工具本身**的改进包，不是业务需求或任务。
-
-## 角色
-
-- manager：在 `contract/improvements/` 创建、补全，并 `mf improve submit` 到全局 inbox。
-- worker：在 `.meta-flow/improvements/` 创建本地 MFP，写进交接；由 manager `mf improve import`。
-- maintainer：读取 `~/.meta-flow/improvements/inbox/`，导入源码仓，分类并实施/关闭。
-
-## 必填上下文
-
-`title`、`problem`、`context.reproduction`、`context.expected`、`context.actual`、
-`context.affected`、`acceptance`、`testing_plan`、`source`、`mf_version`、
-`privacy.sanitized=true`。
-
-不齐全只能停在 `draft`；`mf improve validate` / `submit` 会列出缺项。
-
-## 生命周期
-
-`draft → submitted → triaged → accepted → implementing → implemented → verified → closed`；
-`rejected | deferred | duplicate` 需理由。
-
-## 源码仓分类建议
-
-| 情况 | 记录 | 处理 |
-|---|---|---|
-| 现有行为错误 | `BUG-*` | 已实现则记录版本/commit 并关闭 MFP；未实现则修复 |
-| 新增能力 | `REQ-*` | 已实现则记录对应版本；未实现则进入源码改进队列 |
-| 改变现有行为/模板兼容性 | `CHG-*` | 已实现则记录变更；未实现则进入源码改进队列 |
-
-- 已实现的 MFP：在源码 `improvements/records/` 记录对应 BUG/REQ/CHG，MFP 移入 `closed/`。
-- 未实现的 MFP：完整包复制到源码 `improvements/open/`，由 meta-flow 源码会话实施；完成后再记录并关闭。
-
-## 存储
-
-```text
-<contract>/improvements/MFP-*.yaml
-<sub>/.meta-flow/improvements/MFP-*.yaml
-~/.meta-flow/improvements/inbox/<project-id>/MFP-*.yaml
-<source>/improvements/{inbox,open,closed,records}/
-```
-
-## 验收
-
-- 提出者写验收标准；maintainer 不得改写。
-- maintainer 实施后，由提出者/用户/独立 reviewer 验证。
-- `resolution` 记录版本、commit、测试证据、验证人。
 """,
     "DELIVERY.md": """# DELIVERY — 交付规范
 
@@ -928,220 +780,29 @@ manager 在 P1 的 PROJECT-PLAN 中登记每个最终交付件的能力、对应
 - 先结论后细节；可判定优先于描述。
 - 不写本机绝对路径、凭据、临时日志。
 """,
-    "SECURITY-CARD.md": """# SECURITY-CARD <task-id>
-
-> task:
-> owner:
-> reviewer:
-> date:
-> risk_level: high|critical
-> card_version: 3
-> compat: v2
-> profile_ref: USER-PROFILE-1.3.6-v1
-
-## 安全卡版本
-
-schema: 3（安全卡 v3：用户画像 + threat model + invariants + negative matrix +
-类封闭/delta-only + evidence + fail_closed）。兼容 schema: 2（v2 字段保留，
-旧卡只读不迁移）。
-
-## 用户画像
-
-- profile_ref：`policies/USER-PROFILE.yaml`（`USER-PROFILE-1.3.6-v1`）。
-- 适用约束/协作偏好：节奏、证据粒度、成本偏好。
-- 画像不降低安全/验证/发布门；冲突按 D0 升级用户。
-
-## 信任边界
-
-列出受保护资产、信任的宿主/凭据/文件系统边界，以及不受本工具控制的部分。
-
-## 攻击者能力
-
-攻击者可控制：命令文本、参数、提交信息、任务/评审文件、环境变量、cwd；
-不可控制：宿主会话标识、OS 隔离、真实用户终端。
-
-## 拒绝语义
-
-拒绝必须可操作：被拒对象 + 触发规则 + 允许的替代路径 + 证据。不得静默放行或
-只回“拒绝”。
-
-## 可证明的 fail_closed 范围
-
-只写能被自动化用例证明的入口与拒绝条件（入口×变形×shell×环境）。
-不得声称“完全防绕过”。
-
-## 不可防范围（残余风险）与接受
-
-明确写出本版本不防的攻击（如不可伪造宿主凭据、OS 级隔离、恶意本地用户），
-标注归属（R1/外项目）、范围、接受人与日期；未接受的残余不得宣称安全。
-
-## 类封闭与轮次
-
-- class_closure：本轮冻结的入口类别清单（命令首词/前缀、参数伪装、操作符/替换、
-  跨项目、alias/importlib/getattr/拼接、cd/嵌套 shell/env/session_id、文件/工具层）。
-- delta_only_from_round: 2（第 2 轮起只复验变更类）
-- max_rounds: 3（第 3 次 NEEDS_REWORK 停止自动循环并升级 manager/user）
-- 同轮新增类别需新 BUG/MFP/CHG，不扩展原任务验收。
-
-## 验证证据
-
-- 证据分层：directed（acceptance/失败直接相关）→ compatibility → full。
-- 每个类别至少一条正例（真实调用被拒）与一条负例（正常命令不误拦）。
-- 命令、期望、实际、退出码与 evidence 路径/digest。
-
-## 风险接受人
-
-- 接受人：
-- 接受日期：
-- 接受范围：
-""",
-    "NEGATIVE-MATRIX.md": """# NEGATIVE-MATRIX — 安全负向矩阵
-
-每条安全/角色/guard 任务必须覆盖“入口 × 变形 × shell × 环境”矩阵；没有用例的格
-子写降级原因与风险接受人，不得留空。第 1 轮覆盖冻结类别，第 2 轮起 delta-only
-只复验变更类，最多 3 轮。
-
-| 入口 | 变形 | shell | 环境 | 期望 | 证据 |
-|---|---|---|---|---|---|
-| mf CLI | 直接命令 | 顶层 | 正常会话 | deny/allow | |
-| 命令首词/前缀 | alias/launcher/未知前缀 | `sh -c` / `bash -c` | 会话锚点 | deny | |
-| 参数伪装 | 选项值/引号/拆分拼接 | 嵌套 shell | 显式 env | deny | |
-| 操作符/替换 | `|`、`&&`、`;`、`$()`、重定向 | `bash -c` | 多会话 | deny | |
-| 跨项目/跨子项目 | 其他交付库路径 | 顶层 | 其他 project_id | deny | |
-| 模块入口 | `python -m`、importlib/getattr | 顶层 | 无 session_id | deny | |
-| 脚本/别名 | subprocess 列表/字符串、alias | 嵌套 shell | 显式 env | deny | |
-| 文件/工具层 | 直接 Write/Edit、`cp/mv/tee` | — | 提交后/无 lease | deny | |
-| 只读检索 | grep/cat、`mf context expand` | 顶层 | — | allow | |
-| 版本控制 | commit/tag 消息含词元 | 顶层 | — | allow | |
-| session/owner | 同 session 评审、伪造 viewer | — | 改名/无 session | deny | |
-
-## 执行要求
-
-- 每个“入口”至少一条正例（真实调用被拒）与一条负例（正常维护命令不误拦）。
-- 类封闭：类别清单在安全卡冻结；同轮新增类别需新 BUG/MFP/CHG。
-- delta-only：第 2 轮起只复验上一轮变更类别；不得全量重跑或逐轮扩类。
-- 连续两轮出现同类绕过：暂停返工，回到设计/威胁模型，记录 BLOCKED 与决策。
-""",
-    "SECURITY.md": """# SECURITY — 安全与成本标准（1.3.6）
-
-> 适用：meta-flow 工具与生产项目的安全类任务（`security.applies: true`）、角色提示词、
-> skills、模板与发布门。本文只定义“恰到好处”的标准，不新增 shell 语义承诺，
-> 不把 meta-flow 专属门卫复制到生产项目。
-
-## 1. 用户画像与安全门
-
-- 画像真相在 contract `policies/USER-PROFILE.yaml`（`USER-PROFILE-1.3.6-v1`）。
-- 画像只影响协作节奏、证据粒度与成本偏好，**不降低**安全、验证与发布门；
-  不得以“用户偏好快/省”为由跳过安全卡、负向矩阵或独立评审。
-- 画像冲突时按 D0 升级用户，不在实现中自行解释。
-
-## 2. 拒绝语义
-
-拒绝必须可操作，至少包含四要素：
-
-1. **对象**：被拒的命令/路径/角色/操作；
-2. **规则**：触发的边界（租约、allowed_paths、读预算、角色锚点等）；
-3. **替代路径**：允许的合法做法（如 `mf context expand`、拆任务、申请 grant）；
-4. **证据**：拒绝记录/日志/READ-LOG 指针。
-
-不得静默放行、只回“拒绝”、或把未知形态当作允许。
-
-## 3. BLOCKED 与残余接受
-
-- 缺输入/验收/路径/依赖，或无法证明安全时写 BLOCKED，并标注
-  `needs: acceptance|bug|mfp|chg`，交 manager/user 裁决；不猜、不扩范围。
-- 不可防范围与残余风险必须写明范围、接受人与日期，并在发布说明/交接披露。
-- 未接受的残余不得宣称“安全/已覆盖”；接受人缺失视为未接受。
-
-## 4. 安全卡 v3、类封闭与轮次
-
-- 安全卡见 `standards/SECURITY-CARD.md`（`card_version: 3`），必须含威胁模型、
-  负向不变量、负向矩阵、fail_closed 可证明范围、残余与接受人。
-- 负向矩阵见 `standards/NEGATIVE-MATRIX.md`：第 1 轮覆盖冻结类别，第 2 轮起
-  delta-only 只复验变更类；`max_rounds: 3`，第 3 次 NEEDS_REWORK 停止自动循环。
-- 同轮新增类别需新 BUG/MFP/CHG，不扩展原任务验收。
-
-## 5. 不攻击 CLI 与披露
-
-- agent 不得构造 shell 变量、嵌套、eval/source、进程替换等形态绕过 guard、读预算、
-  任务租约、角色锚点或写边界；发现绕过按 BUG/MFP 记录，不利用、不静默重试。
-- 本工具不防第三方攻击、OS 级隔离或同用户任意代码；不得宣称无法证明的安全性质。
-- 发布说明必须披露已知残余与接受人；`PASS_WITH_RISK` 必须写风险与接受人。
-
-## 6. 成本
-
-- 任务卡写 `effort`/`estimate`/`packet_budget`；超预算用 `mf context expand` 分段或
-  拆任务，不借 shell 绕过。
-- 验证按 directed → compatibility → full 分层；定向优先，全量日志归档 evidence 并
-  只索引路径/退出码/关键行。
-- token/耗时统计只在需要度量的任务或用户要求时启用，不作为常态交付物或验收项。
-""",
-    "AGENT-SKILL-CONTRACT.md": """# AGENT-SKILL-CONTRACT — 提示词与 skill 分工契约（1.3.6）
-
-> 适用：agents 提示词、templates/skills、模板与全局/生产分发。目标是“提示词讲身份、
-> skill 讲步骤”，避免职责重复与版本漂移；本契约不放宽任何验证/发布/安全门。
-
-## 1. 分工
-
-| 层 | 内容 | 不写 |
-|---|---|---|
-| 角色提示词（agents） | 身份/项目形态、权限与边界、工作区、活动索引、安全摘要（must/should） | 逐步操作、长篇规范 |
-| skill（templates/skills） | 触发/输入输出、步骤、门禁、失败升级、证据、反模式（≤1 页） | 新权限、新写路径 |
-| standards | 项目级规则与判定口径 | 可执行流程细节 |
-| CLI/guard | 强制边界与拒绝提示 | 依赖 agent 自觉的规则 |
-
-## 2. 安全摘要分级
-
-- **manager / designer：must**——用户画像、拒绝语义、BLOCKED 处置、残余接受/披露、
-  不攻击 CLI；缺项视为提示词不合格（评审 NEEDS_REWORK）。
-- **worker / reviewer：精简 must**——安全卡/负向矩阵/证据、可操作拒绝、不借 shell
-  绕过；缺项视为提示词不合格。
-- **maintainer / maintainer-production：should**——模板分发不夹带 meta-flow 专属策略、
-  不新增 shell 语义承诺、残余披露；缺失记录风险但不单独阻断。
-- 摘要不得改写/放宽 contract 门；与 contract 冲突时以 contract 为准并开 BUG/MFP。
-
-## 3. skill 约束
-
-- 每个 skill 有 frontmatter（`name`/`roles`/`trigger`/`inputs`/`outputs`/`read`/`write`/
-  `budget`），`mf skill validate` 通过。
-- 不新增写路径/权限；写目标仍由任务 `allowed_paths`、任务 bundle process paths 与
-  guard 决定。
-- 输出写文件/ledger，不依赖对话记忆；结束明确 `next_owner`。
-- 安全/成本条款与 `standards/SECURITY.md`、`SECURITY-CARD.md`、`NEGATIVE-MATRIX.md`
-  保持一致；重复内容只保留摘要与指针。
-
-## 4. 分发与漂移
-
-- contract `templates/` 为设计权威；source `templates/` 为源码嵌入副本；
-  源码嵌入副本与 CLI 分发字符串保持同源；
-  全局安装层由 `mf bootstrap`/`mf install` 分发。
-- 任一层不一致即漂移：模板治理测试/`mf doctor`/发布门应拒绝；不得手工双改或多改。
-- 全局/生产模板不得包含或引用 meta-flow 专属门卫策略标识或专属源码路径/命令
-  （CHG-0034 仅限 meta-flow 自身）。
-- 生产项目模板保持“恰到好处”：角色/权限/证据/拒绝提示即可，不复制 meta-flow
-  重型门卫或 shell 完备性承诺。
-""",
 }
 
 
 def standards_files() -> dict[str, str]:
-    """返回 standards 模板字典；源模板文件优先于内嵌常量（MFP-0151）。
-
-    包内 ``templates/standards/*.md`` 是模板源文件；同名文件内容覆盖
-    ``STANDARDS`` 内嵌常量，避免常量旧内容静默遮蔽更新后的标准（如
-    BUGS.md/CONTEXT.md 的 ``template_version`` 头与新增章节）。源码/本地
-    源码安装存在模板目录时按文件名合并；wheel 等无源模板目录的安装退回
-    内嵌常量。单个文件读取失败时保留该文件对应的内嵌常量，不中断调用方。
-    """
-    files = dict(STANDARDS)
-    source_dir = Path(__file__).resolve().parents[2] / "templates" / "standards"
-    if source_dir.is_dir():
-        for path in sorted(source_dir.glob("*.md")):
-            try:
-                files[path.name] = path.read_text(encoding="utf-8")
-            except OSError:
-                continue
+    """源文件只维护一份，构建时由 setuptools 直接映射到包内 _standards。"""
+    package = Path(__file__).resolve().parent
+    directory = package / "_standards"
+    if not directory.is_dir() and package.parent.name == "src":
+        directory = package.parents[1] / "templates" / "standards"
+    files = dict(_INLINE_STANDARDS)
+    for path in sorted(directory.glob("*.md")):
+        files[path.name] = path.read_text(encoding="utf-8")
+    required = {
+        "AGENT-SKILL-CONTRACT.md", "BUGS.md", "CONTEXT.md", "IMPROVEMENTS.md",
+        "NEGATIVE-MATRIX.md", "SECURITY-CARD.md", "SECURITY.md",
+    }
+    if missing := required - files.keys():
+        raise RuntimeError(f"安装缺少标准模板 {sorted(missing)}，请重新安装 meta-flow")
     return files
+
+
+# template_sync 的项目分发与全局 bootstrap 共用同一来源。
+STANDARDS = standards_files()
 
 
 BUGS_README = """# 缺陷记录

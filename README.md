@@ -2,9 +2,19 @@
 
 > AI 项目操作系统：角色（manager/designer/worker/maintainer）、契约库与多仓交付、规格驱动。
 
+## Codex 入口
+
+已有工作区在根目录运行 `mf install codex --workspace --dry-run` 预览，
+再执行 `mf install codex --workspace`。在各角色目录启动独立 Codex 会话，
+审查并信任项目 hooks 后重启，用 `mf role --json` 验证角色和会话锚点。
+
+[启动、安装和守卫范围](docs/CODEX.md)
+
 ## 状态
 
-**v1.3.6 / R3 1.3.x（P4：安全提示词/证据治理/模板治理与 1.3.6 变更包）**。当前已实现安装/升级、工作区、MFP、P1–P6 发布列车、WIDP、角色/守卫/状态/发布可用性治理、后台任务心跳/监视与质量/控制闭环：
+**v1.3.7 / R3 1.3.x（P4 维护发布）**。本版校验工作区与契约库绑定，保护定制标准，阻止派发已被替代的任务。详见[升级与回滚](docs/UPGRADE-1.3.7.md)。
+
+当前已实现安装/升级、工作区、MFP、P1–P6 发布列车、WIDP、角色/守卫/状态/发布可用性治理、后台任务心跳/监视与质量/控制闭环：
 
 ```text
 mf bootstrap
@@ -76,11 +86,11 @@ PASS_WITH_RISK、BUG-0026/0019/0020 等）。R2 1.2.x（1.2.0 首发 P1–P6/WID
 
 ```bash
 UV_NO_CACHE=1 uv tool install --force git+ssh://git@github.com/hyde-zhao/meta-flow@main
-mf --version        # 应为 1.3.6
+mf --version        # 应为 1.3.7
 mf bootstrap
 ```
 
-> 1.3.6 为 R3 P4 维护发布；发布后可用 `@v1.3.6` 安装。1.3.5 为上一 P4 维护
+> 1.3.7 为 R3 P4 维护发布，发布后可用 `@v1.3.7` 安装。1.3.6 为上一 P4 维护
 > 发布（历史）。1.3.4 已跳过（用户 2026-12-10 决定）。1.3.3 为 R3 P4 维护
 > 发布（历史），1.3.2 为 R3 P4 维护发布（历史），1.3.1 为 R3 P4 维护发布
 > （历史），1.3.0 为 R3 首发（历史）。同版本号源码迭代必须带

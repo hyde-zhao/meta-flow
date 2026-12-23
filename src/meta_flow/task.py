@@ -23,9 +23,9 @@ from typing import Any
 
 import yaml
 
-from . import bug, identity, knowledge, roles, widp
+from . import bug, identity, knowledge, roles, superseded, widp
 from . import doctor as process_doctor
-from .state import ledger_append, refresh_current, review_needs_rework, task_summary
+from .state import ledger_append, ledger_record, refresh_current, review_needs_rework, task_summary
 from .workspace import (
     delivery_project_dir,
     load_current_state,
@@ -36,6 +36,7 @@ from .workspace import (
     resolve_task_path_field,
     task_path_warnings,
 )
+from .yaml_io import read_yaml
 
 TASK_ID_RE = re.compile(r"^(R\d+)-(P\d+)-T(\d{3})$")
 RISKS = ("low", "medium", "high", "critical")
@@ -701,7 +702,7 @@ def _stage_independence_errors(
         if not session_id:
             errors.append(
                 "被评审任务记录了实现会话，但评审阶段缺少 session_id（fail-closed）："
-                "请在独立会话运行，或由宿主提供 CLAUDE_CODE_SESSION_ID"
+                "请在独立会话运行，或由宿主提供 CLAUDE_CODE_SESSION_ID 或 CODEX_THREAD_ID"
             )
         elif session_id == implemented_session:
             errors.append(
@@ -815,6 +816,7 @@ def _new_lease(owner: str = "worker", task_id: str | None = None, wave: str = "W
         # R3-P4-T012：lease 记录启动会话，guard/context 只认当前会话的
         # in_progress 任务，避免用其他任务/其他会话的 review_scope 扩大读取。
         "session_id": roles.current_session_id(),
+        "host": roles.current_host(),
         "task": task_id,
         "wave": wave,
         "started_at": _now(),
@@ -961,7 +963,7 @@ def _load(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise TaskError(f"缺少文件: {path}")
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        data = read_yaml(path)
     except yaml.YAMLError as exc:
         raise TaskError(f"{path} 不是合法 YAML: {exc}") from exc
     if not isinstance(data, dict):
@@ -2367,6 +2369,7 @@ REBASE_AUTHORIZATION_DENY = frozenset(
         "assistant",
         "bot",
         "claude",
+        "codex",
         "claude-code",
         "system",
         "mf",
@@ -2589,6 +2592,8 @@ def list_tasks(
         if delivery and data.get("delivery") and data.get("delivery") != delivery:
             continue
         data["_path"] = str(path)
+        if relation := superseded.exclusion(contract, path, data):
+            data["_exclusion"] = relation
         items.append(data)
     return items
 
@@ -2730,11 +2735,21 @@ def summary_text(data: dict[str, Any], contract: str | Path | None = None) -> st
     )
 
 
+def _require_executable(contract: Path, path: Path, data: dict[str, Any]) -> None:
+    if relation := superseded.exclusion(contract, path, data):
+        raise TaskError(superseded.explain(relation), 3)
+    if data.get("kind") == "review" and data.get("reviews"):
+        target_path = _task_path(contract, str(data["reviews"]))
+        if relation := superseded.exclusion(contract, target_path, _load(target_path)):
+            raise TaskError(superseded.explain(relation), 3)
+
+
 def _check_dependencies(contract: Path, task: dict[str, Any]) -> None:
     for dep in task.get("depends_on") or []:
         other = _find_task_data(contract, str(dep))
         if other is None:
             raise TaskError(f"依赖任务不存在: {dep}")
+        _require_executable(contract, _task_path(contract, str(dep)), other)
         if task.get("kind") == "review" and str(dep) == str(task.get("reviews")):
             if other.get("status") not in {"submitted", "accepted"}:
                 raise TaskError(f"被评审任务 {dep} 尚未 submitted")
@@ -3083,7 +3098,7 @@ def _review_independence_errors(
         if not identity["session_id"]:
             errors.append(
                 "被评审任务记录了实现会话，但评审者缺少 session_id（fail-closed）："
-                "请在独立会话运行，或由宿主提供 CLAUDE_CODE_SESSION_ID"
+                "请在独立会话运行，或由宿主提供 CLAUDE_CODE_SESSION_ID 或 CODEX_THREAD_ID"
             )
         elif identity["session_id"] == implemented_session:
             errors.append("评审者与实现者是同一会话（/clear 不改变 session_id），不算独立")
@@ -3468,6 +3483,9 @@ def _submit_pipeline_stage(
         evidence_paths = _task_diff_paths(project_path, stage_view, contract)
         _capture_diff(
             project_path, bundle / "evidence" / "diff.patch", paths=evidence_paths
+        )
+        _record_submitted_files(
+            bundle, task_id, Path(snapshot_context.get("root") or project_path), owned
         )
     if is_blocked:
         stage["status"] = "blocked"
@@ -4228,6 +4246,7 @@ def start_task(
     owner: str | None = None,
 ) -> dict[str, Any]:
     path, data = load_task(project, task_id)
+    _require_executable(resolve_contract(project), path, data)
     if _pipeline_of(data) is not None:
         return _start_pipeline_stage(project, task_id, path, data, owner=owner)
     _ensure_task_actor(task_id, data)
@@ -4345,7 +4364,7 @@ def start_task(
             # R3-P4-T056（T051 R4）：manager 设计评审同样不得与作者/实现者
             # 同一会话或同一 owner（禁止自审）；/clear 不改变 session_id。
             independence_errors = _review_independence_errors(
-                target, owner=owner, session_id=os.environ.get("CLAUDE_CODE_SESSION_ID")
+                target, owner=owner, session_id=roles.current_session_id()
             )
             if independence_errors:
                 raise TaskError("；".join(independence_errors))
@@ -4398,7 +4417,7 @@ def start_task(
             contract,
             data,
             owner=owner,
-            session_id=os.environ.get("CLAUDE_CODE_SESSION_ID"),
+            session_id=roles.current_session_id(),
         )
         if independence_errors:
             raise TaskError("；".join(independence_errors), 3)
@@ -4632,6 +4651,7 @@ def check_task(
     - 写边界不变：本命令只写任务 bundle evidence。
     """
     path, data = load_task(project, task_id)
+    _require_executable(resolve_contract(project), path, data)
     contract = resolve_contract(project)
     pipeline = _pipeline_of(data)
     scope: list[str]
@@ -4794,6 +4814,7 @@ def rework_task(
     显式裁决恢复（DP-R3-P4-1.3.5 §3.2 B）。worker 不得直接从 submitted 编辑/开始。
     """
     path, data = load_task(project, task_id)
+    _require_executable(resolve_contract(project), path, data)
     status = str(data.get("status") or "")
     role = _actor_role()
     if manager_decision:
@@ -4984,6 +5005,8 @@ def withdraw_task(
     保留证据并追加 withdraw 记录；已处理一律拒绝（改用 rework/CHG/BUG/新任务）。
     """
     path, data = load_task(project, task_id)
+    if data.get("status") not in {"ready", "draft"}:
+        _require_executable(resolve_contract(project), path, data)
     if _pipeline_of(data) is not None:
         return _withdraw_pipeline_stage(
             project, task_id, path, data, reason=reason, owner=owner
@@ -5139,10 +5162,11 @@ def dispatch_review(
     """自动 review 派发（REQ-0026 / DP-ORCH-01 §3.2，R1 原型命令面）。
 
     mf 只记录 dispatch 请求与独立性证据（spawn-requested / fallback-manual），
-    实际宿主会话由 Claude Code 拉起；不得伪装已执行。宿主自带的 subagent
+    实际会话由宿主拉起；不得伪装已执行。宿主自带的 subagent
     执行结果仍通过 mf task start/submit 走同一状态机。
     """
     review_path, data = load_task(project, task_id)
+    _require_executable(resolve_contract(project), review_path, data)
     if data.get("kind") != "review":
         raise TaskError(f"{task_id} 不是 review 任务；dispatch 只接受评审任务")
     target_id = str(data.get("reviews") or "")
@@ -5151,8 +5175,8 @@ def dispatch_review(
     _, target = load_task(project, target_id)
     if target.get("status") != "submitted":
         raise TaskError(f"被评审任务 {target_id} 尚未 submitted，不能派发评审")
-    if host not in {"claude-code", "manual"}:
-        raise TaskError("host 只能是 claude-code|manual（R1 不支持 DSH/Agent Team）")
+    if host not in {"claude-code", "codex", "manual"}:
+        raise TaskError("host 只能是 claude-code|codex|manual（R1 不支持 DSH/Agent Team）")
     expected = reviewer_role(target)
     if fallback or host == "manual":
         data["dispatch"] = {
@@ -5616,8 +5640,8 @@ def _overlapping_tasks(contract: Path, current: dict[str, Any]) -> list[dict[str
     就是提交时刻 now；rework/withdraw 重开会刷新 started_at 但保留历史
     submitted_at，历史值不得收窄本轮窗口（否则窗口倒置，重开前 start 的
     并行任务被排除，其改动被静默计为本任务 own）。其他任务 in_progress
-    的窗口延续到 now（历史 submitted_at 同样不得截断），submitted 才用其
-    submitted_at。
+    的窗口延续到 now（历史 submitted_at 同样不得截断）。已验收的并行卡
+    只取时间完整且已闭合的实施窗口，在分配路径前另核对交付内容（BUG-0039）。
     """
     current_start = _parse_time(current.get("started_at"))
     if current_start is None:
@@ -5633,14 +5657,36 @@ def _overlapping_tasks(contract: Path, current: dict[str, Any]) -> list[dict[str
             continue
         if str(data.get("id") or "") == current_id:
             continue
-        if data.get("status") not in {"in_progress", "submitted"}:
-            continue
-        other_start = _parse_time(data.get("started_at"))
-        if other_start is None:
+        if data.get("status") not in {"in_progress", "submitted", "accepted"}:
             continue
         if not _same_worktree(contract, current, data):
             continue
-        if str(data.get("status") or "") == "submitted":
+        # 切入只读评审后，实施阶段的交付窗口已闭合。评审开始或结束时间
+        # 不应扩大可隔离的写入窗口，也不能覆盖 S1 已交付的证据。
+        window = data
+        pipeline = data.get("pipeline")
+        if isinstance(pipeline, dict):
+            stage = _current_stage(pipeline)
+            if stage and _stage_readonly(stage):
+                implementations = [
+                    item for item in _stage_before(pipeline, stage)
+                    if item.get("kind") in PIPELINE_IMPLEMENT_KINDS and item.get("status") == "passed"
+                ]
+                if not implementations:
+                    continue
+                window = implementations[-1]
+        other_start = _parse_time(window.get("started_at"))
+        if other_start is None:
+            continue
+        if data.get("status") == "accepted" or window is not data:
+            data = {**data, "_closed_delivery": True}
+            other_end = _parse_time(window.get("submitted_at"))
+            if (
+                not other_end or not other_start.tzinfo or not other_end.tzinfo
+                or not (other_start < other_end <= now)
+            ):
+                continue
+        elif data.get("status") == "submitted":
             other_end = _parse_time(data.get("submitted_at")) or now
         else:
             # in_progress：活动窗口延续到当前时刻；历史 submitted_at
@@ -5773,6 +5819,59 @@ def _task_diff_paths(
     return sorted(paths)
 
 
+def _record_submitted_files(
+    bundle: Path, task_id: str, root: Path, owned: list[str] | None
+) -> None:
+    """仅快照认定的本次实际交付路径能为其他并行任务提供内容证明。"""
+    if owned is None:
+        return
+    files = {}
+    for name in owned:
+        path = root / name
+        if path.is_file() and not path.is_symlink() and (digest := _content_hash(path)):
+            files[name] = digest
+    evidence = bundle / "evidence" / "submitted-files.json"
+    evidence.parent.mkdir(parents=True, exist_ok=True)
+    evidence.write_text(
+        json.dumps({"task": task_id, "files": files}, ensure_ascii=False, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _accepted_file_matches(contract: Path, task_id: str, root: Path, name: str) -> bool:
+    """BUG-0039：已验收任务只认仍与提交证据完全一致的文件，缺证不放宽。"""
+    path = root / name
+    if not path.is_file() or path.is_symlink() or not TASK_ID_RE.fullmatch(task_id):
+        return False
+    evidence = _bundle(contract, task_id) / "evidence"
+    submitted = evidence / "submitted-files.json"
+    try:
+        if submitted.exists():
+            data = json.loads(submitted.read_text(encoding="utf-8"))
+            digest = data["files"][name]
+            return data["task"] == task_id and bool(digest) and digest == _content_hash(path)
+        # 旧卡必须既有精确归属，又有与当前文件逐字对应的 Git 补丁。
+        ownership = json.loads((evidence / "ownership.json").read_text(encoding="utf-8"))
+        if (
+            ownership["task"] != task_id or not isinstance(ownership["owned"], list)
+            or name not in ownership["owned"]
+        ):
+            return False
+        patch = (evidence / "diff.patch").read_text(encoding="utf-8")
+        diff = subprocess.run(
+            ["git", "-C", str(root), "--literal-pathspecs", "diff", "--binary", "HEAD", "--", name],
+            capture_output=True, text=True, check=False,
+        )
+        return (
+            diff.returncode == 0 and bool(diff.stdout)
+            and diff.stdout.rstrip("\n") in [
+                block.rstrip("\n") for block in re.split(r"(?m)(?=^diff --git )", patch)
+            ]
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def _partition_changes(
     contract: Path,
     project: Path,
@@ -5827,6 +5926,10 @@ def _partition_changes(
                 for alias in other_aliases
             ):
                 owner = str(other.get("id") or "")
+                if other.get("_closed_delivery") and not _accepted_file_matches(
+                    contract, owner, snapshot_root, path
+                ):
+                    continue
                 if owner and owner not in owners:
                     owners.append(owner)
         if own and owners:
@@ -5962,6 +6065,10 @@ def submit_task(
     blocked: bool | None = None,
 ) -> dict[str, Any]:
     path, data = load_task(project, task_id)
+    _require_executable(resolve_contract(project), path, data)
+    if data.get("reviewed_by_task") and not blocked:
+        review_path, review = load_task(project, str(data["reviewed_by_task"]))
+        _require_executable(resolve_contract(project), review_path, review)
     if _pipeline_of(data) is not None:
         return _submit_pipeline_stage(
             project,
@@ -6121,6 +6228,9 @@ def submit_task(
             bundle / "evidence" / "diff.patch",
             paths=evidence_paths,
         )
+        _record_submitted_files(
+            bundle, task_id, Path(snapshot_context.get("root") or project_path), owned
+        )
 
     if is_blocked:
         contract = resolve_contract(project)
@@ -6245,7 +6355,7 @@ def submit_task(
         review_task["status"] = "ready"
         review_task["next_owner"] = reviewer_role(data)
         review_task["dispatch"] = {
-            "host": "claude-code",
+            "host": roles.current_host(),
             "spawn_state": "spawn-requested",
             "requested_at": _now(),
             "owner": None,
@@ -7041,6 +7151,7 @@ def accept_task(
     legacy_rework: bool = False,
 ) -> dict[str, Any]:
     path, data = load_task(project, task_id)
+    _require_executable(resolve_contract(project), path, data)
     if _pipeline_of(data) is not None:
         return _accept_pipeline_stage(
             project,
@@ -7117,7 +7228,8 @@ def accept_task(
 
     review_id = data.get("reviewed_by_task")
     if review_id:
-        _, review_task = load_task(project, str(review_id))
+        review_path, review_task = load_task(project, str(review_id))
+        _require_executable(resolve_contract(project), review_path, review_task)
         review_status = str(review_task.get("status") or "unknown")
         if review_status != "accepted":
             hint = (
@@ -7252,6 +7364,113 @@ def _cancel_ready_owned_task(
     return data
 
 
+def supersede_task(project: str | Path, task_id: str, reason: str) -> dict[str, Any]:
+    """仅 manager 显式取消有依据的 worker 文档/发布卡，保留任务链原样。"""
+    if _actor_role() != "manager":
+        raise TaskError("task supersede 只允许 manager", 3)
+    reason = str(reason or "").strip()
+    match = re.search(
+        rf"(?<![A-Za-z0-9_-])superseded-by\s+({superseded.REF})(?![A-Za-z0-9_-])", reason
+    )
+    if not match or superseded.REFERENCES.findall(reason) != [match[1]]:
+        raise TaskError("--reason 必须含 superseded-by 和唯一 CHG/BUG/MFP 依据")
+    contract = resolve_contract(project)
+    _task_project_identity_guard(project, contract, action="supersede")
+    path = _task_path(contract, task_id)
+    lock = contract / "state" / ".supersede.lock"
+    try:
+        lock.touch(exist_ok=False)
+    except OSError as exc:
+        raise TaskError(f"无法取得取消写锁 {lock}: {exc}") from exc
+    try:
+        data = _load(path)
+        status = data.get("status")
+        if status not in {"ready", "draft"}:
+            raise TaskError(f"当前状态 {status}，仅可取消 ready/draft 卡")
+        if data.get("owner_role") != "worker" or data.get("executor_role") != "worker":
+            raise TaskError("仅可取消 worker 负责的卡", 3)
+        if data.get("kind") not in {"document", "release"}:
+            raise TaskError("仅可取消 document/release 卡", 3)
+        pipeline = _pipeline_of(data)
+        stages = _pipeline_stages(pipeline or {})
+        current_index = 0
+        if pipeline:
+            stage_ids = [stage.get("id") for stage in stages]
+            current_id = pipeline.get("current_stage")
+            if (
+                len(stages) != len(pipeline["stages"])
+                or not current_id
+                or stage_ids.count(current_id) != 1
+            ):
+                raise TaskError("阶段信息不完整，无法确认占用状态")
+            current_index = stage_ids.index(current_id)
+        # 验收不清除已通过阶段的 lease。仅当前阶段之前的 passed 租约属于历史。
+        if data.get("lease") is not None or any(
+            stage.get("status") in ("in_progress", "submitted")
+            or (
+                stage.get("lease") is not None
+                and (i >= current_index or stage.get("status") != "passed")
+            )
+            for i, stage in enumerate(stages)
+        ):
+            raise TaskError("任务或阶段仍占用，拒绝取消")
+        relation = superseded.exclusion(contract, path, data)
+        if not relation:
+            raise TaskError("没有已核实的替代依据")
+        if relation["state"] != "superseded":
+            raise TaskError(superseded.explain(relation))
+        if match[1] != relation["basis"] or any(
+            item not in {task_id, relation["superseded_by"]}
+            for item in re.findall(superseded.TASK, reason)
+        ):
+            raise TaskError("取消理由与已核实的依据或后继冲突")
+        current = contract / "state" / "current.json"
+        ledger = contract / "state" / "ledger.ndjson"
+        previous = path.read_bytes()
+        snapshot = current.read_bytes() if current.exists() else None
+        data.update(
+            status="cancelled", next_owner="manager", rejection_reason=reason,
+            cancelled_at=_now(), cancelled_by="manager", lease=None,
+        )
+        event = ledger_record({
+            "event": "task.supersede", "task": task_id, "role": "manager",
+            "actor": os.environ.get("MF_ACTOR") or "manager",
+            "from": status, "to": "cancelled", "reason": reason,
+            "superseded_by": relation["superseded_by"], "basis": relation["basis"],
+        })
+        offset = None
+        try:
+            _save(path, data)
+            refresh_current(contract)
+            existed = ledger.exists()
+            offset = ledger.stat().st_size if existed else 0
+            ledger_append(contract, event)
+        except Exception as exc:
+            # 写入或状态重建失败时恢复卡和快照，仅撤销本次追加的尾部。
+            if path.read_bytes() != previous:
+                path.write_bytes(previous)
+            if snapshot is None:
+                current.unlink(missing_ok=True)
+            elif not current.exists() or current.read_bytes() != snapshot:
+                current.write_bytes(snapshot)
+            if offset is not None and ledger.exists():
+                expected = (json.dumps(event, ensure_ascii=False) + os.linesep).encode()
+                with ledger.open("rb") as handle:
+                    handle.seek(offset)
+                    tail = handle.read(len(expected) + 1)
+                # 不得截断其他并发写入者的审计记录。
+                if expected.startswith(tail):
+                    if not existed:
+                        ledger.unlink()
+                    elif tail:
+                        with ledger.open("r+b") as handle:
+                            handle.truncate(offset)
+            raise TaskError(f"取消失败，已回滚: {exc}") from exc
+        return data
+    finally:
+        lock.unlink(missing_ok=True)
+
+
 def reject_task(project: str | Path, task_id: str, reason: str) -> dict[str, Any]:
     if not reason.strip():
         raise TaskError("reject 必须给出原因")
@@ -7359,9 +7578,12 @@ def _find_task_data(contract: Path, task_id: str) -> dict[str, Any] | None:
 
 
 def _deps_satisfied(contract: Path, task: dict[str, Any]) -> bool:
-    for dep in task.get("depends_on") or []:
+    dependencies = list(task.get("depends_on") or [])
+    if task.get("kind") == "review" and task.get("reviews") and task["reviews"] not in dependencies:
+        dependencies.append(task["reviews"])
+    for dep in dependencies:
         other = _find_task_data(contract, str(dep))
-        if other is None:
+        if other is None or superseded.exclusion(contract, _task_path(contract, str(dep)), other):
             return False
         if task.get("kind") == "review" and str(dep) == str(task.get("reviews")):
             if other.get("status") not in {"submitted", "accepted"}:
@@ -7457,13 +7679,18 @@ def _paths_conflict(left: dict[str, Any], right: dict[str, Any]) -> bool:
 def plan_tasks(project: str | Path) -> dict[str, Any]:
     contract = resolve_contract(project)
     tasks = list_tasks(project)
+    excluded = [
+        item["_exclusion"] for item in tasks
+        if "_exclusion" in item and item.get("status") in ACTIVE_STATUSES
+    ]
+    tasks = [item for item in tasks if "_exclusion" not in item]
     cycles = _dependency_cycles(tasks)
     if cycles:
         raise TaskError("任务依赖存在环: " + ", ".join(cycles))
     ready = []
     blocked = []
     for task in tasks:
-        if task.get("status") not in {"ready", "rejected", "rework"}:
+        if task.get("status") not in {"ready", "rework"}:
             continue
         item = {
             "id": task.get("id"),
@@ -7487,16 +7714,19 @@ def plan_tasks(project: str | Path) -> dict[str, Any]:
             for right in items[index + 1 :]:
                 if _paths_conflict(left, right):
                     conflicts.append({"wave": wave, "a": left["id"], "b": right["id"]})
-    return {"ready": ready, "blocked": blocked, "waves": waves, "conflicts": conflicts}
+    return {
+        "ready": ready, "blocked": blocked, "waves": waves,
+        "conflicts": conflicts, "excluded_tasks": excluded,
+    }
 
 
 def next_tasks(project: str | Path, *, limit: int = 10) -> list[dict[str, Any]]:
     contract = resolve_contract(project)
     items = []
     for task in list_tasks(project):
-        if task.get("status") not in {"ready", "rejected", "rework"}:
+        if task.get("status") not in {"ready", "rework"}:
             continue
-        if not _deps_satisfied(contract, task):
+        if "_exclusion" in task or not _deps_satisfied(contract, task):
             continue
         items.append(
             {
@@ -7520,6 +7750,7 @@ def release_task(
     force: bool = False,
 ) -> dict[str, Any]:
     path, data = load_task(project, task_id)
+    _require_executable(resolve_contract(project), path, data)
     if _pipeline_of(data) is not None:
         return _release_pipeline_stage(
             project, task_id, path, data, reason=reason, force=force
@@ -7692,6 +7923,7 @@ def _find_input(contract: Path, ref: str) -> tuple[Path, str] | None:
 _ENTRY_SKIP = {
     ".git",
     ".claude",
+    ".codex",
     ".meta-flow",
     ".impl-wt",
     "node_modules",
@@ -8291,6 +8523,8 @@ def packet_text(
     contract = resolve_contract(project)
     project_path = Path(project).expanduser().resolve()
     path, data = load_task(project, task_id)
+    if relation := superseded.exclusion(contract, path, data):
+        return superseded.explain(relation)
     bundle = path.parent
     pipeline_data = (
         data.get("pipeline") if isinstance(data.get("pipeline"), dict) else None
@@ -9022,7 +9256,9 @@ def _prompt_pipeline(
 
 
 def prompt_text(project: str | Path, task_id: str) -> str:
-    _, data = load_task(project, task_id)
+    path, data = load_task(project, task_id)
+    if relation := superseded.exclusion(resolve_contract(project), path, data):
+        return superseded.explain(relation)
     status = str(data.get("status"))
     kind = str(data.get("kind"))
     risk = str((data.get("risk") or {}).get("level"))
@@ -9446,7 +9682,7 @@ def heartbeat_task(
     session_value = roles.current_session_id(session_id)
     if not session_value:
         raise TaskError(
-            "缺少 session_id：请在 Claude 会话内运行（CLAUDE_CODE_SESSION_ID），"
+            "缺少 session_id：请在 Claude 或 Codex 会话内运行（CLAUDE_CODE_SESSION_ID 或 CODEX_THREAD_ID），"
             "或显式传 --session-id",
             3,
         )
@@ -9464,6 +9700,7 @@ def heartbeat_task(
     payload = {
         "task": task_id,
         "session_id": session_value,
+        "host": roles.current_host(),
         "state": state_value,
         "step": str(step).strip() if step else None,
         "last_tool": str(last_tool).strip() if last_tool else None,
@@ -10204,13 +10441,18 @@ def watch_task(
             or heartbeat_session
             or data.get("implemented_session_id")
         )
-        session = _session_snapshot(project_dir, effective_session)
-        agents = (
-            agents_fetcher() if agents_fetcher is not None else _fetch_claude_agents()
-        )
-        agent = _match_agent(
-            agents, session_id=effective_session, project_dir=project_dir
-        )
+        # 以执行者的宿主为准；监视者可以在另一种宿主中运行。
+        host = lease.get("host") or (heartbeat or {}).get("host")
+        if host == "codex":
+            session = {"session_id": effective_session, "host": host, "exists": False, "tail": []}
+            agents = {"available": False, "items": [], "error": None}
+            agent = None
+        else:
+            session = _session_snapshot(project_dir, effective_session)
+            agents = agents_fetcher() if agents_fetcher is not None else _fetch_claude_agents()
+            agent = _match_agent(
+                agents, session_id=effective_session, project_dir=project_dir
+            )
         stage_snapshot = (
             _pipeline_stage_snapshot(_current_stage(pipeline_view))
             if pipeline_view is not None

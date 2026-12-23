@@ -39,6 +39,7 @@ DECISION_ROLE_WORDS = {
     "ai",
     "system",
     "claude",
+    "codex",
     "bot",
     "assistant",
 }

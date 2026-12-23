@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from meta_flow import __version__
 from meta_flow.global_store import bootstrap
 from meta_flow.install import (
     GITIGNORE_BLOCK_START,
@@ -51,24 +52,11 @@ def test_bootstrap_creates_store(mf_env):
     # 同名内嵌常量不得遮蔽源文件（BUGS.md/CONTEXT.md 分发新内容与版本头）。
     assert (home / "templates" / "standards" / "SECURITY.md").is_file()
     source = Path(__file__).resolve().parents[1]
-    bugs_standard = source / "templates" / "standards" / "BUGS.md"
-    context_standard = source / "templates" / "standards" / "CONTEXT.md"
-    bugs_global = home / "templates" / "standards" / "BUGS.md"
-    context_global = home / "templates" / "standards" / "CONTEXT.md"
-    assert bugs_global.read_text(encoding="utf-8") == bugs_standard.read_text(
-        encoding="utf-8"
-    )
-    assert context_global.read_text(encoding="utf-8") == context_standard.read_text(
-        encoding="utf-8"
-    )
-    assert "template_version: 1.3.6" in bugs_standard.read_text(encoding="utf-8")
-    assert "triage" in bugs_standard.read_text(encoding="utf-8")
-    assert "template_version: 1.3.6" in bugs_global.read_text(encoding="utf-8")
-    assert "triage" in bugs_global.read_text(encoding="utf-8")
-    assert "template_version: 1.3.6" in context_standard.read_text(encoding="utf-8")
-    assert "会话角色锚点" in context_standard.read_text(encoding="utf-8")
-    assert "template_version: 1.3.6" in context_global.read_text(encoding="utf-8")
-    assert "会话角色锚点" in context_global.read_text(encoding="utf-8")
+    for name in ("BUGS.md", "CONTEXT.md", "IMPROVEMENTS.md"):
+        original = source / "templates" / "standards" / name
+        installed = home / "templates" / "standards" / name
+        assert installed.read_bytes() == original.read_bytes()
+        assert f"template_version: {__version__}" in installed.read_text(encoding="utf-8")
     manifest = yaml.safe_load((home / "manifest.yaml").read_text(encoding="utf-8"))
     assert manifest["repo_url"]
     assert manifest["template_version"]
@@ -90,9 +78,9 @@ def test_bootstrap_source_standard_files_override_embedded_constants(
 
     source = Path(__file__).resolve().parents[1] / "templates" / "standards"
     expected = {
-        "BUGS.md": ("template_version: 1.3.6", "triage", "内嵌旧版 BUGS"),
+        "BUGS.md": (f"template_version: {__version__}", "triage", "内嵌旧版 BUGS"),
         "CONTEXT.md": (
-            "template_version: 1.3.6",
+            f"template_version: {__version__}",
             "会话角色锚点",
             "内嵌旧版 CONTEXT",
         ),
@@ -589,7 +577,6 @@ def test_upgrade_without_force_refuses_customized_file(mf_env):
 
 def test_global_template_version_report_flags_stale_headers(mf_env):
     """T107/0145 A3：全局模板版本头清单化，缺头/版本落后输出 warning。"""
-    from meta_flow import __version__
     from meta_flow.install import global_template_version_report
 
     home = mf_env["home"]
@@ -943,3 +930,14 @@ def test_dispatch_card_and_docs_cover_shared_checkout_constraints():
         assert "allowed_paths" in text
         assert "submitted" in text
 
+
+
+def test_doctor_separates_unversioned_original_from_legacy(mf_env):
+    from meta_flow.install import global_template_version_report
+
+    report = global_template_version_report()
+    assert not report["stale"]
+    assert any("随包模板缺 template_version 头" in item for item in report["warnings"])
+    path = mf_env["home"] / "templates/standards/BUGS.md"
+    path.write_text("# old standard\n", encoding="utf-8")
+    assert global_template_version_report()["stale"] == ["templates/standards/BUGS.md"]

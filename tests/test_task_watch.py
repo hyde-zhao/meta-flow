@@ -312,6 +312,22 @@ def test_watch_terminal_statuses(env, status, exit_code):
     assert result.get("stuck_report_path") is None
 
 
+def test_codex_watch_uses_worker_heartbeat_only(env, monkeypatch):
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+    monkeypatch.setenv("CODEX_THREAD_ID", "codex-worker")
+    task_id = _start(env)
+    heartbeat = heartbeat_task(env["root"], task_id)
+    assert heartbeat["session_id"] == "codex-worker"
+    monkeypatch.delenv("CODEX_THREAD_ID")
+    monkeypatch.setattr("meta_flow.task._session_snapshot", lambda *_: pytest.fail("Claude logs"))
+    result = watch_task(
+        env["root"], task_id, timeout=0, agents_fetcher=lambda: pytest.fail("Claude agents")
+    )
+    assert result["classification"] == "timeout"
+    assert result["session"]["host"] == "codex"
+    assert result["agent"] is None
+
+
 def test_watch_in_progress_timeout_not_done(env):
     """A1/A2：60s watch 的非终态不再 exit 0。"""
     task_id = _start(env)

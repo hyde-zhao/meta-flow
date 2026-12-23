@@ -401,16 +401,17 @@ def test_implementation_review_independence_same_owner_and_session(r1_env):
     assert started["review"]["independence"]["owner"] == "worker-b"
 
 
-def test_implementation_review_same_session_denied(r1_env, monkeypatch):
+@pytest.mark.parametrize("env", ["CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"])
+def test_implementation_review_same_session_denied(r1_env, monkeypatch, env):
     root = r1_env["root"]
-    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "session-1")
+    monkeypatch.setenv(env, "session-1")
     result = _create_implement(r1_env, title="同会话")
     task.start_task(root, result["task"], owner="worker-a")
     _write_worker_files(r1_env["contract"], result["task"])
     task.submit_task(root, result["task"], owner="worker-a")
     with pytest.raises(task.TaskError):
         task.start_task(root, result["review_task"], owner="worker-b")
-    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "session-2")
+    monkeypatch.setenv(env, "session-2")
     task.start_task(root, result["review_task"], owner="worker-b")
 
 
@@ -470,7 +471,8 @@ def test_task_withdraw_and_processed_deny(r1_env):
     assert '"task.withdraw"' in ledger and '"review.cancelled"' in ledger
 
 
-def test_review_dispatch_and_fallback(r1_env):
+@pytest.mark.parametrize("host", ["claude-code", "codex"])
+def test_review_dispatch_and_fallback(r1_env, host):
     root, contract = r1_env["root"], r1_env["contract"]
     result = _create_implement(r1_env, title="派发")
     task_id, review_id = result["task"], result["review_task"]
@@ -478,8 +480,9 @@ def test_review_dispatch_and_fallback(r1_env):
     _write_worker_files(contract, task_id)
     task.submit_task(root, task_id, owner="worker-a")
     dispatched = task.dispatch_review(
-        root, review_id, owner="reviewer-x", session_id="preview-session"
+        root, review_id, host=host, owner="reviewer-x", session_id="preview-session"
     )
+    assert dispatched["dispatch"]["host"] == host
     assert dispatched["dispatch"]["spawn_state"] == "spawn-requested"
     fallback = task.dispatch_review(
         root, review_id, host="manual", fallback=True, reason="宿主不可用"

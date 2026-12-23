@@ -8,8 +8,8 @@ worker/designer/manager 的 effective role 不能只依赖 shell cwd（cwd 漂�
 - **按会话隔离**的锚点 ``<workspace>/.meta-flow/session-roles/<session_id>.yaml``：
   由宿主 SessionStart hook 写入；用户终端 ``mf role --as`` 写
   ``session-roles/user-tty.yaml``（显式人工切换，按 updated_at 决定优先级）；
-- 运行时来源绑定：SessionStart 锚点必须携带 ``session_id``（payload 或
-  ``CLAUDE_CODE_SESSION_ID``），无 session_id 的写入被拒绝；读取时只读当前
+- 运行时来源绑定：SessionStart 锚点必须携带 ``session_id``（宿主事件字段），
+  无 session_id 的写入被拒绝；读取时只读当前
   会话锚点，避免多会话互相覆盖；
 - TTY 校验：只有用户终端可以切换角色，AI Bash 工具（非 TTY）拒绝。
 
@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import os
 import sys
+import warnings
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -51,6 +52,8 @@ LEGACY_ANCHOR_REL = Path(".meta-flow") / "session-role.yaml"
 ANCHOR_SOURCES = ("session-start", "user-tty")
 ANCHOR_SCHEMA = 3
 SESSION_ENV = "CLAUDE_CODE_SESSION_ID"
+CODEX_ENV = ("CODEX_THREAD_ID", "CODEX_SESSION_ID")
+SESSION_ENVS = (SESSION_ENV, *CODEX_ENV)
 
 
 class RoleError(Exception):
@@ -87,9 +90,17 @@ def workspace_root_for(start: Path) -> Path | None:
 
 
 def current_session_id(explicit: str | None = None) -> str | None:
-    """当前宿主会话 ID：显式参数优先，其次 CLAUDE_CODE_SESSION_ID。"""
-    value = str(explicit or os.environ.get(SESSION_ENV) or "").strip()
-    return value or None
+    """显式标识优先，兼容已有 Claude 宿主及 Codex 线程。"""
+    for value in (explicit, *(os.environ.get(key) for key in SESSION_ENVS)):
+        if value and str(value).strip():
+            return str(value).strip()
+    return None
+
+
+def current_host() -> str:
+    if not os.environ.get(SESSION_ENV, "").strip() and current_session_id():
+        return "codex"
+    return "claude-code"
 
 
 def current_role(start: Path | None = None) -> str:
@@ -152,8 +163,6 @@ def _load_anchor_file(path: Path, workspace: Path) -> dict[str, Any] | None:
     if not raw_root:
         return None
     role_root = Path(str(raw_root)).expanduser().resolve()
-    if not role_root.exists():
-        return None
     source = str(data.get("source") or "")
     if source not in ANCHOR_SOURCES:
         return None
@@ -161,7 +170,7 @@ def _load_anchor_file(path: Path, workspace: Path) -> dict[str, Any] | None:
         "role": role,
         "root": role_root,
         "cwd": str(data.get("cwd") or ""),
-        "workspace_root": str(workspace),
+        "workspace_root": str(data.get("workspace_root") or workspace),
         "contract_dir": str(data.get("contract_dir") or "") or None,
         "source": source,
         "session_id": str(data.get("session_id") or "") or None,
@@ -172,6 +181,27 @@ def _load_anchor_file(path: Path, workspace: Path) -> dict[str, Any] | None:
         "install_scope": str(data.get("install_scope") or "") or None,
         "delivery": str(data.get("delivery") or "") or None,
     }
+
+
+def _anchor_contract(workspace: Path, role_root: Path, contract_dir: str | None) -> Path:
+    """按锚点角色根复用工作区绑定检查，避免随当前 cwd 漂移。"""
+    from .workspace import INSTALL_REL, WorkspaceError, find_contract_root, resolve_contract
+
+    if not role_root.is_dir() or workspace_root_for(role_root) != workspace:
+        raise RoleError(f"角色根 {role_root} 与工作区 {workspace} 不一致", 3)
+    # 旧锚点的角色目录可能没有独立安装。存在安装或契约标记时必须核验该目录。
+    target = (
+        role_root
+        if (role_root / INSTALL_REL).is_file() or find_contract_root(role_root) == role_root
+        else workspace
+    )
+    try:
+        contract = resolve_contract(target)
+    except WorkspaceError as exc:
+        raise RoleError(f"角色根 {role_root} 绑定无效，{exc}", 3) from exc
+    if contract_dir and (workspace / Path(contract_dir).expanduser()).resolve() != contract:
+        raise RoleError(f"contract_dir={contract_dir} 与工作区 {workspace} 当前绑定不一致", 3)
+    return contract
 
 
 def read_anchor(start: Path, session_id: str | None = None) -> dict[str, Any] | None:
@@ -193,13 +223,27 @@ def read_anchor(start: Path, session_id: str | None = None) -> dict[str, Any] | 
     user_item = _load_anchor_file(root / ANCHOR_DIR / USER_ANCHOR_NAME, root)
     if user_item is not None:
         candidates.append(user_item)
-    if sid is None:
-        # 没有会话标识时不回退到任何会话共享锚点（M2 fail-closed）；
-        # 仅允许用户终端显式切换（user-tty）作为人工覆盖。
-        return user_item
     if not candidates:
         return None
-    return max(candidates, key=lambda item: item.get("updated_at") or "")
+
+    # 先按时间选取，避免遗留 user-tty 干扰正确的新会话。过期的人工覆盖
+    # 不得作为角色来源；专属锚点冲突则不能回退到 cwd 或其他角色。
+    for item in sorted(candidates, key=lambda entry: entry["updated_at"], reverse=True):
+        bound_root = (root / Path(item["workspace_root"]).expanduser()).resolve()
+        try:
+            if bound_root != root:
+                raise RoleError(f"workspace_root={bound_root} 与工作区 {root} 不一致", 3)
+            _anchor_contract(root, item["root"], item["contract_dir"])
+            mismatch = identity.project_mismatch(item, identity.workspace_identity(root))
+            if mismatch:
+                raise RoleError(mismatch, 3)
+        except RoleError as exc:
+            if item is not user_item:
+                raise RoleError(f"会话锚点 {exc}，请从正确目录启动新会话", 3) from exc
+            warnings.warn(f"已拒绝旧 user-tty 锚点，{exc}，请核对绑定", stacklevel=2)
+            continue
+        return item
+    return None
 
 
 def _validate_root(role: str, start: Path, cwd: Path, root: Path | None) -> Path:
@@ -260,13 +304,7 @@ def write_anchor(
             "拒绝写入共享锚点（fail-closed）"
         )
     role_root = _validate_root(role, start, Path(cwd or start), root)
-    if contract_dir is None:
-        from .workspace import resolve_contract
-
-        try:
-            contract_dir = str(resolve_contract(workspace))
-        except Exception:
-            contract_dir = None
+    contract_dir = str(_anchor_contract(workspace, role_root, contract_dir))
     path = (
         workspace / ANCHOR_DIR / USER_ANCHOR_NAME
         if source == "user-tty"
@@ -758,7 +796,7 @@ def grant_designer_tool(
     if not str(reason or "").strip():
         raise RoleError("grant 必须提供 --reason，并写入 ledger")
     approver = str(approved_by or "").strip()
-    if approver.lower() in {"", "ai", "claude", "assistant", "system", "maintainer"}:
+    if approver.lower() in {"", "ai", "claude", "codex", "assistant", "system", "maintainer"}:
         raise RoleError("designer grant 必须由用户确认（--approved-by user）", 3)
     if not is_tty(stream, out):
         raise RoleError(

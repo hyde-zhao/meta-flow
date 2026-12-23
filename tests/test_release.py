@@ -2221,6 +2221,16 @@ def test_release_single_card_rejects_duplicate_release_task(env):
     path.write_text(
         yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
     )
+    with pytest.raises(verify.VerifyError, match="替代待核实"):
+        verify.release_freeze(root, version="1.2.0", task="R2-P3-T900", force=True)
+    path.with_name("SUPERSEDED.md").write_text(
+        "superseded_by: R2-P3-T900\nbasis: CHG-0008\n", encoding="utf-8"
+    )
+    decision = contract / "requirements" / "changes" / "CHG-0008.md"
+    decision.parent.mkdir(parents=True, exist_ok=True)
+    decision.write_text("R2-P3-T901 → R2-P3-T900\n", encoding="utf-8")
+    with pytest.raises(verify.VerifyError, match="已替代"):
+        verify.release_freeze(root, version="1.2.0", task="R2-P3-T901", force=True)
     result = verify.release_freeze(root, version="1.2.0", task="R2-P3-T900")
     assert result["release_task"] == "R2-P3-T900"
 

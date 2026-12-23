@@ -13,7 +13,7 @@ from typing import Any
 
 import yaml
 
-from . import bug
+from . import bug, superseded
 from .state import ledger_append, read_current, refresh_current, write_current
 from .workspace import resolve_contract
 
@@ -514,6 +514,8 @@ def _tasks(contract: Path, roadmap_id: str) -> list[dict[str, Any]]:
         except (yaml.YAMLError, OSError):
             continue
         if isinstance(data, dict):
+            if relation := superseded.exclusion(contract, path, data):
+                data["_exclusion"] = relation
             items.append(data)
     return items
 
@@ -1076,7 +1078,7 @@ def _source_from_release_task(
         ),
         None,
     )
-    if task_data is None:
+    if task_data is None or "_exclusion" in task_data:
         return None
     project_dir = str(task_data.get("project_dir") or "").strip()
     if project_dir:
@@ -1874,6 +1876,8 @@ def _release_task_error(contract: Path, roadmap_id: str, task_id: str, version: 
     )
     if task is None:
         return f"release task 不存在: {task_id}"
+    if "_exclusion" in task:
+        return superseded.explain(task["_exclusion"])
     recorded = str(task.get("release_version") or "")
     if recorded != version:
         return (
@@ -1975,6 +1979,16 @@ def release_freeze(
     version_match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?", str(version))
     if version_match is None:
         raise VerifyError(f"版本必须形如 x.y.z[-pre]: {version}")
+    tasks = _tasks(contract, roadmap_id)
+    for item in tasks:
+        relation = item.get("_exclusion")
+        if not relation:
+            continue
+        in_scope = not item.get("release_version") or item["release_version"] == version
+        if item.get("id") == task or (
+            relation["state"] == "unverified" and in_scope and item.get("status") != "cancelled"
+        ):
+            raise VerifyError(superseded.explain(relation))
     if require_preflight:
         # MFP-0118 N7：已存在失败 preflight 记录时禁止继续冻结；
         # 无记录时允许（正常顺序为 freeze -> preflight -> check/发布）。
@@ -2189,7 +2203,6 @@ def release_freeze(
         and bug.get("severity") in {"blocker", "critical"}
         and bug.get("roadmap") in {None, roadmap_id}
     ]
-    tasks = _tasks(contract, roadmap_id)
     # 0141 聚合门去噪（REL-R14）：draft/superseded/管理卡/其他版本卡不阻断，
     # 记录 manifest.gate_relaxed + ledger。INV-6：无 release_version 的同 roadmap
     # 未完成任务仍按"发布相关"保持严格（不得以"非发布相关"放宽）。
@@ -2207,7 +2220,7 @@ def release_freeze(
                 status == "in_progress" and pipeline_state["publish_window"]
             ):
                 continue
-        if status == "draft" or bool(item.get("superseded")):
+        if status == "draft" or (item.get("_exclusion") or {}).get("state") == "superseded":
             gate_relaxed.append(
                 {"task": item_id, "status": status, "reason": "draft_or_superseded"}
             )
@@ -2238,14 +2251,14 @@ def release_freeze(
             if str(item.get("id")) != linked_id
             and str(item.get("release_version") or "") == str(version)
             and str(item.get("status") or "") not in {"cancelled", "draft"}
-            and not item.get("superseded")
+            and "_exclusion" not in item
         ]
         if conflicts:
             raise VerifyError(
                 "发布单卡（REL-R12）：版本 "
                 f"{version} 存在未取消的其他发布卡: "
                 + ", ".join(str(item.get("id")) for item in conflicts)
-                + "；先 mf task cancel 或标记 superseded 后重试，不得拆分发布授权"
+                + "；先核实替代关系并用 mf task supersede 处置后重试，不得拆分发布授权"
             )
     errors = []
     if bad_reqs:
@@ -2337,7 +2350,9 @@ def release_freeze(
         ],
         "tasks": {
             "total": len(tasks),
-            "accepted": len([item for item in tasks if item.get("status") == "accepted"]),
+            "accepted": sum(
+                item.get("status") == "accepted" and "_exclusion" not in item for item in tasks
+            ),
             "unfinished": [item.get("id") for item in unfinished],
         },
         "verification": {

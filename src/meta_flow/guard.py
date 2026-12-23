@@ -15,6 +15,7 @@ import yaml
 
 from . import identity, roles
 from .workspace import detect_role, find_workspace_root, resolve_contract
+from .yaml_io import read_yaml
 
 HOOK_COMMAND = "mf hook pretool"
 HOOK_MATCHER = "Read|Write|Edit|MultiEdit|NotebookEdit|Grep|Glob|Bash"
@@ -188,7 +189,7 @@ def _matches(path: str, patterns: list[str], *, base: Path | None = None) -> boo
 
 def _load_yaml(path: Path) -> dict[str, Any]:
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        data = read_yaml(path)
     except (yaml.YAMLError, OSError):
         return {}
     return data if isinstance(data, dict) else {}
@@ -2139,12 +2140,22 @@ def _current_roadmap(contract: Path) -> str:
     return str(data.get("roadmap") or "") if isinstance(data, dict) else ""
 
 
-def _active_tasks(contract: Path, delivery: str | None) -> list[dict[str, Any]]:
+def _active_tasks(
+    contract: Path, delivery: str | None, session_id: str | None = None
+) -> list[dict[str, Any]]:
     items = []
     current = _current_roadmap(contract)
     for path in sorted((contract / "roadmap").glob("*/phases/*/tasks/T*/TASK.yaml")):
         task = _load_yaml(path)
         if task.get("status") != "in_progress":
+            continue
+        # 写授权只认当前租约，不能借用同交付库另一会话的 allowed_paths，
+        # 也不能凭历史 implemented_session_id 获得返工阶段的写权限。
+        stage = _task_current_stage(task)
+        lease = (stage or {}).get("lease") or task.get("lease") or {}
+        if not isinstance(lease, dict):
+            continue
+        if lease.get("session_id") and lease["session_id"] != roles.current_session_id(session_id):
             continue
         # 版本隔离（REQ-0020/DOCUMENT-MODEL §1）：worker 只读当前 R；
         # 旧 R 的在途任务不应继续放行其 bundle/过程文档。
@@ -3022,15 +3033,14 @@ def _session_env_tamper(command: str) -> bool:
         for index, token in enumerate(tokens):
             if token in {"-i", "--ignore-environment"} and first_name == "env":
                 return True
-            if token == "CLAUDE_CODE_SESSION_ID":
+            if token in roles.SESSION_ENVS:
                 previous = tokens[index - 1] if index else ""
                 if previous in {"-u", "--unset"}:
                     return True
-            if token.startswith("CLAUDE_CODE_SESSION_ID="):
+            key, sep, value = token.partition("=")
+            if sep and key in roles.SESSION_ENVS:
                 return True
-            if token.startswith("--unset=") and token.split("=", 1)[1] == (
-                "CLAUDE_CODE_SESSION_ID"
-            ):
+            if key == "--unset" and value in roles.SESSION_ENVS:
                 return True
     return False
 
@@ -5252,7 +5262,7 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
     tasks: list[dict[str, Any]] = []
     reporting: list[dict[str, Any]] = []
     if role == "worker" and delivery:
-        tasks = _active_tasks(contract, delivery)
+        tasks = _active_tasks(contract, delivery, payload.get("session_id"))
         reporting = _reporting_tasks(contract, delivery, payload.get("session_id"))
     elif role == "designer":
         tasks = _designer_tasks(contract)
@@ -5950,7 +5960,7 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
     tasks: list[dict[str, Any]] = []
     reporting: list[dict[str, Any]] = []
     if role == "worker" and delivery:
-        tasks = _active_tasks(contract, delivery)
+        tasks = _active_tasks(contract, delivery, payload.get("session_id"))
         reporting = _reporting_tasks(contract, delivery, payload.get("session_id"))
     elif role == "designer":
         tasks = _designer_tasks(contract)

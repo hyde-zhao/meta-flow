@@ -15,6 +15,7 @@ import yaml
 from . import (
     __version__,
     bug,
+    codex,
     context,
     design,
     docmodel,
@@ -27,6 +28,7 @@ from . import (
     roles,
     skills,
     state,
+    superseded,
     verify,
     widp,
     work,
@@ -91,6 +93,7 @@ from .task import (
     start_task,
     submit_task,
     summary_text,
+    supersede_task,
     validate_task,
     watch_task,
     withdraw_task,
@@ -277,6 +280,7 @@ def _enforce_role(args: argparse.Namespace) -> None:
             "create",
             "accept",
             "reject",
+            "supersede",
             "release",
             "graph",
             "plan",
@@ -571,7 +575,9 @@ def _print_workspace_status(data: dict[str, Any]) -> None:
             )
         )
         tasks = data.get("tasks") or {}
-        print(f"任务: {tasks.get('counts') or {}}")
+        print(f"任务: {tasks.get('counts') or {}}（原始状态）")
+        print(f"排除替代和待核实后的就绪数: {tasks.get('ready_count', 0)}")
+        _print_exclusions(tasks)
         # MFP-0044：draft 任务不能只留 counts；显式列出待 manager 激活任务。
         draft_tasks = hot.get("draft_tasks") or []
         if draft_tasks:
@@ -759,6 +765,24 @@ def _cmd_bootstrap(args: argparse.Namespace) -> int:
     home = bootstrap(repo_url=args.repo_url, force=args.force)
     print(f"全局模板库: {home}")
     print(f"manifest: {home / 'manifest.yaml'}")
+    return 0
+
+
+def _cmd_configure_codex(args: argparse.Namespace) -> int:
+    try:
+        changes = codex.configure(
+            Path(args.project_dir),
+            workspace=args.workspace,
+            remove=args.command == "uninstall",
+            dry_run=args.dry_run,
+        )
+    except (ValueError, OSError) as exc:
+        raise InstallError(f"Codex 配置失败: {exc}") from exc
+    print(f"Codex {'计划变更' if args.dry_run else '已变更'} {len(changes)} 个文件")
+    for path in changes:
+        print(path)
+    if args.command == "install" and not args.dry_run:
+        print("请确认 PATH 中的 mf 支持 codex-pretool，在 Codex /hooks 审查并信任两个钩子后重启。")
     return 0
 
 
@@ -1752,6 +1776,11 @@ def _cmd_task_create(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_exclusions(data: dict[str, Any]) -> None:
+    for item in data.get("excluded_tasks") or []:
+        print(superseded.explain(item))
+
+
 def _cmd_task_list(args: argparse.Namespace) -> int:
     role, _root, delivery = _worker_task_scope(args)
     items = list_tasks(
@@ -1780,6 +1809,8 @@ def _cmd_task_list(args: argparse.Namespace) -> int:
         return 0
     for item in items:
         pipeline = item.get("pipeline") if isinstance(item.get("pipeline"), dict) else None
+        if "_exclusion" in item:
+            print(superseded.explain(item["_exclusion"]))
         chain = ""
         if pipeline is not None:
             chain = (
@@ -1804,6 +1835,10 @@ def _cmd_task_show(args: argparse.Namespace) -> int:
     _worker_task_scope(args)
     path, data = load_task(args.project_dir, args.task_id)
     _ensure_worker_scope(args, data)
+    if relation := superseded.exclusion(resolve_contract(args.project_dir), path, data):
+        data["_exclusion"] = relation
+        if not args.json and not (args.packet or args.review_packet):
+            print(superseded.explain(relation))
     if getattr(args, "stages", False):
         pipeline = (
             data.get("pipeline") if isinstance(data.get("pipeline"), dict) else None
@@ -2156,6 +2191,12 @@ def _cmd_task_review_dispatch(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_task_supersede(args: argparse.Namespace) -> int:
+    data = supersede_task(args.project_dir, args.task_id, args.reason)
+    print(f"{data['id']} -> cancelled (task.supersede)")
+    return 0
+
+
 def _cmd_task_reject(args: argparse.Namespace) -> int:
     data = reject_task(args.project_dir, args.task_id, args.reason)
     print(f"{data['id']} -> {data['status']} (next={data['next_owner']})")
@@ -2214,6 +2255,7 @@ def _cmd_task_plan(args: argparse.Namespace) -> int:
     if args.json:
         _print_json(data)
         return 0
+    _print_exclusions(data)
     if not data["ready"]:
         print("没有就绪任务")
     for wave, items in data["waves"].items():
@@ -2238,6 +2280,7 @@ def _cmd_task_next(args: argparse.Namespace) -> int:
         return 0
     if not items:
         print("没有可执行任务")
+        _print_exclusions(state.task_summary(resolve_contract(args.project_dir)))
         return 0
     for item in items:
         print(
@@ -2264,7 +2307,9 @@ def _cmd_task_summary(args: argparse.Namespace) -> int:
     if args.json:
         _print_json(data)
         return 0
-    print(f"任务: {data['counts']}")
+    print(f"任务: {data['counts']}（原始状态）")
+    print(f"排除替代和待核实后的就绪数: {data['ready_count']}")
+    _print_exclusions(data)
     print(f"活跃: {', '.join(data['active_tasks']) or '-'}")
     for lease in data.get("active_leases") or []:
         print(
@@ -3023,7 +3068,7 @@ def _bug_session(
                 3,
             )
         return explicit, "explicit"
-    session = str(os.environ.get("CLAUDE_CODE_SESSION_ID") or "").strip()
+    session = roles.current_session_id()
     if session:
         if (
             require_known
@@ -4367,6 +4412,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     uninstall_p = sub.add_parser("uninstall", help="按 .meta-flow/install.yaml 卸载")
     uninstall_sub = uninstall_p.add_subparsers(dest="target", required=True)
+    for commands in (install_sub, uninstall_sub):
+        codex_p = commands.add_parser("codex", help="管理已有角色目录的 AGENTS.md 和 Codex hooks")
+        codex_p.add_argument("--project-dir", default=".")
+        codex_p.add_argument("--workspace", action="store_true", help="包含已安装角色与注册子项目")
+        codex_p.add_argument("--dry-run", action="store_true")
+        codex_p.set_defaults(func=_cmd_configure_codex)
     uninstall_claude_p = uninstall_sub.add_parser("claude")
     uninstall_claude_p.add_argument("--project-dir", default=".")
     uninstall_claude_p.add_argument("--force", action="store_true")
@@ -4563,7 +4614,7 @@ def build_parser() -> argparse.ArgumentParser:
     task_heartbeat.add_argument("--step", help="当前步骤（人读）")
     task_heartbeat.add_argument("--last-tool", help="最近工具/命令类别")
     task_heartbeat.add_argument("--note", help="补充说明")
-    task_heartbeat.add_argument("--session-id", help="默认读 CLAUDE_CODE_SESSION_ID")
+    task_heartbeat.add_argument("--session-id", help="默认读 CLAUDE_CODE_SESSION_ID 或 CODEX_THREAD_ID")
     task_heartbeat.add_argument("--json", action="store_true")
     task_heartbeat.set_defaults(func=_cmd_task_heartbeat)
 
@@ -4681,7 +4732,7 @@ def build_parser() -> argparse.ArgumentParser:
     task_review_dispatch.add_argument("task_id")
     task_review_dispatch.add_argument("--project-dir", default=".")
     task_review_dispatch.add_argument(
-        "--host", choices=["claude-code", "manual"], default="claude-code"
+        "--host", choices=["claude-code", "codex", "manual"], default=roles.current_host()
     )
     task_review_dispatch.add_argument("--owner", help="reviewer 身份（新 session/不同 owner）")
     task_review_dispatch.add_argument("--session-id", help="reviewer 新会话 id")
@@ -4731,6 +4782,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="旧行为：高风险/新验收保留 manager 裁决（一版回滚开关）",
     )
     task_accept.set_defaults(func=_cmd_task_accept)
+
+    supersede = task_sub.add_parser(
+        "supersede", help="manager 取消已核实替代的 worker 文档或发布任务",
+        description=(
+            "仅 manager 可取消无占用的 worker ready/draft 文档或发布任务。"
+            "先用 task show 核对 SUPERSEDED.md 中的 superseded_by 和 basis，"
+            "本项目决策须明确原卡和后继（如 R1-P3-T001 → R1-P3-T002）。"
+            "取消保留阶段和证据，记录 task.supersede，不推进后继。"
+        ),
+    )
+    supersede.add_argument("task_id")
+    supersede.add_argument("--project-dir", default=".")
+    supersede.add_argument(
+        "--reason", required=True, help='示例 "superseded-by CHG-0001 已由 R1-P3-T002 接替"'
+    )
+    supersede.set_defaults(func=_cmd_task_supersede)
 
     task_reject = task_sub.add_parser("reject")
     task_reject.add_argument("task_id")
@@ -5797,7 +5864,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="会话内用户确认内容（--source dialog 必填；写入 §4.5 user_response）",
     )
     maintainer_auth.add_argument(
-        "--session-id", help="确认会话 ID（默认读 CLAUDE_CODE_SESSION_ID）"
+        "--session-id", help="确认会话 ID（默认读 CLAUDE_CODE_SESSION_ID 或 CODEX_THREAD_ID）"
     )
     maintainer_auth.add_argument("--path", default=".")
     maintainer_auth.add_argument("--json", action="store_true")
@@ -5823,10 +5890,12 @@ def build_parser() -> argparse.ArgumentParser:
     doctor_p.add_argument("--json", action="store_true")
     doctor_p.set_defaults(func=_cmd_doctor)
 
-    hook_p = sub.add_parser("hook", help="Claude Code hook 入口")
+    hook_p = sub.add_parser("hook", help="Claude Code / Codex hook 入口")
     hook_sub = hook_p.add_subparsers(dest="action", required=True)
     hook_pretool = hook_sub.add_parser("pretool", help="PreToolUse 角色/路径守卫")
     hook_pretool.set_defaults(func=_cmd_hook_pretool)
+    codex_pretool = hook_sub.add_parser("codex-pretool", help="Codex Bash / apply_patch 守卫")
+    codex_pretool.set_defaults(func=lambda args: codex.run_hook())
     hook_session = hook_sub.add_parser(
         "session-start", help="SessionStart 写角色锚点（/clear 后重写）"
     )

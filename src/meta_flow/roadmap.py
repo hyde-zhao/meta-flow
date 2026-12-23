@@ -858,6 +858,7 @@ USER_APPROVER_ROLE_WORDS = {
     "system",
     "cli",
     "claude",
+    "codex",
     "bot",
     "assistant",
 }

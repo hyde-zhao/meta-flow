@@ -86,13 +86,18 @@ def _global_home() -> Path:
 def global_template_version_report() -> dict[str, Any]:
     """只读检查全局受管模板的 template_version 头与工具版本一致性（0145）。
 
-    返回 ``templates`` 清单（按文件记录声明版本）、``stale``（缺头或版本落后
-    的文件）与 ``warnings``（可直接由 ``mf doctor --global`` 输出）。不写任何
-    文件；旧版模板缺头按“滞后”处理，提示运行 ``mf bootstrap`` 刷新。
+    随包原文缺头时保留提示，避免把重复 bootstrap 无法解决的缺头误报为过期。
+    旧版或未知模板缺头、声明版本不匹配、无法读取时仍报告 stale。
     """
     home = _global_home()
     tool_version = __version__
     entries: list[dict[str, Any]] = []
+    bundled = {
+        "templates/standards": templates.STANDARDS,
+        "templates/artifacts": templates.ARTIFACT_TEMPLATES,
+        "templates/skills": templates.SKILL_TEMPLATES,
+    }
+    unversioned: list[str] = []
     missing: list[str] = []
     mismatched: list[dict[str, str]] = []
     for directory in GLOBAL_TEMPLATE_DIRS:
@@ -109,12 +114,20 @@ def global_template_version_report() -> dict[str, Any]:
             version = _template_version_header(content)
             entries.append({"path": relative, "template_version": version})
             if version is None:
-                missing.append(relative)
+                if content == bundled[directory].get(path.name):
+                    unversioned.append(relative)
+                else:
+                    missing.append(relative)
             elif version != tool_version:
                 mismatched.append(
                     {"path": relative, "template_version": version, "tool_version": tool_version}
                 )
     warnings: list[str] = []
+    if unversioned:
+        warnings.append(
+            f"随包模板缺 template_version 头: {len(unversioned)} 个"
+            "（内容与安装包一致，无需刷新）"
+        )
     if missing:
         preview = ", ".join(missing[:5]) + (" 等" if len(missing) > 5 else "")
         warnings.append(
@@ -1532,6 +1545,11 @@ def upgrade_project(
     """
     project = Path(project_dir).expanduser().resolve()
     manifest = load_install_manifest(project)
+    from .workspace import find_workspace_root, resolve_contract
+
+    if find_workspace_root(project) is not None:
+        # 先校验显式绑定，避免在拒绝错误契约前已写入全局模板或项目导入。
+        resolve_contract(project)
     plan: dict[str, Any] = {
         "dry_run": bool(dry_run),
         "agents": [],
@@ -1744,14 +1762,10 @@ def upgrade_project(
             manifest["install_scope"] = identity.ROLE_SCOPES.get(role)
         # GUARD-R11：upgrade 回填缺失的 workspace_root 与 contract_dir（不覆盖显式值）
         if not manifest.get("workspace_root"):
-            from .workspace import find_workspace_root
-
             found_root = find_workspace_root(project)
             if found_root is not None:
                 manifest["workspace_root"] = str(found_root)
         if not manifest.get("contract_dir") and manifest.get("workspace_root"):
-            from .workspace import resolve_contract
-
             try:
                 manifest["contract_dir"] = str(
                     resolve_contract(Path(str(manifest["workspace_root"])))

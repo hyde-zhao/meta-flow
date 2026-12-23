@@ -225,12 +225,55 @@ def _load_local_workspace(root: Path) -> dict[str, Any]:
     return _load_yaml(root / LOCAL_WORKSPACE)
 
 
-def _contract_path(root: Path, local: dict[str, Any]) -> Path:
+def _check_install_binding(root: Path, contract: Path, install: dict[str, Any]) -> None:
+    """拒绝显式绑定冲突。缺字段的旧安装可由 upgrade 补齐。"""
+    for field, expected in (("workspace_root", root), ("contract_dir", contract)):
+        raw = install.get(field)
+        if raw and (root / Path(str(raw)).expanduser()).resolve() != expected:
+            raise WorkspaceError(
+                f"install.yaml {field}={raw} 与当前工作区 {expected} 不一致，"
+                "请核对 .meta-flow/workspace.yaml 和安装记录后重试", 3
+            )
+
+
+def _contract_path(
+    root: Path, local: dict[str, Any], *, role_install: dict[str, Any] | None = None
+) -> Path:
     raw = local.get("contract_dir")
     if not raw:
         raise WorkspaceError("workspace.yaml 缺少 contract_dir")
-    path = Path(str(raw)).expanduser()
-    return (root / path).resolve() if not path.is_absolute() else path.resolve()
+    contract = (root / Path(str(raw)).expanduser()).resolve()
+    if contract == root or not contract.is_relative_to(root):
+        raise WorkspaceError(f"workspace.yaml contract_dir={raw} 不在工作区 {root} 内", 3)
+    # 目录名可能被另一项目复用。只比较显式项目身份，不能拿 delivery
+    # 或子项目注册 id 代替项目身份。工作区缺字段时其余来源仍须互相一致。
+    from .identity import PENDING
+
+    identities = {"workspace project_id": local.get("project_id")}
+    manifest = contract / "workspace" / WORKSPACE_MANIFEST
+    if manifest.is_file():
+        project = _load_yaml(manifest).get("project")
+        if isinstance(project, dict):
+            identities["contract project.id"] = project.get("id")
+    for directory in (root, contract):
+        path = directory / INSTALL_REL
+        if path.is_file():
+            install = _load_yaml(path)
+            _check_install_binding(root, contract, install)
+            identities[f"{path} project_id"] = install.get("project_id")
+    if role_install is not None:
+        _check_install_binding(root, contract, role_install)
+        identities["角色根 install.yaml project_id"] = role_install.get("project_id")
+
+    explicit = {
+        field: str(value).strip()
+        for field, value in identities.items()
+        if str(value or "").strip() not in {"", PENDING}
+    }
+    if len(set(explicit.values())) > 1:
+        details = "，".join(f"{field}={value}" for field, value in explicit.items())
+        raise WorkspaceError(f"项目绑定不一致，{details}，请核对工作区和契约清单", 3)
+    return contract
 
 
 def resolve_contract(project: str | Path) -> Path:
@@ -246,34 +289,21 @@ def resolve_contract(project: str | Path) -> Path:
         return _contract_path(project_path, _load_yaml(local))
     role = project_path / CONTRACT_ROLE
     if role.is_file() and (project_path / "workspace").is_dir():
+        workspace = find_workspace_root(project_path)
+        if workspace and resolve_contract(workspace) != project_path:
+            raise WorkspaceError(f"契约目录 {project_path} 与工作区 {workspace} 绑定不一致", 3)
         return project_path
     install = project_path / INSTALL_REL
     if install.is_file():
         install_data = _load_yaml(install)
-        parent = install_data.get("workspace_root")
-        # 子项目物理所在的父工作区（即使 install.yaml 绑定指向别处）。
-        # 绑定存在且与物理所在工作区不一致时拒绝，避免静默使用另一
-        # workspace 的 contract 授权本子项目读写（T033 R1）。
         workspace = find_workspace_root(project_path)
-        if parent:
-            parent_path = Path(str(parent)).expanduser().resolve()
-            if (
-                workspace is not None
-                and workspace != project_path
-                and workspace != parent_path
-            ):
-                raise WorkspaceError(
-                    f"子项目安装记录 workspace_root={parent} 与所在工作区 {workspace} 不一致"
-                )
-            parent_local = parent_path / LOCAL_WORKSPACE
-            if parent_local.is_file():
-                return _contract_path(parent_path, _load_yaml(parent_local))
-        # 绑定缺失/失效：若子项目位于已注册工作区内，按父工作区解析；
-        # 但显式绑定了其他工作区时不回退（防止跨工作区静默串库）。
-        if workspace is not None and workspace != project_path:
-            workspace_local = workspace / LOCAL_WORKSPACE
-            if workspace_local.is_file():
-                return _contract_path(workspace, _load_yaml(workspace_local))
+        parent = install_data.get("workspace_root")
+        if workspace is None and parent:
+            workspace = Path(str(parent)).expanduser().resolve()
+        if workspace and (workspace / LOCAL_WORKSPACE).is_file():
+            return _contract_path(
+                workspace, _load_local_workspace(workspace), role_install=install_data
+            )
     raise WorkspaceError("当前目录不是 workspace、contract 或已安装子项目")
 
 
@@ -1640,7 +1670,7 @@ def doctor_global() -> list[str]:
         if not (home / "agents" / f"{name}.md").is_file():
             errors.append(f"缺少全局 agent: agents/{name}.md")
     standards = home / "templates" / "standards"
-    if not standards.is_dir() or len(list(standards.glob("*.md"))) < len(templates.STANDARDS):
+    if any(not (standards / name).is_file() for name in templates.STANDARDS):
         errors.append("全局 standards 模板不完整")
     return errors
 
@@ -1834,6 +1864,7 @@ ARCHIVE_MOVE_AUTHORIZATION_DENY = frozenset(
         "assistant",
         "bot",
         "claude",
+        "codex",
         "claude-code",
         "system",
         "mf",

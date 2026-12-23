@@ -12,6 +12,9 @@ from typing import Any
 
 import yaml
 
+from .superseded import exclusion
+from .yaml_io import read_yaml
+
 MAX_STATE_BYTES = 8192
 VALID_PHASES = ("P1", "P2", "P3", "P4", "P5", "P6")
 
@@ -215,13 +218,18 @@ def write_current(contract: Path, data: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
-def ledger_append(contract: Path, event: dict[str, Any]) -> None:
-    path = contract / "state" / "ledger.ndjson"
-    path.parent.mkdir(parents=True, exist_ok=True)
+def ledger_record(event: dict[str, Any]) -> dict[str, Any]:
+    """生成待追加的完整审计记录，可在事务回滚时准确核对本次写入。"""
     payload = dict(event)
     actor = payload.pop("actor", None) or os.environ.get("MF_ACTOR") or "cli"
     role = payload.pop("role", None) or os.environ.get("MF_ROLE") or "unknown"
-    record = {"ts": _now(), "actor": actor, "role": role, **payload}
+    return {"ts": _now(), "actor": actor, "role": role, **payload}
+
+
+def ledger_append(contract: Path, event: dict[str, Any]) -> None:
+    path = contract / "state" / "ledger.ndjson"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = ledger_record(event)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
@@ -250,7 +258,7 @@ def _load_yaml(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        data = read_yaml(path)
     except yaml.YAMLError:
         return {}
     return data if isinstance(data, dict) else {}
@@ -382,6 +390,8 @@ def task_summary(contract: Path) -> dict[str, Any]:
     submitted: list[str] = []
     submitted_details: list[dict[str, Any]] = []
     ready: list[str] = []
+    excluded = []
+    excluded_ids: set[str] = set()
     # MFP-0044：draft 任务（含 review draft 卡）是 manager 激活前状态，必须
     # 在 status/next_action 可见，不能只留 counts 导致被误判为“无待办”。
     draft: list[str] = []
@@ -395,6 +405,12 @@ def task_summary(contract: Path) -> dict[str, Any]:
         status = str(data.get("status") or "draft")
         counts[status] = counts.get(status, 0) + 1
         task_id = str(data.get("id") or path.parent.name)
+        relation = exclusion(contract, path, data)
+        if relation:
+            excluded_ids.add(task_id)
+            if status not in {"cancelled", "accepted"}:
+                excluded.append(relation)
+            continue
         all_tasks[task_id] = data
         task_paths[task_id] = path.parent
         if status in {"in_progress"}:
@@ -427,8 +443,17 @@ def task_summary(contract: Path) -> dict[str, Any]:
             draft.append(task_id)
         if status == "blocked":
             blocked.append(task_id)
+    # 已替代卡不能充当验收凭证，也不能通过关联评审重新成为派发候选。
+    ready = [
+        task_id for task_id in ready
+        if not excluded_ids.intersection(all_tasks[task_id].get("depends_on") or [])
+        and all_tasks[task_id].get("reviews") not in excluded_ids
+    ]
     for detail in submitted_details:
         review_id = detail.get("reviewed_by_task")
+        if review_id in excluded_ids:
+            detail["review_status"] = "excluded"
+            continue
         if review_id and str(review_id) in all_tasks:
             review_data = all_tasks[str(review_id)]
             review_status = str(review_data.get("status") or "")
@@ -483,6 +508,8 @@ def task_summary(contract: Path) -> dict[str, Any]:
         "submitted_tasks": submitted[:20],
         "submitted_details": submitted_details[:20],
         "ready_tasks": ready[:50],
+        "ready_count": len(ready),
+        "excluded_tasks": excluded,
         "draft_tasks": draft[:20],
         "blocked_tasks": blocked[:20],
         "rework_tasks": rework[:20],
@@ -506,6 +533,8 @@ def refresh_current(contract: Path) -> dict[str, Any]:
     data = read_current(contract)
     summary = task_summary(contract)
     bugs = open_bugs(contract)
+    # 详细依据由 task summary/list/show 返回，避免 current.json 超出预算。
+    summary.pop("excluded_tasks", None)
     data.update(summary)
     data["open_bugs"] = len(bugs)
     # MFP-0127：待排期 = external BUG 且 effective triage=pending（含 legacy 推导）。
@@ -582,6 +611,12 @@ def refresh_current(contract: Path) -> dict[str, Any]:
                 "text": "review NEEDS_REWORK 未自动回流（缺 rework_summary/范围声明或范围外）；"
                 "manager 补齐说明或开 CHG/BUG/MFP/新卡后，worker 用 "
                 f"mf task rework {task_id} 开始",
+            }
+        elif review_status == "excluded":
+            data["next_action"] = {
+                "type": "blocked_decision",
+                "task": task_id,
+                "text": f"关联评审 {review_id} 有替代标记，需 manager 核实后另行安排评审",
             }
         elif detail.get("kind") == "review" or not review_id or review_status in {"accepted"}:
             data["next_action"] = {"type": "accept", "task": task_id}
@@ -885,6 +920,8 @@ def rebuild(contract: Path) -> dict[str, Any]:
             )
     data = dict(before)
     summary = task_summary(contract)
+    # 详细依据由 task summary/list/show 返回，避免 current.json 超出预算。
+    summary.pop("excluded_tasks", None)
     data.update(summary)
     data["open_bugs"] = len(open_bugs(contract))
     write_current(contract, data)

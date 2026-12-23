@@ -3695,3 +3695,160 @@ def test_rebase_paths_dry_run_apply_authorization_and_original_text(task_env):
         actor_role="manager",
     )
     assert noop["changes"] == []
+
+
+def test_supersede_document_and_review_dispatch(task_env, monkeypatch):
+    """MFP-0149：普通评审可派发，失去执行资格后不再派发或重开。"""
+    from meta_flow.task import dispatch_review, supersede_task
+
+    root, contract = task_env["root"], task_env["contract"]
+    parent = create_task(
+        root, "旧文档", kind="document", risk="low",
+        allowed_paths=["docs/**"], acceptance=_acceptance(),
+    )["task"]
+    successor = create_task(
+        root, "新文档", kind="document", risk="low",
+        allowed_paths=["docs/**"], acceptance=_acceptance(),
+    )["task"]
+    path, _ = load_task(root, parent)
+    path.with_name("SUPERSEDED.md").write_text(
+        f"superseded_by: {successor}\nbasis: CHG-0123\n", encoding="utf-8"
+    )
+    decision = contract / "requirements/changes/CHG-0123.md"
+    decision.parent.mkdir(parents=True, exist_ok=True)
+    decision.write_text(f"{parent} → {successor}", encoding="utf-8")
+    reason = "superseded-by CHG-0123"
+    monkeypatch.setenv("MF_ROLE", "worker")
+    with pytest.raises(TaskError, match="manager"):
+        supersede_task(root, parent, reason)
+    with pytest.raises(TaskError, match="已替代"):
+        start_task(root, parent)
+    monkeypatch.setenv("MF_ROLE", "manager")
+    assert supersede_task(root, parent, reason)["status"] == "cancelled"
+    assert load_task(root, successor)[1]["status"] == "ready"
+
+    monkeypatch.setenv("MF_ROLE", "worker")
+    created = create_task(
+        root, "常规独立评审", risk="high", legacy_separate_review=True,
+        allowed_paths=["src/**"], acceptance=_acceptance(),
+    )
+    target, review = created["task"], created["review_task"]
+    start_task(root, target, owner="author")
+    _write_worker_files(contract, target)
+    submit_task(root, target, owner="author")
+    request = dispatch_review(root, review, host="codex", owner="other", session_id="new")
+    assert request["dispatch"]["spawn_state"] == "spawn-requested"
+    review_path, _ = load_task(root, review)
+    review_path.with_name("SUPERSEDED.md").write_text("", encoding="utf-8")
+    with pytest.raises(TaskError, match="待核实"):
+        dispatch_review(root, review, host="manual")
+
+
+def test_accepted_parallel_window_requires_matching_submission(task_env):
+    """BUG-0039：已验收卡只隔离交叠窗口内实际提交的未变文件。"""
+    root, contract = task_env["root"], task_env["contract"]
+    for path in ("src/**", "docs/**"):
+        create_task(root, path, risk="low", allowed_paths=[path], acceptance=_acceptance())
+    main, docs = "R1-P1-T001", "R1-P1-T002"
+    start_task(root, main)
+    start_task(root, docs)
+    (root / "docs").mkdir()
+    guide = root / "docs/guide.md"
+    guide.write_text("提交内容\n", encoding="utf-8")
+    docs_bundle = _write_worker_files(contract, docs)
+    submit_task(root, docs)
+    accept_task(root, docs)
+    main_bundle = _write_worker_files(contract, main)
+    path = docs_bundle / "TASK.yaml"
+    original = path.read_bytes()
+    for times in (
+        {"started_at": None}, {"submitted_at": None},
+        {"started_at": "2025-01-01T00:00:00+00:00", "submitted_at": "2025-01-02T00:00:00+00:00"},
+    ):
+        data = yaml.safe_load(original)
+        data.update(times)
+        path.write_text(yaml.safe_dump(data), encoding="utf-8")
+        with pytest.raises(TaskError, match="outside allowed_paths"):
+            submit_task(root, main)
+    path.write_bytes(original)
+    hashes = docs_bundle / "evidence/submitted-files.json"
+    saved = hashes.read_bytes()
+    hashes.unlink()
+    with pytest.raises(TaskError, match="outside allowed_paths"):
+        submit_task(root, main)
+    hashes.write_bytes(saved)
+    guide.write_text("验收后篡改\n", encoding="utf-8")
+    with pytest.raises(TaskError, match="outside allowed_paths"):
+        submit_task(root, main)
+    guide.write_text("提交内容\n", encoding="utf-8")
+    other = root / "docs/not-delivered.md"
+    other.write_text("验收后新增内容", encoding="utf-8")
+    with pytest.raises(TaskError, match="outside allowed_paths"):
+        submit_task(root, main)
+    other.unlink()
+    assert submit_task(root, main)["status"] == "submitted"
+    ownership = json.loads((main_bundle / "evidence/ownership.json").read_text(encoding="utf-8"))
+    assert ownership["isolated_from"] == {"docs/guide.md": docs}
+
+
+def test_accepted_parallel_legacy_patch_requires_exact_file(task_env):
+    """BUG-0039：旧交接同时核验精确 ownership 和完整 Git diff。"""
+    from meta_flow.task import _accepted_file_matches
+
+    root, contract = task_env["root"], task_env["contract"]
+    task_id = "R1-P1-T019"
+    evidence = _write_manual_parallel_task(
+        contract, task_id, status="accepted", allowed_paths=["docs/**"]
+    ) / "evidence"
+    evidence.mkdir()
+    file = root / "guide.md"
+    file.write_text("base\n", encoding="utf-8")
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", str(root), *args], text=True, capture_output=True, check=True
+        ).stdout
+
+    git("init")
+    git("add", "guide.md")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "fixture")
+    file.write_text("changed\n", encoding="utf-8")
+    (evidence / "diff.patch").write_text(git("diff", "--binary"), encoding="utf-8")
+    assert not _accepted_file_matches(contract, task_id, root, file.name)
+    (evidence / "ownership.json").write_text(
+        json.dumps({"task": task_id, "owned": [file.name]}), encoding="utf-8"
+    )
+    assert _accepted_file_matches(contract, task_id, root, file.name)
+    file.write_text("changed\nadditional edit\n", encoding="utf-8")
+    assert not _accepted_file_matches(contract, task_id, root, file.name)
+
+
+def test_parallel_review_ready_checks_implementation_window(task_env):
+    """BUG-0039：S2 待评审时只按已提交 S1 的内容和窗口归属。"""
+    root, contract = task_env["root"], task_env["contract"]
+    for path in ("src/**", "docs/**"):
+        create_task(root, path, risk="low", allowed_paths=[path], acceptance=_acceptance())
+    main, docs = "R1-P1-T001", "R1-P1-T002"
+    start_task(root, main)
+    start_task(root, docs)
+    (root / "docs").mkdir()
+    guide = root / "docs/guide.md"
+    guide.write_text("S1", encoding="utf-8")
+    bundle = _write_worker_files(contract, docs)
+    data = submit_task(root, docs)
+    data["status"] = "in_progress"
+    data["pipeline"] = {
+        "current_stage": "S2",
+        "stages": [
+            {"id": "S1", "kind": "implement", "status": "passed",
+             "started_at": data["started_at"], "submitted_at": data["submitted_at"]},
+            {"id": "S2", "kind": "review", "status": "ready"},
+        ],
+    }
+    (bundle / "TASK.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
+    _write_worker_files(contract, main)
+    guide.write_text("after S1", encoding="utf-8")
+    with pytest.raises(TaskError, match="outside allowed_paths"):
+        submit_task(root, main)
+    guide.write_text("S1", encoding="utf-8")
+    assert submit_task(root, main)["status"] == "submitted"
