@@ -54,6 +54,7 @@ EVIDENCE_INTERNAL_FILES = frozenset(
         "worktree-start.json",
         "worktree-start-meta.json",
         "ownership.json",
+        "submitted-files.json",
         "heartbeat.json",
         "blocked.json",
         "watch-report.json",

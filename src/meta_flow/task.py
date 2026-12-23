@@ -8093,18 +8093,7 @@ def _entry_index(
 # 完整流程文件与 payload 留在任务 bundle；碎片化只 warning 不阻断。
 _DOT = chr(46)
 _SEP = chr(47)
-_EVIDENCE_SYSTEM_FILES = frozenset(
-    {
-        "diff" + _DOT + "patch",
-        "worktree-start" + _DOT + "json",
-        "worktree-start-meta" + _DOT + "json",
-        "ownership" + _DOT + "json",
-        "heartbeat" + _DOT + "json",
-        "blocked" + _DOT + "json",
-        "watch-report" + _DOT + "json",
-        "stuck-report" + _DOT + "md",
-    }
-)
+_EVIDENCE_SYSTEM_FILES = process_doctor.EVIDENCE_INTERNAL_FILES
 _EVIDENCE_INDEX_LIMIT = 30
 _EVIDENCE_FRAGMENT_FILES = 20
 _EVIDENCE_FRAGMENT_AVG_BYTES = 2048

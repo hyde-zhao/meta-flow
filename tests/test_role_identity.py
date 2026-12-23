@@ -91,8 +91,9 @@ def test_project_identity_consistent_across_roles(env, monkeypatch, capsys):
     assert data["delivery"] == "frontend"
 
 
-def test_cross_project_fail_closed(env, monkeypatch, capsys, tmp_path):
-    """N1：anchor project_id=A，cwd project_id=B → rc=3 project mismatch。"""
+@pytest.mark.parametrize("foreign_root", [False, True], ids=["project-id", "role-root"])
+def test_cross_project_fail_closed(env, monkeypatch, capsys, tmp_path, foreign_root):
+    """N1：跨项目锚点由角色根或项目身份检查拒绝，返回 rc=3。"""
     root = env["root"]
     other, _other_contract = _new_workspace(tmp_path, monkeypatch, "Other")
     sid = "s-cross-project"
@@ -102,7 +103,7 @@ def test_cross_project_fail_closed(env, monkeypatch, capsys, tmp_path):
         sid,
         "schema: 3\n"
         "role: manager\n"
-        f"root: {root}\n"
+        f"root: {root if foreign_root else other}\n"
         f"cwd: {other}\n"
         f"workspace_root: {other}\n"
         "source: session-start\n"
@@ -113,7 +114,10 @@ def test_cross_project_fail_closed(env, monkeypatch, capsys, tmp_path):
     )
     code, _data, captured = _role_json(monkeypatch, capsys, other)
     assert code == 3, captured
-    assert "project mismatch" in captured.err, captured.err
+    if foreign_root:
+        assert f"角色根 {root} 与工作区 {other} 不一致" in captured.err, captured.err
+    else:
+        assert "project mismatch" in captured.err, captured.err
 
 
 def test_nested_env_session_denied(env, monkeypatch, capsys, tmp_path):
@@ -138,7 +142,7 @@ def test_nested_env_session_denied(env, monkeypatch, capsys, tmp_path):
     )
     code, _data, captured = _role_json(monkeypatch, capsys, other)
     assert code == 3, captured
-    assert "project mismatch" in captured.err, captured.err
+    assert f"workspace_root={env['root']} 与工作区 {other} 不一致" in captured.err, captured.err
 
 
 def test_anchor_written_with_identity_fields(env):

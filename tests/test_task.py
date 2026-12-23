@@ -3110,6 +3110,7 @@ def test_verify_task_evidence_base_is_bundle(task_env):
 
 def test_submit_records_evidence_summary_and_raw_warning(task_env):
     """0143：submit 记录摘要+tree digest，原始日志超阈值只 warning 不阻断。"""
+    from meta_flow.doctor import _evidence_payload_files
     from meta_flow.task import _evidence_index_lines
 
     root, contract = task_env["root"], task_env["contract"]
@@ -3130,6 +3131,9 @@ def test_submit_records_evidence_summary_and_raw_warning(task_env):
 
     result = submit_task(root, task_id)
     assert result["status"] == "submitted"
+    assert (bundle / "evidence" / "submitted-files.json").is_file()
+    payload, _ = _evidence_payload_files(bundle)
+    assert {path.name for path in payload} == {"run.log", "A1-summary.md"}
     summary = result["evidence_summary"]
     assert summary["files"] == 2
     assert summary["raw_files"] == 1

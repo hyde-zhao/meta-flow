@@ -694,17 +694,20 @@ def test_pipeline_stage_identity_binding_m2(env, monkeypatch):
             "tool_input": {"file_path": str(path)},
         }
 
-    # 实现者会话不能写评审文件（guard 阶段会话绑定）
+    # 评审阶段租约属于评审者，guard 在筛选活动任务时即排除实现者。
+    review_write = payload("Write", bundle / "review.md")
     _impersonate(monkeypatch, "sess-impl", "worker-impl")
-    decision = guard.pretool_decision(payload("Write", bundle / "review.md"))
+    decision = guard.pretool_decision(review_write)
     assert decision is not None
-    reason = decision["hookSpecificOutput"]["permissionDecisionReason"]
-    assert "评审阶段" in reason and "session" in reason
+    output = decision["hookSpecificOutput"]
+    assert output["permissionDecision"] == "deny"
+    assert "worker 只能写自己 in_progress 或 blocked 上报任务的 bundle" in output["permissionDecisionReason"]
     # 实现者会话不能代提交评审阶段
     with pytest.raises(TaskError, match="由会话|不得 submit"):
         submit_task(root, task_id)
 
     _impersonate(monkeypatch, "sess-review", "worker-review")
+    assert guard.pretool_decision(review_write) is None
     _write_review_files(contract, task_id, "PASS")
     submit_task(root, task_id)
 
