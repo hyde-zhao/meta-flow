@@ -1,6 +1,7 @@
-"""Check the reporting guidance and the three published examples without a contract."""
+"""Check reporting guidance and examples without relying on a host workspace."""
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -41,19 +42,43 @@ def check_fields(text, prefix):
     return dict(rows)
 
 
+def show_skill(tmp_path, name):
+    # Prefer the CLI installed alongside pytest over a global installation.
+    local_cli = Path(sys.executable).with_name("mf")
+    cli = str(local_cli) if local_cli.is_file() else "mf"
+    home = tmp_path / "home"
+    home.mkdir()
+    # Let the CLI discover its role locally, independent of the caller's session.
+    env = {"HOME": str(home), "PATH": os.environ["PATH"]}
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    subprocess.run([cli, "install", "claude"], cwd=workspace, env=env, check=True)
+    subprocess.run(
+        [cli, "workspace", "init", "--name", "demo"],
+        cwd=workspace, env=env, check=True,
+    )
+    project = workspace / "demo"
+    project.mkdir()
+    subprocess.run([cli, "install", "worker"], cwd=project, env=env, check=True)
+
+    # Resolve the queried skill back to this checkout, even in a fresh clone.
+    skills = project / "templates/skills"
+    skills.mkdir(parents=True)
+    filename = f"{name}.md"
+    (skills / filename).symlink_to(ROOT / "templates/skills" / filename)
+    result = subprocess.run(
+        [cli, "skill", "show", name, "--project-dir", str(project), "--json"],
+        cwd=project, env=env, text=True, stdout=subprocess.PIPE, check=True,
+    )
+    return json.loads(result.stdout)
+
+
 @pytest.mark.parametrize("name", ["manager", "work-package-plan", "handoff"])
-def test_reporting_instructions(name):
+def test_reporting_instructions(name, tmp_path):
     if name == "manager":
         body = (ROOT / "agents/manager.md").read_text(encoding="utf-8")
     else:
-        # Prefer the CLI installed alongside pytest over a global installation.
-        local_cli = Path(sys.executable).with_name("mf")
-        cli = str(local_cli) if local_cli.is_file() else "mf"
-        result = subprocess.run(
-            [cli, "skill", "show", name, "--project-dir", str(ROOT), "--json"],
-            cwd=ROOT, text=True, capture_output=True, check=True,
-        )
-        skill = json.loads(result.stdout)
+        skill = show_skill(tmp_path, name)
         assert Path(skill["path"]).resolve() == ROOT / "templates/skills" / f"{name}.md"
         assert "manager" in skill["meta"]["roles"]
         body = skill["body"]
