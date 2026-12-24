@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 
-
 ROOT = Path(__file__).resolve().parents[1]
 TITLE = "一页进展与决策"
 FIELDS = ("长期目标", "本轮成果", "差距", "下一步与责任人", "待用户决定")
