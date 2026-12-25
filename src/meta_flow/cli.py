@@ -219,6 +219,11 @@ def _worker_task_scope(args: argparse.Namespace) -> tuple[str, Path | None, str 
 
 
 def _enforce_role(args: argparse.Namespace) -> None:
+    if getattr(args, "_r5_entry", False):
+        # R5 entry resolves its own read-only SessionStart trusted binding and
+        # enforces per-command roles; legacy directory/env role gates do not
+        # preempt it (and cannot grant it any authority).
+        return
     command = str(getattr(args, "command", ""))
     action = str(getattr(args, "action", "") or "")
     role, _ = _effective_role(args)
@@ -5901,6 +5906,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     hook_session.set_defaults(func=_cmd_hook_session_start)
 
+    # T026/CHG-0045：在全部旧命令注册后统一接入 R5 命令与可选并行组。
+    from . import cli_r5
+
+    cli_r5.register(sub)
+
     return parser
 
 
@@ -5909,9 +5919,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         _enforce_role(args)
-        role, _ = _effective_role(args)
+        r5_entry = bool(getattr(args, "_r5_entry", False))
+        role: str | None = None
         old_role = os.environ.get("MF_ROLE")
         old_actor = os.environ.get("MF_ACTOR")
+        if not r5_entry:
+            role, _ = _effective_role(args)
         if role in ROLE_VALUES:
             os.environ["MF_ROLE"] = role
             os.environ.setdefault("MF_ACTOR", role)

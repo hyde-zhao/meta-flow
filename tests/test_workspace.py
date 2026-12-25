@@ -329,7 +329,13 @@ def test_workspace_attach_conflicts_and_invalid_contract(tmp_path, monkeypatch):
 
 def test_workspace_link_refreshes_install_digest(ws):
     root = ws["root"]
-    manifest_path = root / ".meta-flow" / "install.yaml"
+    # workspace_init 后的 canonical 安装记录把 legacy manifest 存在
+    # install-state.yaml（load_install_manifest 优先读取它）；刷新目标以
+    # 实际权威记录为准，避免测试写入不被读取的 schema3 install.yaml。
+    state_path = root / ".meta-flow" / "install-state.yaml"
+    manifest_path = (
+        state_path if state_path.is_file() else root / ".meta-flow" / "install.yaml"
+    )
     data = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
     claude = next(item for item in data["files"] if item["path"] == "CLAUDE.md")
     claude["digest"] = "sha256:stale"

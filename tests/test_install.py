@@ -322,10 +322,13 @@ def _git_status(path):
     ).stdout
 
 
-def test_upgrade_force_preserves_contract_and_refreshes_mirror(mf_env):
+def test_upgrade_force_preserves_contract_and_refreshes_mirror(mf_env, monkeypatch):
     """BUG-0015：upgrade --force 只更新安装镜像，不覆盖 contract 自定义内容。"""
     from meta_flow.workspace import workspace_init
 
+    isolated_home = mf_env["tmp"] / "home"
+    isolated_home.mkdir()
+    monkeypatch.setenv("HOME", str(isolated_home))
     home = mf_env["home"]
     project = mf_env["project"]
     install_root(project)
@@ -346,14 +349,53 @@ def test_upgrade_force_preserves_contract_and_refreshes_mirror(mf_env):
     upgrade_project(project)
     _git_commit_all(contract)
 
-    # 模拟全局模板更新（bootstrap --force 的等价效果）；当前受管位置是 agents/
+    mirror = project / ".claude" / "agents" / "manager.md"
+    backup = mirror.with_suffix(mirror.suffix + ".bak")
+    next_backup = mirror.with_suffix(mirror.suffix + ".bak.1")
+    sidecar = mirror.with_suffix(mirror.suffix + ".new")
+
+    # T037：新装与常规同步不产生多余的 .bak/.new；原失败用例误以为 .bak 已存在。
+    assert not backup.exists()
+    assert not next_backup.exists()
+    assert not sidecar.exists()
+
+    # 模拟旧版/定制 manager 镜像（全局 agent 模板不再是 R5 规则源）。
     global_agent = home / "agents" / "manager.md"
     global_agent.parent.mkdir(parents=True, exist_ok=True)
     global_agent.write_text("# 全局 agent 模板更新\n", encoding="utf-8")
-    mirror = project / ".claude" / "agents" / "manager.md"
+    mirror.write_text("# 旧版 manager 镜像\n", encoding="utf-8")
     old_mirror = mirror.read_text(encoding="utf-8")
 
+    # 明确预设冲突副本：既有 .bak 不得被覆盖。
+    existing_backup = "# 既有备份，不得覆盖\n"
+    backup.write_text(existing_backup, encoding="utf-8")
+
+    # 升级拒绝（未授权 --force）：不改原镜像、既有备份与契约。
+    with pytest.raises(InstallError):
+        upgrade_project(project)
+    assert mirror.read_text(encoding="utf-8") == old_mirror
+    assert backup.read_text(encoding="utf-8") == existing_backup
+    assert not next_backup.exists()
+    assert not sidecar.exists()
+    assert global_agent.read_text(encoding="utf-8") == "# 全局 agent 模板更新\n"
+    assert (contract / "standards" / "CONTEXT.md").read_text(encoding="utf-8") == custom_standard
+    assert (contract / "policies" / "CONTEXT-POLICY.yaml").read_text(encoding="utf-8") == custom_policy
+    assert (contract / "improvements" / "README.md").read_text(encoding="utf-8") == custom_improvements
+    assert custom_plan_path.read_text(encoding="utf-8") == custom_phase_plan
+    assert _git_status(contract) == ""
+
+    # 授权执行（--force）：既有 .bak 保留，新备份写到下一空闲后缀 .bak.1。
     result = upgrade_project(project, force=True)
+
+    # 安装镜像更新为 HostAdapter 同源规则，并保留旧文件备份。
+    from meta_flow.host_adapter import ROLE_RULES
+
+    mirrored = mirror.read_text(encoding="utf-8")
+    assert ROLE_RULES["manager"]["G"] in mirrored
+    assert ROLE_RULES["manager"]["M4"] in mirrored
+    assert backup.read_text(encoding="utf-8") == existing_backup
+    assert next_backup.read_text(encoding="utf-8") == old_mirror
+    assert not mirror.with_suffix(mirror.suffix + ".bak.2").exists()
 
     # contract 自定义内容保持不变，且 git status 无非预期改动
     assert (contract / "standards" / "CONTEXT.md").read_text(encoding="utf-8") == custom_standard
@@ -362,14 +404,28 @@ def test_upgrade_force_preserves_contract_and_refreshes_mirror(mf_env):
     assert custom_plan_path.read_text(encoding="utf-8") == custom_phase_plan
     assert _git_status(contract) == ""
 
-    # 安装镜像仍然更新，并保留旧文件备份
-    assert mirror.read_text(encoding="utf-8") == "# 全局 agent 模板更新\n"
-    backup = mirror.with_suffix(mirror.suffix + ".bak")
-    assert backup.read_text(encoding="utf-8") == old_mirror
-
     # 升级结果显式声明 contract 同步未使用 force
     assert result["contract"] is not None
     assert result["contract"]["force"] is False
+
+    # 无预存备份时：首次强制升级把原镜像写入 .bak（不丢旧内容），不生成 .bak.1。
+    project_without_backup = mf_env["tmp"] / "project-without-preexisting-backup"
+    project_without_backup.mkdir()
+    install_root(project_without_backup)
+    workspace_init(project_without_backup, "NoBackup")
+    mirror_without_backup = project_without_backup / ".claude" / "agents" / "manager.md"
+    first_backup = mirror_without_backup.with_suffix(mirror_without_backup.suffix + ".bak")
+    assert not first_backup.exists()
+    first_custom = "# 首次定制 manager 镜像\n"
+    mirror_without_backup.write_text(first_custom, encoding="utf-8")
+
+    upgrade_project(project_without_backup, force=True)
+
+    assert first_backup.read_text(encoding="utf-8") == first_custom
+    assert not mirror_without_backup.with_suffix(
+        mirror_without_backup.suffix + ".bak.1"
+    ).exists()
+    assert ROLE_RULES["manager"]["G"] in mirror_without_backup.read_text(encoding="utf-8")
 
 
 def test_install_uses_current_agent_template_over_legacy_location(mf_env):

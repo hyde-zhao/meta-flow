@@ -36,6 +36,35 @@ def global_home() -> Path:
     return (Path.home() / ".meta-flow").resolve()
 
 
+# 随包分发的 JSON schema 资源；缺任一必需项必须失败而不是静默跳过。
+REQUIRED_SCHEMAS = ("review-verdict.json",)
+
+
+def schema_files() -> dict[str, str]:
+    """读取随包分发的 schema 资源；源码树回退 ``templates/schemas``。
+
+    与 ``templates.standards_files`` 一致：构建时把 ``templates/schemas``
+    映射到包内的 ``meta_flow/_schemas``。安装在 wheel 中时只认可包内副本；
+    缺必需 schema 时抛出 :class:`GlobalStoreError`，避免 bootstrap 静默跳过。
+    """
+    package = Path(__file__).resolve().parent
+    directory = package / "_schemas"
+    if not directory.is_dir() and package.parent.name == "src":
+        directory = package.parents[1] / "templates" / "schemas"
+    files: dict[str, str] = {}
+    if directory.is_dir():
+        files = {
+            path.name: path.read_text(encoding="utf-8")
+            for path in sorted(directory.glob("*.json"))
+        }
+    if missing := set(REQUIRED_SCHEMAS) - files.keys():
+        raise GlobalStoreError(
+            f"安装缺少 schema 资源 {sorted(missing)}（查找目录: {directory}）；"
+            "请重新安装 meta-flow"
+        )
+    return files
+
+
 def manifest_path() -> Path:
     return global_home() / "manifest.yaml"
 
@@ -357,16 +386,15 @@ def bootstrap(
             str(tree.get("kind")): tree for tree in trees
         }
 
-    # 自动评审 verdict schema（T6-M5）：源码安装从 templates/schemas 复制。
-    repo_schemas = Path(__file__).resolve().parents[2] / "templates" / "schemas"
-    if repo_schemas.is_dir():
-        for path in sorted(repo_schemas.glob("*.json")):
-            _write_if_changed(
-                home / "schemas" / path.name,
-                path.read_text(encoding="utf-8"),
-                force,
-                dry_run=dry_run,
-            )
+    # 自动评审 verdict schema（T6-M5）：由随包分发的 _schemas 复制；源码树回退
+    # templates/schemas。缺资源时 schema_files() 抛出 GlobalStoreError，禁止静默跳过。
+    for name, content in schema_files().items():
+        _write_if_changed(
+            home / "schemas" / name,
+            content,
+            force,
+            dry_run=dry_run,
+        )
 
     for name, content in {
         "README.project.md": templates.PROJECT_README,

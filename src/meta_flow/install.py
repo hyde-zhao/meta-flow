@@ -15,7 +15,7 @@ from typing import Any
 
 import yaml
 
-from . import __version__, global_store, identity, templates
+from . import __version__, global_store, identity, install_r5, templates
 from .guard import HOOK_COMMAND, HOOK_MATCHER
 
 INSTALL_SCHEMA = 1
@@ -371,6 +371,77 @@ def _install_file(
     }
 
 
+def _install_reviewer_agent(
+    project: Path,
+    relative: Path,
+    content: str,
+    *,
+    dry_run: bool = False,
+    recorded_digest: str | None = None,
+) -> dict[str, Any]:
+    """Install reviewer agent template while preserving custom reviewer in place.
+
+    A customized reviewer (bytes differ from both the recorded template digest
+    and the legacy/current reviewer template) is protected: even ``--force``
+    leaves it at its original path without replacing it or relying on a backup.
+    """
+    target = project / relative
+    if not target.exists():
+        if dry_run:
+            return {
+                "path": str(relative),
+                "action": "create",
+                "template_status": "create",
+            }
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        return {
+            "path": str(relative),
+            "digest": _digest_text(content),
+            "action": "create",
+            "template_status": "create",
+        }
+    current = target.read_text(encoding="utf-8")
+    if current == content:
+        return {
+            "path": str(relative),
+            "digest": _digest_text(current),
+            "action": "unchanged",
+            "template_status": "identical",
+        }
+    unmodified = (
+        current.rstrip("\n") == templates.AGENT_REVIEWER.rstrip("\n")
+    )
+    if not unmodified:
+        return {
+            "path": str(relative),
+            "digest": _digest_text(current),
+            "action": "kept-customized",
+            "template_status": "customized",
+            "policy": "protected",
+        }
+    if dry_run:
+        return {
+            "path": str(relative),
+            "digest": _digest_text(content),
+            "action": "update",
+            "template_status": "template_newer",
+        }
+    backup = install_r5._backup_existing(
+        project, str(relative), current.encode("utf-8")
+    )
+    target.write_text(content, encoding="utf-8")
+    info: dict[str, Any] = {
+        "path": str(relative),
+        "digest": _digest_text(content),
+        "action": "update",
+        "template_status": "template_newer",
+    }
+    if backup:
+        info["backup"] = backup
+    return info
+
+
 def _ensure_hook(data: dict[str, Any]) -> None:
     hooks = data.setdefault("hooks", {})
     if not isinstance(hooks, dict):
@@ -672,7 +743,8 @@ def _restore_settings(project: Path, info: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _write_manifest(project: Path, data: dict[str, Any]) -> Path:
+def _write_canonical_unsafe(project: Path, data: dict[str, Any]) -> Path:
+    """Legacy fallback manifest write (non-canonical installs)."""
     path = project / INSTALL_REL
     path.parent.mkdir(parents=True, exist_ok=True)
     data["updated_at"] = _now()
@@ -681,6 +753,12 @@ def _write_manifest(project: Path, data: dict[str, Any]) -> Path:
         encoding="utf-8",
     )
     return path
+
+
+def _write_manifest(project: Path, data: dict[str, Any]) -> Path:
+    if data.get(install_r5.LEGACY_STATE_MARKER):
+        return install_r5.write_legacy_state(project, data)
+    return _write_canonical_unsafe(project, data)
 
 
 def _gitignore_block() -> str:
@@ -740,7 +818,11 @@ def remove_gitignore(project: Path) -> dict[str, Any]:
 
 
 def load_install_manifest(project: Path) -> dict[str, Any]:
-    path = project / INSTALL_REL
+    base = Path(project).expanduser().resolve()
+    state = install_r5.load_legacy_state(base)
+    if state is not None:
+        return state
+    path = base / INSTALL_REL
     if not path.is_file():
         raise InstallError(f"缺少安装记录: {path}")
     try:
@@ -759,8 +841,13 @@ def refresh_install_files(project: str | Path) -> dict[str, Any]:
     顺带把用户改过的其他安装文件判为未修改；这里只同步 CLAUDE.md。
     """
     base = Path(project).expanduser().resolve()
+    state_path = base / install_r5.LEGACY_STATE_REL
     path = base / INSTALL_REL
-    if not path.is_file():
+    if state_path.is_file():
+        target_manifest = state_path
+    elif path.is_file():
+        target_manifest = path
+    else:
         return {"updated": [], "files": 0}
     data = load_install_manifest(base)
     files = [item for item in data.get("files") or [] if isinstance(item, dict)]
@@ -783,8 +870,183 @@ def refresh_install_files(project: str | Path) -> dict[str, Any]:
             break
     if updated:
         data["files"] = files
-        _write_manifest(base, data)
+        if target_manifest == state_path:
+            install_r5.write_legacy_state(base, data)
+        else:
+            _write_canonical_unsafe(base, data)
     return {"updated": updated, "files": len(files)}
+
+
+def _init_install_dir(root: Path) -> Path | None:
+    if (root / INSTALL_REL).is_file():
+        return root
+    maintainer_dir = root / ".meta-flow" / "maintainer"
+    if (maintainer_dir / INSTALL_REL).is_file():
+        return maintainer_dir
+    return None
+
+
+def canonicalize_install_after_init(
+    root: str | Path, *, force: bool = False, dry_run: bool = False
+) -> dict[str, Any]:
+    """Write canonical R5 artifacts once workspace identity is confirmed.
+
+    T033 A1 / T030 F1: the two-step ``mf install claude`` -> ``mf workspace
+    init`` flow (and ``attach``) must switch the pending legacy install image
+    to the HostAdapter same-source rules immediately, without requiring a
+    second ``mf upgrade``.  Existing user sections/import lines are preserved
+    and pre-existing ``.bak``/``.new`` sidecars are never clobbered.
+    """
+    base = Path(root).expanduser().resolve()
+    install_dir = _init_install_dir(base)
+    if install_dir is None:
+        return {"canonical": False, "reason": "install_record_missing"}
+    manifest = load_install_manifest(install_dir)
+    role = str(manifest.get("role") or "")
+    project_id, project_kind = install_r5.manifest_identity(manifest)
+    if role not in install_r5.ROLE_IDS or not install_r5.canonical_ready(
+        project_id, project_kind
+    ):
+        return {
+            "canonical": False,
+            "reason": "identity_not_ready",
+            "role": role,
+            "project_id": project_id,
+            "project_kind": project_kind,
+        }
+    host = _upgrade_host_for(install_dir, manifest)
+    artifact = install_r5.render_artifact(role, host, project_id, project_kind)
+    recorded_files = {
+        str(item.get("path")): item.get("digest")
+        for item in manifest.get("files") or []
+        if isinstance(item, dict) and item.get("path") and item.get("digest")
+    }
+    was_pending = bool(manifest.get("pending_identity"))
+    temp_digests: dict[str, str] = {}
+    for rel, recorded_digest in recorded_files.items():
+        current_path = install_dir / rel
+        if current_path.is_file() and _digest_file(current_path) == recorded_digest:
+            temp_digests[rel] = recorded_digest
+    settings_record = manifest.get("settings")
+    if isinstance(settings_record, dict) and settings_record.get("created"):
+        settings_path = install_dir / ".claude/settings.json"
+        if settings_path.is_file():
+            temp_digests[".claude/settings.json"] = _digest_file(settings_path)
+    manifest_path = install_dir / str(install_r5.MANIFEST_REL)
+    pre_manifest_digest = (
+        _digest_file(manifest_path) if manifest_path.is_file() else None
+    )
+    pre_existing_sidecars: set[str] = set()
+    for item in artifact.files:
+        if (install_dir / (item.path + ".new")).exists():
+            pre_existing_sidecars.add(item.path + ".new")
+    if (install_dir / ".claude/settings.json.new").exists():
+        pre_existing_sidecars.add(".claude/settings.json.new")
+    baseline = install_r5.install_baseline_for(
+        artifact, host, project_kind, project_id, manifest, root=install_dir
+    )
+    result = install_r5.install_artifact_files(
+        install_dir,
+        artifact,
+        force=force,
+        dry_run=dry_run,
+        recorded_digests=recorded_files,
+        legacy_baseline=baseline,
+    )
+    if was_pending and not dry_run:
+        for rel, entry in result["by_path"].items():
+            backup_rel = entry.get("backup")
+            expected_digest = temp_digests.get(rel)
+            if rel == str(install_r5.MANIFEST_REL) and expected_digest is None:
+                expected_digest = pre_manifest_digest
+            if backup_rel and expected_digest:
+                backup_path = install_dir / str(backup_rel)
+                try:
+                    if (
+                        backup_path.is_file()
+                        and _digest_file(backup_path) == expected_digest
+                    ):
+                        backup_path.unlink()
+                        entry.pop("backup", None)
+                except OSError:
+                    pass
+            sidecar_rel = entry.get("sidecar")
+            if (
+                sidecar_rel
+                and sidecar_rel not in pre_existing_sidecars
+                and (
+                    rel in temp_digests
+                    or rel in {str(install_r5.MANIFEST_REL), ".claude/settings.json"}
+                )
+            ):
+                sidecar_path = install_dir / str(sidecar_rel)
+                try:
+                    if sidecar_path.is_file():
+                        sidecar_path.unlink()
+                        entry.pop("sidecar", None)
+                except OSError:
+                    pass
+    if result["conflicts"] and not dry_run:
+        raise InstallError(
+            "安装冲突（未覆盖定制文件，使用 --force 确认）: "
+            + ", ".join(result["conflicts"])
+        )
+    if dry_run:
+        return {
+            "canonical": True,
+            "dry_run": True,
+            "conflicts": list(result["conflicts"]),
+            "files": result["files"],
+        }
+    files = [item for item in manifest.get("files") or [] if isinstance(item, dict)]
+    known = {str(item.get("path")): item for item in files}
+    for item in result["files"]:
+        rel = str(item.get("path") or "")
+        if not rel or rel == str(SETTINGS_REL):
+            continue
+        path = install_dir / rel
+        if not path.is_file():
+            continue
+        digest = item.get("digest") or _digest_file(path)
+        action = str(item.get("action") or "unchanged")
+        entry = known.get(rel)
+        if entry is None:
+            entry = {"path": rel, "digest": digest, "action": action}
+            files.append(entry)
+            known[rel] = entry
+        else:
+            entry["digest"] = digest
+            if action in {"create", "update"}:
+                entry["action"] = action
+    for entry in files:
+        path = install_dir / str(entry.get("path") or "")
+        if path.is_file():
+            entry["digest"] = _digest_file(path)
+    manifest["files"] = files
+    settings_info = dict(result.get("settings") or {})
+    for key in ("content", "template_status", "action", "kind", "policy"):
+        settings_info.pop(key, None)
+    if settings_info:
+        manifest["settings"] = settings_info
+    manifest.pop("pending_identity", None)
+    manifest["project_id"] = project_id
+    manifest["project_kind"] = project_kind
+    manifest["role"] = role
+    manifest["r5_canonical"] = True
+    manifest["host"] = getattr(artifact, "host", host) or host
+    manifest["rule_version"] = install_r5.CURRENT_RULE_VERSION
+    manifest["artifact_digest"] = getattr(artifact, "artifact_digest", None)
+    manifest["install_scope"] = identity.ROLE_SCOPES.get(role) or manifest.get(
+        "install_scope"
+    )
+    manifest["updated_at"] = _now()
+    _write_manifest(install_dir, manifest)
+    return {
+        "canonical": True,
+        "files": len(files),
+        "updated": list(result.get("updated") or []),
+        "install_dir": str(install_dir),
+    }
 
 
 def _delivery_baseline(contract_dir: str | Path | None) -> tuple[str, str]:
@@ -1029,6 +1291,78 @@ def install_root(
     else:
         ws, cd = project, None
 
+    # R5-P3-T025 R1：--init-contract 新装先初始化 workspace/contract 身份，再按
+    # 真实身份渲染同源规则。workspace_init 需要既有 manager 安装记录，故先写
+    # 临时 legacy 记录与根 CLAUDE.md/README（保持旧 contract 复制语义），随后
+    # canonical 产物覆盖临时安装镜像；临时步骤产生的 digest 供同次安装判定。
+    init_contract_result: dict[str, Any] | None = None
+    pre_recorded_digests: dict[str, str] = {}
+    pre_backup_digests: dict[str, str] = {}
+    pre_readme_created = False
+    if init_contract and not is_standalone:
+        manager_body = _workspace_claude_import(project) or _global_template(
+            "CLAUDE.manager.md", templates.MANAGER_CLAUDE
+        )
+        claude_path = project / CLAUDE_REL
+        current_claude = (
+            claude_path.read_text(encoding="utf-8") if claude_path.exists() else ""
+        )
+        claude_path.write_text(
+            _replace_managed_block(current_claude, "manager", manager_body),
+            encoding="utf-8",
+        )
+        readme_path = project / README_REL
+        if not readme_path.exists():
+            readme_path.write_text(
+                _global_template("README.project.md", templates.PROJECT_README).replace(
+                    "<项目名>", project.name
+                ),
+                encoding="utf-8",
+            )
+            pre_readme_created = True
+        _write_manifest(
+            project,
+            {
+                "schema": INSTALL_SCHEMA,
+                "role": "manager",
+                "project_id": identity.PENDING,
+                "project_kind": identity.PENDING,
+                "install_scope": identity.ROLE_SCOPES.get("manager"),
+                "project_dir": str(project),
+                "workspace_root": str(project),
+                "contract_dir": None,
+                "agents": agents,
+                "tool_version": __version__,
+                "template_version": global_store.load_manifest().get("template_version"),
+                "installed_at": _now(),
+                "files": [
+                    {"path": str(CLAUDE_REL), "digest": _digest_file(claude_path)}
+                ],
+                "claude": {"path": str(CLAUDE_REL), "managed_role": "manager"},
+                "settings": {},
+                "readme": {"path": str(README_REL), "created": pre_readme_created},
+            },
+        )
+        from .workspace import workspace_init
+
+        init_contract_result = workspace_init(
+            project,
+            project.name,
+            link_mode=link_mode,
+            force=force,
+            canonicalize=False,
+        )
+        ws, cd = project, Path(init_contract_result["contract_dir"])
+        pre_recorded_digests = {
+            str(item.get("path")): str(item.get("digest"))
+            for item in (load_install_manifest(project).get("files") or [])
+            if isinstance(item, dict) and item.get("path") and item.get("digest")
+        }
+        pre_backup_digests = {
+            str(CLAUDE_REL): pre_recorded_digests.get(str(CLAUDE_REL), ""),
+            str(install_r5.MANIFEST_REL): _digest_file(project / INSTALL_REL),
+        }
+
     identity_fields = _install_identity_fields(
         role="maintainer" if is_standalone else "manager",
         workspace_root=ws,
@@ -1050,46 +1384,178 @@ def install_root(
                 "mf upgrade 后回填 project_id/project_kind（ROLE-R07）"
             )
 
-    files: list[dict[str, Any]] = []
-    for name in agents:
-        if name == "maintainer" and is_standalone and maintainer_agent_content is not None:
-            content = maintainer_agent_content
-        else:
-            content = _global_template(
-                f"agents/{name}.md", getattr(templates, f"AGENT_{name.upper()}")
-            )
-        files.append(_install_file(project, Path(".claude/agents") / f"{name}.md", content, force))
-
-    if is_standalone:
-        assert maintainer_claude_body is not None
-        manager_body = maintainer_claude_body
-    else:
-        manager_body = _workspace_claude_import(project) or _global_template(
-            "CLAUDE.manager.md", templates.MANAGER_CLAUDE
+    primary_role = "maintainer" if is_standalone else "manager"
+    canonical = install_r5.canonical_ready(
+        identity_fields["project_id"], identity_fields["project_kind"]
+    ) and primary_role in install_r5.ROLE_IDS
+    canonical_result: dict[str, Any] | None = None
+    artifact: Any = None
+    if canonical:
+        pid = str(identity_fields["project_id"])
+        kind = str(identity_fields["project_kind"])
+        artifact = install_r5.render_artifact(primary_role, "claude-code", pid, kind)
+        baseline = install_r5.install_baseline_for(
+            artifact, "claude-code", kind, pid, {}, root=project
         )
-    claude_path = project / CLAUDE_REL
-    existed = claude_path.exists()
-    current = claude_path.read_text(encoding="utf-8") if existed else ""
-    claude_path.write_text(
-        _replace_managed_block(current, "maintainer" if is_standalone else "manager", manager_body),
-        encoding="utf-8",
-    )
-    files.append({"path": str(CLAUDE_REL), "digest": _digest_file(claude_path)})
+        canonical_result = install_r5.install_artifact_files(
+            project,
+            artifact,
+            force=force,
+            recorded_digests=pre_recorded_digests,
+            legacy_baseline=baseline,
+        )
+        if canonical_result["conflicts"]:
+            raise InstallError(
+                "安装冲突（未覆盖定制文件）: " + ", ".join(canonical_result["conflicts"])
+            )
+        if init_contract_result is not None:
+            # workspace_init 刚生成的根 CLAUDE.md @import 与临时 install.yaml
+            # 只是同次安装中间产物；canonical 产物（含保留的 @import 用户段与
+            # 规范规则）合并后，其临时备份无需保留为历史备份。
+            for rel, pre_digest in pre_backup_digests.items():
+                if not pre_digest:
+                    continue
+                entry = canonical_result["by_path"].get(rel)
+                backup_rel = (entry or {}).get("backup")
+                if not backup_rel:
+                    continue
+                backup_path = project / str(backup_rel)
+                try:
+                    if (
+                        backup_path.is_file()
+                        and _digest_file(backup_path) == pre_digest
+                    ):
+                        backup_path.unlink()
+                        entry.pop("backup", None)
+                except OSError:
+                    pass
+        files: list[dict[str, Any]] = [
+            {
+                "path": item["path"],
+                "digest": item.get("digest")
+                or install_r5.digest_bytes(
+                    (project / item["path"]).read_bytes()
+                ),
+                "action": item.get("action", "unchanged"),
+            }
+            for item in canonical_result["files"]
+            if (project / item["path"]).is_file()
+            and item["path"] != ".claude/settings.json"
+        ]
+        for name in agents:
+            if name == primary_role:
+                continue
+            if name in install_r5.ROLE_IDS:
+                role_artifact = install_r5.render_artifact(
+                    name, "claude-code", pid, kind
+                )
+                rel = f".claude/agents/{name}.md"
+                role_result = install_r5.install_artifact_files(
+                    project,
+                    role_artifact,
+                    only_paths={rel},
+                    force=force,
+                    recorded_digests={},
+                    legacy_baseline=install_r5.install_baseline_for(
+                        role_artifact, "claude-code", kind, pid, {}, root=project
+                    ),
+                )
+                if role_result["conflicts"]:
+                    raise InstallError(
+                        "安装冲突（未覆盖定制文件）: "
+                        + ", ".join(role_result["conflicts"])
+                    )
+                files.extend(
+                    {
+                        "path": item["path"],
+                        "digest": item.get("digest")
+                        or install_r5.digest_bytes(
+                            (project / item["path"]).read_bytes()
+                        ),
+                        "action": item.get("action", "unchanged"),
+                    }
+                    for item in role_result["files"]
+                    if (project / item["path"]).is_file()
+                )
+            else:
+                reviewer_content = _global_template(
+                    "agents/reviewer.md", templates.AGENT_REVIEWER
+                )
+                if name == "reviewer":
+                    files.append(
+                        _install_reviewer_agent(
+                            project,
+                            Path(".claude/agents") / f"{name}.md",
+                            reviewer_content,
+                            recorded_digest=None,
+                        )
+                    )
+                else:
+                    files.append(
+                        _install_file(
+                            project,
+                            Path(".claude/agents") / f"{name}.md",
+                            reviewer_content,
+                            force,
+                        )
+                    )
+        settings_info = dict(canonical_result["settings"] or {})
+        settings_info.pop("content", None)
+        settings_info.pop("template_status", None)
+        settings_info.pop("action", None)
+        settings_info.pop("kind", None)
+        settings_info.pop("policy", None)
+        readme_created = pre_readme_created
+        if not is_standalone and not (project / README_REL).exists():
+            (project / README_REL).write_text(
+                _global_template("README.project.md", templates.PROJECT_README).replace(
+                    "<项目名>", project.name
+                ),
+                encoding="utf-8",
+            )
+            readme_created = True
+    else:
+        files = []
+        for name in agents:
+            if name == "maintainer" and is_standalone and maintainer_agent_content is not None:
+                content = maintainer_agent_content
+            else:
+                content = _global_template(
+                    f"agents/{name}.md", getattr(templates, f"AGENT_{name.upper()}")
+                )
+            relative = Path(".claude/agents") / f"{name}.md"
+            files.append(_install_file(project, relative, content, force))
 
-    readme_path = project / README_REL
-    readme_created = False
-    if not is_standalone and not readme_path.exists():
-        readme_path.write_text(
-            _global_template("README.project.md", templates.PROJECT_README).replace(
-                "<项目名>", project.name
-            ),
+        if is_standalone:
+            assert maintainer_claude_body is not None
+            manager_body = maintainer_claude_body
+        else:
+            manager_body = _workspace_claude_import(project) or _global_template(
+                "CLAUDE.manager.md", templates.MANAGER_CLAUDE
+            )
+        claude_path = project / CLAUDE_REL
+        existed = claude_path.exists()
+        current = claude_path.read_text(encoding="utf-8") if existed else ""
+        claude_path.write_text(
+            _replace_managed_block(current, "maintainer" if is_standalone else "manager", manager_body),
             encoding="utf-8",
         )
-        readme_created = True
+        files.append({"path": str(CLAUDE_REL), "digest": _digest_file(claude_path)})
 
-    settings_info, _, _ = _merge_settings(
-        project, "maintainer" if is_standalone else "manager", force
-    )
+        readme_path = project / README_REL
+        readme_created = pre_readme_created
+        if not is_standalone and not readme_path.exists():
+            readme_path.write_text(
+                _global_template("README.project.md", templates.PROJECT_README).replace(
+                    "<项目名>", project.name
+                ),
+                encoding="utf-8",
+            )
+            readme_created = True
+
+        settings_info, _, _ = _merge_settings(
+            project, "maintainer" if is_standalone else "manager", force
+        )
 
     manifest = {
         "schema": INSTALL_SCHEMA,
@@ -1112,10 +1578,23 @@ def install_root(
         "settings": settings_info,
         "readme": {"path": str(README_REL), "created": readme_created},
     }
+    if not canonical and identity_fields["project_id"] == identity.PENDING:
+        # Two-step install canonicalises right after workspace init; temporary
+        # legacy bytes written here are same-run placeholders (no user old copy).
+        manifest["pending_identity"] = True
+    if canonical:
+        manifest["r5_canonical"] = True
+        manifest["host"] = "claude-code"
+        manifest["rule_version"] = install_r5.CURRENT_RULE_VERSION
+        manifest["artifact_digest"] = artifact.artifact_digest
     if is_standalone:
         manifest["template"] = templates.MAINTAINER_TEMPLATE_BY_KIND[maintainer_kind]
         manifest["identity_status"] = _maintainer_identity_status(maintainer_kind)
-        manifest["prompt_digest"] = _digest_text(maintainer_agent_content or "")
+        manifest["prompt_digest"] = (
+            _digest_file(project / ".claude/agents/maintainer.md")
+            if canonical and (project / ".claude/agents/maintainer.md").is_file()
+            else _digest_text(maintainer_agent_content or "")
+        )
         manifest["maintainer"] = {
             "project_kind": maintainer_kind,
             "template": manifest["template"],
@@ -1124,6 +1603,8 @@ def install_root(
                 templates.MAINTAINER_REQUIRED_SECTIONS.get(maintainer_kind, ())
             ),
         }
+    if init_contract_result is not None:
+        manifest["link_mode"] = init_contract_result.get("readme_link_mode")
     if is_standalone:
         # 安装目录位于 <root>/.meta-flow 下，父工作区已忽略安装镜像；
         # 不写 .gitignore，避免在元数据目录内制造额外文件（MFP-0072）。
@@ -1147,14 +1628,18 @@ def install_root(
     if maintainer_warnings:
         result["warnings"] = maintainer_warnings
     if init_contract:
-        from .workspace import workspace_init
+        if init_contract_result is not None:
+            result["contract"] = init_contract_result
+        else:
+            from .workspace import workspace_init
 
-        result["contract"] = workspace_init(
-            project,
-            project.name,
-            link_mode=link_mode,
-            force=force,
-        )
+            result["contract"] = workspace_init(
+                project,
+                project.name,
+                link_mode=link_mode,
+                force=force,
+                canonicalize=False,
+            )
     return result
 
 
@@ -1178,32 +1663,99 @@ def install_worker(
         if old.get("role") != "worker":
             raise InstallError(f"{project} 已安装为 {old.get('role')}，不能覆盖为 worker")
 
-    files: list[dict[str, Any]] = []
-    content = _global_template("agents/worker.md", templates.AGENT_WORKER)
-    files.append(_install_file(project, Path(".claude/agents/worker.md"), content, force))
-    reviewer_content = _global_template("agents/reviewer.md", templates.AGENT_REVIEWER)
-    files.append(
-        _install_file(
-            project, Path(".claude/agents/reviewer.md"), reviewer_content, force
-        )
+    if workspace_root is None:
+        from .workspace import find_workspace_root
+
+        found = find_workspace_root(project)
+        if found is not None:
+            workspace_root = found
+    if contract_dir is None and workspace_root is not None:
+        from .workspace import resolve_contract
+
+        try:
+            contract_dir = resolve_contract(Path(workspace_root))
+        except Exception:
+            contract_dir = None
+    worker_identity = _install_identity_fields(
+        role="worker",
+        workspace_root=workspace_root,
+        contract_dir=contract_dir,
+        project=project,
     )
 
-    worker_body = _global_template("CLAUDE.worker.md", templates.WORKER_CLAUDE)
-    claude_path = project / CLAUDE_REL
-    current = claude_path.read_text(encoding="utf-8") if claude_path.exists() else ""
-    claude_path.write_text(
-        _replace_managed_block(current, "worker", worker_body),
-        encoding="utf-8",
+    canonical = install_r5.canonical_ready(
+        worker_identity["project_id"], worker_identity["project_kind"]
     )
-    files.append({"path": str(CLAUDE_REL), "digest": _digest_file(claude_path)})
+    if canonical:
+        pid = str(worker_identity["project_id"])
+        kind = str(worker_identity["project_kind"])
+        artifact = install_r5.render_artifact("worker", "claude-code", pid, kind)
+        baseline = install_r5.install_baseline_for(
+            artifact, "claude-code", kind, pid, {}, root=project
+        )
+        canonical_result = install_r5.install_artifact_files(
+            project,
+            artifact,
+            force=force,
+            recorded_digests={},
+            legacy_baseline=baseline,
+        )
+        if canonical_result["conflicts"]:
+            raise InstallError(
+                "安装冲突（未覆盖定制文件）: " + ", ".join(canonical_result["conflicts"])
+            )
+        files: list[dict[str, Any]] = [
+            {
+                "path": item["path"],
+                "digest": item.get("digest")
+                or install_r5.digest_bytes((project / item["path"]).read_bytes()),
+                "action": item.get("action", "unchanged"),
+            }
+            for item in canonical_result["files"]
+            if (project / item["path"]).is_file()
+            and item["path"] != ".claude/settings.json"
+        ]
+        reviewer_content = _global_template("agents/reviewer.md", templates.AGENT_REVIEWER)
+        files.append(
+            _install_reviewer_agent(
+                project,
+                Path(".claude/agents/reviewer.md"),
+                reviewer_content,
+                recorded_digest=None,
+            )
+        )
+        settings_info = dict(canonical_result["settings"] or {})
+        settings_info.pop("content", None)
+        settings_info.pop("template_status", None)
+        settings_info.pop("action", None)
+        settings_info.pop("kind", None)
+        settings_info.pop("policy", None)
+    else:
+        files = []
+        content = _global_template("agents/worker.md", templates.AGENT_WORKER)
+        files.append(_install_file(project, Path(".claude/agents/worker.md"), content, force))
+        reviewer_content = _global_template("agents/reviewer.md", templates.AGENT_REVIEWER)
+        files.append(
+            _install_file(
+                project, Path(".claude/agents/reviewer.md"), reviewer_content, force
+            )
+        )
+
+        worker_body = _global_template("CLAUDE.worker.md", templates.WORKER_CLAUDE)
+        claude_path = project / CLAUDE_REL
+        current = claude_path.read_text(encoding="utf-8") if claude_path.exists() else ""
+        claude_path.write_text(
+            _replace_managed_block(current, "worker", worker_body),
+            encoding="utf-8",
+        )
+        files.append({"path": str(CLAUDE_REL), "digest": _digest_file(claude_path)})
+        settings_info, _, _ = _merge_settings(project, "worker", force)
 
     readme_path = project / README_REL
     readme_created = False
     if not readme_path.exists():
         readme_path.write_text(f"# {project.name}\n\nMeta Flow worker 子项目。\n", encoding="utf-8")
         readme_created = True
-
-    settings_info, _, _ = _merge_settings(project, "worker", force)
 
     if not (project / "delivery.yaml").exists():
         delivery_version, delivery_roadmap = _delivery_baseline(contract_dir)
@@ -1244,25 +1796,6 @@ def install_worker(
     ):
         (project / directory).mkdir(parents=True, exist_ok=True)
 
-    if workspace_root is None:
-        from .workspace import find_workspace_root
-
-        found = find_workspace_root(project)
-        if found is not None:
-            workspace_root = found
-    if contract_dir is None and workspace_root is not None:
-        from .workspace import resolve_contract
-
-        try:
-            contract_dir = resolve_contract(Path(workspace_root))
-        except Exception:
-            contract_dir = None
-    worker_identity = _install_identity_fields(
-        role="worker",
-        workspace_root=workspace_root,
-        contract_dir=contract_dir,
-        project=project,
-    )
     manifest = {
         "schema": INSTALL_SCHEMA,
         "role": "worker",
@@ -1288,6 +1821,11 @@ def install_worker(
         "settings": settings_info,
         "readme": {"path": str(README_REL), "created": readme_created},
     }
+    if canonical:
+        manifest["r5_canonical"] = True
+        manifest["host"] = "claude-code"
+        manifest["rule_version"] = install_r5.CURRENT_RULE_VERSION
+        manifest["artifact_digest"] = artifact.artifact_digest
     _git_init(project)
     _git_remote_add(project, remote)
     manifest["gitignore"] = ensure_gitignore(project)
@@ -1326,28 +1864,67 @@ def install_designer(
         found = find_workspace_root(contract)
         workspace_root = found if found is not None else None
 
-    files: list[dict[str, Any]] = []
-    content = _global_template("agents/designer.md", templates.AGENT_DESIGNER)
-    files.append(
-        _install_file(contract, Path(".claude/agents/designer.md"), content, force)
-    )
-
-    designer_body = _global_template("CLAUDE.designer.md", templates.DESIGNER_CLAUDE)
-    claude_path = contract / CLAUDE_REL
-    current = claude_path.read_text(encoding="utf-8") if claude_path.exists() else ""
-    claude_path.write_text(
-        _replace_managed_block(current, "designer", designer_body),
-        encoding="utf-8",
-    )
-    files.append({"path": str(CLAUDE_REL), "digest": _digest_file(claude_path)})
-
-    settings_info, _, _ = _merge_settings(contract, "designer", force)
     designer_identity = _install_identity_fields(
         role="designer",
         workspace_root=workspace_root,
         contract_dir=contract,
         project=contract,
     )
+    canonical = install_r5.canonical_ready(
+        designer_identity["project_id"], designer_identity["project_kind"]
+    )
+    if canonical:
+        pid = str(designer_identity["project_id"])
+        kind = str(designer_identity["project_kind"])
+        artifact = install_r5.render_artifact("designer", "claude-code", pid, kind)
+        baseline = install_r5.install_baseline_for(
+            artifact, "claude-code", kind, pid, {}, root=contract
+        )
+        canonical_result = install_r5.install_artifact_files(
+            contract,
+            artifact,
+            force=force,
+            recorded_digests={},
+            legacy_baseline=baseline,
+        )
+        if canonical_result["conflicts"]:
+            raise InstallError(
+                "安装冲突（未覆盖定制文件）: " + ", ".join(canonical_result["conflicts"])
+            )
+        files = [
+            {
+                "path": item["path"],
+                "digest": item.get("digest")
+                or install_r5.digest_bytes((contract / item["path"]).read_bytes()),
+                "action": item.get("action", "unchanged"),
+            }
+            for item in canonical_result["files"]
+            if (contract / item["path"]).is_file()
+            and item["path"] != ".claude/settings.json"
+        ]
+        settings_info = dict(canonical_result["settings"] or {})
+        settings_info.pop("content", None)
+        settings_info.pop("template_status", None)
+        settings_info.pop("action", None)
+        settings_info.pop("kind", None)
+        settings_info.pop("policy", None)
+    else:
+        files = []
+        content = _global_template("agents/designer.md", templates.AGENT_DESIGNER)
+        files.append(
+            _install_file(contract, Path(".claude/agents/designer.md"), content, force)
+        )
+
+        designer_body = _global_template("CLAUDE.designer.md", templates.DESIGNER_CLAUDE)
+        claude_path = contract / CLAUDE_REL
+        current = claude_path.read_text(encoding="utf-8") if claude_path.exists() else ""
+        claude_path.write_text(
+            _replace_managed_block(current, "designer", designer_body),
+            encoding="utf-8",
+        )
+        files.append({"path": str(CLAUDE_REL), "digest": _digest_file(claude_path)})
+
+        settings_info, _, _ = _merge_settings(contract, "designer", force)
     manifest = {
         "schema": INSTALL_SCHEMA,
         "role": "designer",
@@ -1367,6 +1944,11 @@ def install_designer(
         "claude": {"path": str(CLAUDE_REL), "managed_role": "designer"},
         "settings": settings_info,
     }
+    if canonical:
+        manifest["r5_canonical"] = True
+        manifest["host"] = "claude-code"
+        manifest["rule_version"] = install_r5.CURRENT_RULE_VERSION
+        manifest["artifact_digest"] = artifact.artifact_digest
     manifest["gitignore"] = ensure_gitignore(contract)
     _write_manifest(contract, manifest)
     return {
@@ -1407,16 +1989,27 @@ def uninstall_claude(
         else:
             skipped.append(str(relative))
 
-    role = manifest.get("claude", {}).get("managed_role")
+    role = manifest.get("claude", {}).get("managed_role") or manifest.get("role")
     claude_path = project / CLAUDE_REL
     if role and claude_path.is_file():
         text = claude_path.read_text(encoding="utf-8")
-        new_text = _remove_managed_block(text, role)
-        if new_text.strip():
-            claude_path.write_text(new_text, encoding="utf-8")
+        if "<!-- mf:user:start id=custom -->" in text or "<!-- mf:managed:start role=" in text:
+            restored = install_r5.restore_entry_text(text, role)
+            if restored and restored.strip():
+                claude_path.write_text(
+                    restored if restored.endswith("\n") else restored + "\n",
+                    encoding="utf-8",
+                )
+            else:
+                claude_path.unlink()
+                removed.append(str(CLAUDE_REL))
         else:
-            claude_path.unlink()
-            removed.append(str(CLAUDE_REL))
+            new_text = _remove_managed_block(text, role)
+            if new_text.strip():
+                claude_path.write_text(new_text, encoding="utf-8")
+            else:
+                claude_path.unlink()
+                removed.append(str(CLAUDE_REL))
 
     settings_result = _restore_settings(project, manifest.get("settings", {}))
 
@@ -1431,6 +2024,8 @@ def uninstall_claude(
     if install_path.is_file():
         install_path.unlink()
         removed.append(str(INSTALL_REL))
+    if install_r5.remove_legacy_state(project):
+        removed.append(str(install_r5.LEGACY_STATE_REL))
     gitignore = remove_gitignore(project)
     if gitignore["removed"]:
         removed.append(str(GITIGNORE_REL))
@@ -1529,6 +2124,161 @@ def _backfill_workspace_identity(
     }
 
 
+def _upgrade_host_for(project: Path, manifest: dict[str, Any]) -> str:
+    recorded = str(manifest.get("host") or "")
+    if recorded in {"claude-code", "codex", "both"}:
+        return recorded
+    has_claude = (project / ".claude").exists() or (project / CLAUDE_REL).exists()
+    has_codex = (project / "AGENTS.md").exists() or (project / ".codex").exists()
+    if has_codex and has_claude:
+        return "both"
+    if has_codex:
+        return "codex"
+    return "claude-code"
+
+
+def _preflight_upgrade_conflicts(
+    project: Path, manifest: dict[str, Any]
+) -> list[str]:
+    """Detect upgrade conflicts read-only, before global templates refresh.
+
+    T033 A1 / T030 F7: a customised conflict must be rejected before
+    ``global_store.bootstrap`` writes the global home, leaving user files,
+    contract files and existing backups unchanged.
+    """
+    pre_plan: dict[str, Any] = {}
+    global_store.bootstrap(dry_run=True, plan_out=pre_plan)
+    if "templates" not in pre_plan:
+        pre_plan["templates"] = {}
+    role = str(manifest.get("role", "manager"))
+    agents = _auxiliary_agents(role, manifest.get("agents"))
+    identity_fields = _install_identity_fields(
+        role=role,
+        workspace_root=manifest.get("workspace_root") or project,
+        contract_dir=manifest.get("contract_dir") or project,
+        project=project,
+    )
+    maintainer_agent_content: str | None = None
+    if role == "maintainer":
+        explicit_kind = str(manifest.get("project_kind") or "").strip()
+        if explicit_kind and explicit_kind != identity.PENDING:
+            maintainer_kind = _normalize_maintainer_kind(explicit_kind)
+        elif identity_fields["project_kind"] != identity.PENDING:
+            maintainer_kind = _normalize_maintainer_kind(
+                identity_fields["project_kind"]
+            )
+        else:
+            maintainer_kind = identity.PENDING
+        manifest_project_id = str(manifest.get("project_id") or "").strip()
+        maintainer_project_id = (
+            identity_fields["project_id"]
+            if not manifest_project_id or manifest_project_id == identity.PENDING
+            else manifest_project_id
+        )
+        if maintainer_kind == identity.PENDING:
+            maintainer_project_id = identity.PENDING
+        maintainer_agent_content, _claude = _maintainer_templates(
+            maintainer_kind,
+            maintainer_project_id,
+            plan=pre_plan,
+            dry_run=True,
+        )
+    recorded_files = {
+        str(item.get("path")): item.get("digest")
+        for item in manifest.get("files") or []
+        if isinstance(item, dict)
+    }
+    canonical = install_r5.canonical_ready(
+        identity_fields["project_id"], identity_fields["project_kind"]
+    ) and role in install_r5.ROLE_IDS
+    conflicts: list[str] = []
+    if canonical:
+        pid = str(identity_fields["project_id"])
+        kind = str(identity_fields["project_kind"])
+        host = _upgrade_host_for(project, manifest)
+        artifact = install_r5.render_artifact(role, host, pid, kind)
+        pre = install_r5.install_artifact_files(
+            project,
+            artifact,
+            force=False,
+            dry_run=True,
+            recorded_digests=recorded_files,
+            legacy_baseline=install_r5.install_baseline_for(
+                artifact, host, kind, pid, manifest, root=project
+            ),
+        )
+        conflicts.extend(pre["conflicts"])
+        has_claude = host in {"claude-code", "both"} or (
+            (project / ".claude").exists() or (project / CLAUDE_REL).exists()
+        )
+        for name in agents:
+            if name == role:
+                continue
+            relative = Path(".claude/agents") / f"{name}.md"
+            if name in install_r5.ROLE_IDS:
+                if not has_claude:
+                    continue
+                role_artifact = install_r5.render_artifact(
+                    name, "claude-code", pid, kind
+                )
+                role_pre = install_r5.install_artifact_files(
+                    project,
+                    role_artifact,
+                    only_paths={str(relative)},
+                    force=False,
+                    dry_run=True,
+                    recorded_digests=recorded_files,
+                    legacy_baseline=install_r5.install_baseline_for(
+                        role_artifact, "claude-code", kind, pid, manifest, root=project
+                    ),
+                )
+                conflicts.extend(role_pre["conflicts"])
+            elif name == "reviewer":
+                if not has_claude:
+                    continue
+                content = _global_template(
+                    f"agents/{name}.md",
+                    getattr(templates, f"AGENT_{name.upper()}"),
+                    plan=pre_plan,
+                    dry_run=True,
+                )
+                _install_reviewer_agent(
+                    project,
+                    relative,
+                    content,
+                    dry_run=True,
+                    recorded_digest=recorded_files.get(str(relative)),
+                )
+    else:
+        for name in agents:
+            if name == "maintainer" and maintainer_agent_content is not None:
+                content = maintainer_agent_content
+            else:
+                content = _global_template(
+                    f"agents/{name}.md",
+                    getattr(templates, f"AGENT_{name.upper()}"),
+                    plan=pre_plan,
+                    dry_run=True,
+                )
+            relative = Path(".claude/agents") / f"{name}.md"
+            info = _install_file(
+                project,
+                relative,
+                content,
+                False,
+                dry_run=True,
+                recorded_digest=recorded_files.get(str(relative)),
+            )
+            if info.get("action") == "conflict":
+                conflicts.append(str(info["path"]))
+        settings_info, _, _ = _merge_settings(
+            project, role, force=False, dry_run=True
+        )
+        if settings_info.get("action") == "conflict":
+            conflicts.append(str(SETTINGS_REL))
+    return list(dict.fromkeys(conflicts))
+
+
 def upgrade_project(
     project_dir: str | Path, *, force: bool = False, dry_run: bool = False
 ) -> dict[str, Any]:
@@ -1550,6 +2300,13 @@ def upgrade_project(
     if find_workspace_root(project) is not None:
         # 先校验显式绑定，避免在拒绝错误契约前已写入全局模板或项目导入。
         resolve_contract(project)
+    if not dry_run and not force:
+        preflight_conflicts = _preflight_upgrade_conflicts(project, manifest)
+        if preflight_conflicts:
+            raise InstallError(
+                "升级冲突（未覆盖定制文件，使用 --force 确认）: "
+                + ", ".join(preflight_conflicts)
+            )
     plan: dict[str, Any] = {
         "dry_run": bool(dry_run),
         "agents": [],
@@ -1619,95 +2376,235 @@ def upgrade_project(
         for item in manifest.get("files") or []
         if isinstance(item, dict)
     }
-    for name in agents:
-        if name == "maintainer" and maintainer_agent_content is not None:
-            content = maintainer_agent_content
+    canonical = install_r5.canonical_ready(
+        identity_fields["project_id"], identity_fields["project_kind"]
+    ) and role in install_r5.ROLE_IDS
+    canonical_writer: dict[str, Any] | None = None
+    artifact: Any = None
+    if canonical:
+        pid = str(identity_fields["project_id"])
+        kind = str(identity_fields["project_kind"])
+        host = _upgrade_host_for(project, manifest)
+        artifact = install_r5.render_artifact(role, host, pid, kind)
+        baseline = install_r5.install_baseline_for(
+            artifact, host, kind, pid, manifest, root=project
+        )
+        writer_kwargs = {
+            "force": force,
+            "dry_run": dry_run,
+            "recorded_digests": recorded_files,
+            "legacy_baseline": baseline,
+        }
+        if not force and not dry_run:
+            precheck = install_r5.install_artifact_files(
+                project, artifact, **{**writer_kwargs, "dry_run": True}
+            )
+            if precheck["conflicts"]:
+                raise InstallError(
+                    "升级冲突（未覆盖定制文件，使用 --force 确认）: "
+                    + ", ".join(precheck["conflicts"])
+                )
+        canonical_writer = install_r5.install_artifact_files(
+            project, artifact, **writer_kwargs
+        )
+        infos = list(canonical_writer["files"])
+        updated.extend(canonical_writer["updated"])
+        plan["conflicts"].extend(canonical_writer["conflicts"])
+        has_claude = host in {"claude-code", "both"} or (
+            (project / ".claude").exists() or (project / CLAUDE_REL).exists()
+        )
+        for name in agents:
+            if name == role:
+                continue
+            relative = Path(".claude/agents") / f"{name}.md"
+            if name in install_r5.ROLE_IDS:
+                if not has_claude:
+                    continue
+                role_artifact = install_r5.render_artifact(
+                    name, "claude-code", pid, kind
+                )
+                role_kwargs = {
+                    "only_paths": {str(relative)},
+                    "force": force,
+                    "dry_run": dry_run,
+                    "recorded_digests": recorded_files,
+                    "legacy_baseline": install_r5.install_baseline_for(
+                        role_artifact, "claude-code", kind, pid, manifest, root=project
+                    ),
+                }
+                if not force and not dry_run:
+                    precheck = install_r5.install_artifact_files(
+                        project, role_artifact, **{**role_kwargs, "dry_run": True}
+                    )
+                    if precheck["conflicts"]:
+                        raise InstallError(
+                            "升级冲突（未覆盖定制文件，使用 --force 确认）: "
+                            + ", ".join(precheck["conflicts"])
+                        )
+                role_result = install_r5.install_artifact_files(
+                    project, role_artifact, **role_kwargs
+                )
+                infos.extend(role_result["files"])
+                updated.extend(role_result["updated"])
+                plan["conflicts"].extend(role_result["conflicts"])
+            elif name == "reviewer":
+                if not has_claude:
+                    continue
+                content = _global_template(
+                    f"agents/{name}.md",
+                    getattr(templates, f"AGENT_{name.upper()}"),
+                    plan=plan,
+                    dry_run=dry_run,
+                )
+                info = _install_reviewer_agent(
+                    project,
+                    relative,
+                    content,
+                    dry_run=dry_run,
+                    recorded_digest=recorded_files.get(str(relative)),
+                )
+                infos.append({"kind": "role_rule", "policy": "managed", **info})
+                if info.get("action") in {"create", "update"}:
+                    updated.append(info["path"])
+        canonical_writer["files"] = infos
+        plan["agents"] = [
+            item
+            for item in infos
+            if str(item.get("path", "")).startswith(".claude/agents/")
+        ]
+        plan["r5_files"] = [
+            item
+            for item in infos
+            if not str(item.get("path", "")).startswith(".claude/agents/")
+            and item.get("path") not in {str(CLAUDE_REL), ".claude/settings.json"}
+        ]
+        settings_info = dict(canonical_writer["settings"] or {})
+        for key in ("content", "template_status", "action", "kind", "policy"):
+            settings_info.pop(key, None)
+        plan["settings"] = settings_info
+        if settings_info.get("action") == "conflict":
+            plan["conflicts"].append(str(SETTINGS_REL))
+        if not dry_run:
+            manifest["settings"] = settings_info
+        claude_info = next(
+            (item for item in infos if item.get("path") == str(CLAUDE_REL)), None
+        )
+        if claude_info is not None:
+            claude_status = str(claude_info.get("template_status") or "customized")
+            plan["claude"] = {
+                "path": str(CLAUDE_REL),
+                "action": claude_info.get("action", "unchanged"),
+                "managed_role": role,
+                "digest": claude_info.get("digest")
+                or (
+                    _digest_file(project / CLAUDE_REL)
+                    if (project / CLAUDE_REL).is_file()
+                    else None
+                ),
+                "template_status": claude_status,
+            }
+            if claude_info.get("diff_summary"):
+                plan["claude"]["diff_summary"] = claude_info["diff_summary"]
+            if claude_status == "customized":
+                plan["claude"]["sidecar"] = str(Path(str(CLAUDE_REL) + ".new"))
         else:
-            content = _global_template(
-                f"agents/{name}.md",
-                getattr(templates, f"AGENT_{name.upper()}"),
+            plan["claude"] = None
+    else:
+        for name in agents:
+            if name == "maintainer" and maintainer_agent_content is not None:
+                content = maintainer_agent_content
+            else:
+                content = _global_template(
+                    f"agents/{name}.md",
+                    getattr(templates, f"AGENT_{name.upper()}"),
+                    plan=plan,
+                    dry_run=dry_run,
+                )
+            relative = Path(".claude/agents") / f"{name}.md"
+            info = _install_file(
+                project,
+                relative,
+                content,
+                force,
+                dry_run=dry_run,
+                recorded_digest=recorded_files.get(str(relative)),
+            )
+            plan["agents"].append(info)
+            if info.get("action") == "conflict":
+                plan["conflicts"].append(info["path"])
+            else:
+                updated.append(info["path"])
+
+        settings_info, _, _ = _merge_settings(
+            project, role, force=force, dry_run=dry_run
+        )
+        plan["settings"] = settings_info
+        if settings_info.get("action") == "conflict":
+            plan["conflicts"].append(str(SETTINGS_REL))
+        if not dry_run:
+            manifest["settings"] = settings_info
+
+        if role == "manager":
+            contract_dir = manifest.get("contract_dir")
+            if contract_dir:
+                body = "@" + str(contract_dir).replace(" ", "\\ ") + "/workspace/CLAUDE.md"
+            else:
+                body = _global_template(
+                    "CLAUDE.manager.md",
+                    templates.MANAGER_CLAUDE,
+                    plan=plan,
+                    dry_run=dry_run,
+                )
+        elif role == "designer":
+            body = _global_template(
+                "CLAUDE.designer.md",
+                templates.DESIGNER_CLAUDE,
                 plan=plan,
                 dry_run=dry_run,
             )
-        relative = Path(".claude/agents") / f"{name}.md"
-        info = _install_file(
-            project,
-            relative,
-            content,
-            force,
-            dry_run=dry_run,
-            recorded_digest=recorded_files.get(str(relative)),
-        )
-        plan["agents"].append(info)
-        if info.get("action") == "conflict":
-            plan["conflicts"].append(info["path"])
-        else:
-            updated.append(info["path"])
-
-    settings_info, _, _ = _merge_settings(
-        project, role, force=force, dry_run=dry_run
-    )
-    plan["settings"] = settings_info
-    if settings_info.get("action") == "conflict":
-        plan["conflicts"].append(str(SETTINGS_REL))
-    if not dry_run:
-        manifest["settings"] = settings_info
-
-    if role == "manager":
-        contract_dir = manifest.get("contract_dir")
-        if contract_dir:
-            body = "@" + str(contract_dir).replace(" ", "\\ ") + "/workspace/CLAUDE.md"
+        elif role == "maintainer":
+            # MFP-0111 / R3-P4-T054：按 project_kind 选择 maintainer CLAUDE 模板，
+            # 不得走 worker 分支或把生产项目渲染成 meta-flow 维护者。
+            assert maintainer_claude_body is not None
+            body = maintainer_claude_body
         else:
             body = _global_template(
-                "CLAUDE.manager.md",
-                templates.MANAGER_CLAUDE,
+                "CLAUDE.worker.md",
+                templates.WORKER_CLAUDE,
                 plan=plan,
                 dry_run=dry_run,
             )
-    elif role == "designer":
-        body = _global_template(
-            "CLAUDE.designer.md",
-            templates.DESIGNER_CLAUDE,
-            plan=plan,
-            dry_run=dry_run,
-        )
-    elif role == "maintainer":
-        # MFP-0111 / R3-P4-T054：按 project_kind 选择 maintainer CLAUDE 模板，
-        # 不得走 worker 分支或把生产项目渲染成 meta-flow 维护者。
-        assert maintainer_claude_body is not None
-        body = maintainer_claude_body
-    else:
-        body = _global_template(
-            "CLAUDE.worker.md",
-            templates.WORKER_CLAUDE,
-            plan=plan,
-            dry_run=dry_run,
-        )
-    claude_path = project / CLAUDE_REL
-    current = claude_path.read_text(encoding="utf-8") if claude_path.exists() else ""
-    new_claude = _replace_managed_block(current, role, body)
-    action = "unchanged" if current == new_claude else ("create" if not current else "update")
-    # T107/0145：CLAUDE.md 按受管块判三态；块外内容不参与覆盖判断（升级只替换块）。
-    block_current = _managed_block_body(current, role) if current else None
-    recorded_claude = recorded_files.get(str(CLAUDE_REL))
-    if current == new_claude or block_current == body.strip():
-        claude_status = "identical"
-    elif recorded_claude and recorded_claude == _digest_text(current):
-        claude_status = "template_newer"
-    else:
-        claude_status = "customized"
-    plan["claude"] = {
-        "path": str(CLAUDE_REL),
-        "action": action,
-        "managed_role": role,
-        "digest": _digest_text(body),
-        "template_status": claude_status,
-    }
-    if claude_status != "identical":
-        plan["claude"]["diff_summary"] = _diff_summary(block_current or "", body)
-    if claude_status == "customized":
-        # 块级更新：受管块被本地改过时不静默覆盖；块外内容始终保留。
-        plan["claude"]["sidecar"] = str(Path(str(CLAUDE_REL) + ".new"))
+        claude_path = project / CLAUDE_REL
+        current = claude_path.read_text(encoding="utf-8") if claude_path.exists() else ""
+        new_claude = _replace_managed_block(current, role, body)
+        action = "unchanged" if current == new_claude else ("create" if not current else "update")
+        # T107/0145：CLAUDE.md 按受管块判三态；块外内容不参与覆盖判断（升级只替换块）。
+        block_current = _managed_block_body(current, role) if current else None
+        recorded_claude = recorded_files.get(str(CLAUDE_REL))
+        if current == new_claude or block_current == body.strip():
+            claude_status = "identical"
+        elif recorded_claude and recorded_claude == _digest_text(current):
+            claude_status = "template_newer"
+        else:
+            claude_status = "customized"
+        plan["claude"] = {
+            "path": str(CLAUDE_REL),
+            "action": action,
+            "managed_role": role,
+            "digest": _digest_text(body),
+            "template_status": claude_status,
+        }
+        if claude_status != "identical":
+            plan["claude"]["diff_summary"] = _diff_summary(block_current or "", body)
+        if claude_status == "customized":
+            # 块级更新：受管块被本地改过时不静默覆盖；块外内容始终保留。
+            plan["claude"]["sidecar"] = str(Path(str(CLAUDE_REL) + ".new"))
+        if not dry_run:
+            claude_path.write_text(new_claude, encoding="utf-8")
+            if claude_status == "customized" and action != "unchanged":
+                # 受管块被本地改过：刷新后保留新模板块副本，便于人工核对合并。
+                (project / (str(CLAUDE_REL) + ".new")).write_text(body, encoding="utf-8")
+
     plan["managed_files"] = _summarize_managed_files(plan["agents"], plan["claude"])
     if role == "maintainer" and maintainer_kind is not None:
         plan["maintainer"] = {
@@ -1717,15 +2614,10 @@ def upgrade_project(
             "prompt_digest": _digest_text(maintainer_agent_content or ""),
             "warnings": maintainer_warnings,
         }
-    if not dry_run:
-        claude_path.write_text(new_claude, encoding="utf-8")
-        if claude_status == "customized" and action != "unchanged":
-            # 受管块被本地改过：刷新后保留新模板块副本，便于人工核对合并。
-            (project / (str(CLAUDE_REL) + ".new")).write_text(body, encoding="utf-8")
 
     contract_sync: dict[str, Any] | None = None
     if role == "manager" and (project / ".meta-flow" / "workspace.yaml").is_file():
-        from .workspace import workspace_upgrade
+        from .workspace import ensure_workspace_state, workspace_upgrade
 
         # BUG-0015：contract 是项目公共真相，安装升级的 --force 不得覆盖其自定义
         # 内容；骨架同步只补缺失文件（force=False）。
@@ -1733,6 +2625,15 @@ def upgrade_project(
         distribution = contract_sync.get("distribution")
         if isinstance(distribution, dict):
             plan["contract"] = distribution
+        if not dry_run:
+            # CHG-0042/T036：正常 mf upgrade 后补齐缺失的 CHG-0042 工作区状态，
+            # 使旧安装无需手工状态文件即可被 inventory 盘点；已有文件不覆盖。
+            contract_dir = Path(str(contract_sync.get("contract_dir") or ""))
+            try:
+                contract_rel = contract_dir.resolve().relative_to(project).as_posix()
+            except ValueError:
+                contract_rel = None
+            ensure_workspace_state(project, contract_rel=contract_rel)
 
     plan["gitignore"] = ensure_gitignore(project, dry_run=dry_run)
 
@@ -1758,8 +2659,9 @@ def upgrade_project(
             template_version = global_store.load_manifest().get("template_version")
         except global_store.GlobalStoreError:
             template_version = None
-        if not manifest.get("install_scope"):
-            manifest["install_scope"] = identity.ROLE_SCOPES.get(role)
+        manifest["install_scope"] = identity.ROLE_SCOPES.get(role) or manifest.get(
+            "install_scope"
+        )
         # GUARD-R11：upgrade 回填缺失的 workspace_root 与 contract_dir（不覆盖显式值）
         if not manifest.get("workspace_root"):
             found_root = find_workspace_root(project)
@@ -1812,12 +2714,31 @@ def upgrade_project(
                 )
             else:
                 entry["digest"] = _digest_file(path)
+        if canonical:
+            manifest["r5_canonical"] = True
+            manifest["host"] = _upgrade_host_for(project, manifest)
+            manifest["rule_version"] = install_r5.CURRENT_RULE_VERSION
+            manifest["artifact_digest"] = artifact.artifact_digest if artifact else None
+            for item in (canonical_writer or {}).get("files", []):
+                rel = str(item.get("path") or "")
+                path = project / rel
+                if not rel or not path.is_file():
+                    continue
+                entry = known.get(rel)
+                if entry is None:
+                    files.append(
+                        {"path": rel, "digest": _digest_file(path), "action": "create"}
+                    )
+                    known[rel] = files[-1]
+                else:
+                    entry["digest"] = _digest_file(path)
         manifest["files"] = files
         for item in files:
             path = project / str(item.get("path", ""))
             if path.is_file():
                 item["digest"] = _digest_file(path)
         manifest["gitignore"] = plan["gitignore"]
+        manifest.pop("pending_identity", None)
         _write_manifest(project, manifest)
 
     # N6：dry-run 与实际升级一致；升级完成后连续 dry-run 的 mutations 应为 0。

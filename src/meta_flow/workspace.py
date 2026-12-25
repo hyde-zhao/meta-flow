@@ -92,6 +92,95 @@ def _load_yaml(path: Path) -> dict[str, Any]:
     return data
 
 
+WORKSPACE_STATE_FORMAT_VERSION = 2
+
+
+def _runtime_tool_version() -> str:
+    from . import __version__
+
+    return str(__version__)
+
+
+def ensure_workspace_state(
+    root: str | Path,
+    *,
+    contract_rel: str | None = None,
+    project_id: str | None = None,
+) -> dict[str, Any]:
+    """Create missing workspace inventory boundary/state/process artifacts.
+
+    This is the public write-side helper for R5/CHG-0042 workspace state:
+    ``workspace init``/``attach`` call it for new workspaces, and legacy
+    migration entry points may call it without overwriting existing state.
+    Existing ``boundary.json``/``snapshot.json`` files are never overwritten.
+    """
+
+    root_path = Path(root).expanduser().resolve()
+    local: dict[str, Any] = {}
+    local_path = root_path / LOCAL_WORKSPACE
+    if local_path.is_file():
+        try:
+            local = _load_yaml(local_path)
+        except WorkspaceError:
+            local = {}
+    boundary_path = root_path / LOCAL_META / "boundary.json"
+    snapshot_path = root_path / LOCAL_META / "state" / "snapshot.json"
+    process_dir = root_path / LOCAL_META / "process"
+
+    rel_text = str(contract_rel or local.get("contract_dir") or "").strip().replace("\\", "/")
+    if rel_text in {"", "."}:
+        rel_text = ""
+    if rel_text and not (root_path / rel_text).is_dir():
+        rel_text = ""
+    if not rel_text:
+        for candidate in ("meta-contract", f"{local.get('project_id') or ''}-contract"):
+            if candidate and candidate != "-contract" and (root_path / candidate).is_dir():
+                rel_text = candidate
+                break
+    text_root = rel_text or "."
+    pid = str(project_id or local.get("project_id") or "").strip() or None
+
+    created: list[str] = []
+    if not boundary_path.exists():
+        boundary = {
+            "schema": 1,
+            "text_baseline": {"root": text_root},
+            "effective_snapshot": {"path": ".meta-flow/state/snapshot.json"},
+            "local_process_area": {"path": ".meta-flow/process"},
+            "archive": {"configured": False},
+            "missing_continuation_inputs": [],
+            "evidence_index": {},
+            "state_format_version": WORKSPACE_STATE_FORMAT_VERSION,
+        }
+        _write(boundary_path, json.dumps(boundary, ensure_ascii=False, indent=2) + "\n")
+        created.append(str(boundary_path.relative_to(root_path)))
+    if not snapshot_path.exists():
+        tool_version = _runtime_tool_version()
+        snapshot_core = {
+            "schema": 1,
+            "project_id": pid,
+            "version": tool_version,
+            "format_version": WORKSPACE_STATE_FORMAT_VERSION,
+        }
+        digest = _digest_text(
+            json.dumps(snapshot_core, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        )
+        snapshot = {**snapshot_core, "digest": digest, "created_at": _now()}
+        _write(snapshot_path, json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n")
+        created.append(str(snapshot_path.relative_to(root_path)))
+    if not process_dir.is_dir():
+        process_dir.mkdir(parents=True, exist_ok=True)
+        created.append(str(process_dir.relative_to(root_path)))
+    return {
+        "root": str(root_path),
+        "boundary": str(boundary_path),
+        "snapshot": str(snapshot_path),
+        "process_area": str(process_dir),
+        "text_baseline_root": text_root,
+        "created": created,
+    }
+
+
 def _digest_text(content: str) -> str:
     return "sha256:" + hashlib.sha256(content.encode("utf-8")).hexdigest()
 
@@ -727,6 +816,7 @@ def workspace_init(
     phase: str = "P1",
     version: str = "1.0.0-alpha.1",
     roadmap_title: str | None = None,
+    canonicalize: bool = True,
 ) -> dict[str, Any]:
     """在已安装 manager 的项目根创建 contract 仓与 workspace 元数据。
 
@@ -943,6 +1033,15 @@ def workspace_init(
 
     backfill_identity(root, project_id, project_kind)
     refresh_install_files(root)
+    if canonicalize:
+        from .install import canonicalize_install_after_init
+
+        canonicalize_install_after_init(root, force=force)
+    workspace_state = ensure_workspace_state(
+        root,
+        contract_rel=str(contract.relative_to(root)),
+        project_id=project_id,
+    )
     return {
         "root": str(root),
         "contract_dir": str(contract),
@@ -952,6 +1051,7 @@ def workspace_init(
         "version": version,
         "claude_import": links["claude_import"],
         "readme_link_mode": links["readme_link_mode"],
+        "workspace_state": workspace_state,
     }
 
 
@@ -1137,10 +1237,16 @@ def workspace_attach(
     _dump_yaml(install_manifest, install_data)
 
     from .identity import backfill_identity
-    from .install import refresh_install_files
+    from .install import canonicalize_install_after_init, refresh_install_files
 
     backfill_identity(root, project_id, project_kind)
     refresh_install_files(root)
+    canonicalize_install_after_init(root)
+    workspace_state = ensure_workspace_state(
+        root,
+        contract_rel=str(contract.relative_to(root)),
+        project_id=project_id,
+    )
     return {
         "root": str(root),
         "contract_dir": str(contract),
@@ -1153,6 +1259,7 @@ def workspace_attach(
         "created": created,
         "claude_import": links["claude_import"],
         "readme_link_mode": links["readme_link_mode"],
+        "workspace_state": workspace_state,
     }
 
 
@@ -1606,7 +1713,16 @@ def workspace_sync(
             root, contract, _load_yaml(canonical)
         )
         _dump_yaml(root / LOCAL_WORKSPACE, local)
-    return {"root": str(root), "errors": errors, "ok": not errors}
+    result: dict[str, Any] = {"root": str(root), "errors": errors, "ok": not errors}
+    if not check and not errors:
+        # Public migration path for workspaces created before CHG-0042 state
+        # files existed: a clean sync refreshes missing boundary/snapshot/
+        # process artifacts without overwriting existing files.  Validation
+        # failures and --check stay zero-write for state initialization.
+        result["workspace_state"] = ensure_workspace_state(
+            root, contract_rel=str(contract.relative_to(root))
+        )
+    return result
 
 
 def workspace_status(root: str | Path) -> dict[str, Any]:

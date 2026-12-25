@@ -1,5 +1,22 @@
 # 发布说明
 
+## 1.5.0
+
+### Added
+
+- **R5 发布与升级基础能力**。公开命令支持盘点与比较（`mf inventory`）、只读预演/应用/恢复与宿主重载（`mf upgrade-r5 plan`、`apply`、`reopen`、`reload`）、持久任务与回执（`mf task` 提交/返工/撤回/验收/重读）、发布预检与恢复（`mf release check`、`preflight`）及作用域核对（`mf role --json`）。
+- **双宿主与统一规则**。Claude Code 与 Codex 安装使用同源角色规则，支持两类项目四角色新装及从 1.3.8 直升；保留定制技能、reviewer、用户段与已有备份。
+
+### Upgrade notes
+
+- 升级前备份工作区配置、定制技能与 reviewer、有效状态及开放事项所需输入，核对可恢复性；先执行 `mf upgrade-r5 plan` 只读预演，遇冲突、权限变化、未知来源或预演后漂移时停止受影响写入并人工合并。
+- 升级后重开宿主会话，用 `mf role --json` 核对角色、项目与作用域。升级前旧会话中的 Maintainer 锚点可能仍报 `project-root`，新会话应为 `maintainer-standalone`；不要用强制同步绕过失败。
+
+### Known issues / Residual risks
+
+- **真实未测**。真实 Claude Code/Codex 宿主新会话加载与行为、真实全局环境安装、外部服务与远端 Git/发布/部署、双机与试点未实测；隔离验证不能替代真实宿主证据。BUG-0044 按用户决定在隔离验证后关闭，发布后试用如遇问题另行跟踪。
+- **BUG-0034 边界**。命令参数保护仅覆盖受控入口，无法保证绕过受控入口的终端操作或 shell 语义完备性，接受范围见 `standards/SECURITY.md`。
+
 ## 1.3.8（V1/R3 P4 维护版本）
 
 ### Changed

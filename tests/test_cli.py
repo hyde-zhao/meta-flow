@@ -796,12 +796,28 @@ def test_cli_bootstrap_force_upgrade_force_preserve_contract(tmp_path, monkeypat
     assert (contract / "policies" / "CONTEXT-POLICY.yaml").read_text(encoding="utf-8") == custom_policy
     assert (contract / "improvements" / "README.md").read_text(encoding="utf-8") == custom_improvements
 
-    # 模拟全局安装镜像模板更新后执行 upgrade --force；当前受管位置是 agents/
+    # 模拟全局安装镜像模板更新后执行 upgrade --force；当前受管位置是 agents/。
+    # 单一规则源下，canonical 角色入口由 HostAdapter 生成，本地全局模板不再是
+    # 权威入口；但用户自定义区、既有备份与既有 .new 必须保留。
     global_agent = home / "agents" / "manager.md"
     global_agent.parent.mkdir(parents=True, exist_ok=True)
     global_agent.write_text("# 全局 agent 模板更新\n", encoding="utf-8")
+    from meta_flow.host_adapter import CURRENT_RULE_VERSION, ROLE_RULES
+
     mirror = project / ".claude" / "agents" / "manager.md"
     old_mirror = mirror.read_text(encoding="utf-8")
+    assert "（升级保留此区域内容）" in old_mirror
+    assert f"rule-version: {CURRENT_RULE_VERSION}" in old_mirror
+    custom_user_text = "用户自定义内容：保留我。"
+    old_mirror = old_mirror.replace("（升级保留此区域内容）", custom_user_text)
+    old_mirror = old_mirror.replace(
+        f"rule-version: {CURRENT_RULE_VERSION}", "rule-version: 1.3.8"
+    )
+    mirror.write_text(old_mirror, encoding="utf-8")
+    existing_backup = mirror.with_suffix(mirror.suffix + ".bak")
+    existing_backup.write_text("# 既有备份保留\n", encoding="utf-8")
+    existing_sidecar = mirror.with_suffix(mirror.suffix + ".new")
+    existing_sidecar.write_text("# 既有新模板副本保留\n", encoding="utf-8")
 
     assert main(["upgrade", "--project-dir", str(project), "--force"]) == 0
 
@@ -818,9 +834,20 @@ def test_cli_bootstrap_force_upgrade_force_preserve_contract(tmp_path, monkeypat
     ).stdout
     assert status == ""
 
-    # 安装镜像仍然更新并保留备份
-    assert mirror.read_text(encoding="utf-8") == "# 全局 agent 模板更新\n"
-    assert mirror.with_suffix(mirror.suffix + ".bak").read_text(encoding="utf-8") == old_mirror
+    # 安装镜像更新为 HostAdapter 同源规则，不采用本地全局旧模板；
+    # 用户区保留，既有 .bak/.new 保留，新备份使用下一空闲后缀。
+    mirrored = mirror.read_text(encoding="utf-8")
+    assert mirrored != "# 全局 agent 模板更新\n"
+    assert ROLE_RULES["manager"]["G"] in mirrored
+    for rule_id in ("M1", "M2", "M3", "M4"):
+        assert ROLE_RULES["manager"][rule_id] in mirrored
+    assert f"rule-version: {CURRENT_RULE_VERSION}" in mirrored
+    assert mirrored.count(custom_user_text) == 1
+    assert global_agent.read_text(encoding="utf-8") == "# 全局 agent 模板更新\n"
+    assert existing_backup.read_text(encoding="utf-8") == "# 既有备份保留\n"
+    new_backup = mirror.with_suffix(mirror.suffix + ".bak.1")
+    assert new_backup.read_text(encoding="utf-8") == old_mirror
+    assert existing_sidecar.read_text(encoding="utf-8") == "# 既有新模板副本保留\n"
 
 
 def test_cli_local_mfp_channel_and_guard_log_query(tmp_path, monkeypatch, capsys):

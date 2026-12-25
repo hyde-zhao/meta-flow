@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "meta-flow"
-version = "1.3.8"
+version = "1.5.0"
 description = "Meta Flow — AI project operating system with spec-driven delivery"
 readme = "README.md"
 license = "MIT"
@@ -31,11 +31,26 @@ Repository = "https://github.com/hyde-zhao/meta-flow"
 Issues = "https://github.com/hyde-zhao/meta-flow/issues"
 
 [tool.setuptools]
-packages = ["meta_flow", "meta_flow._standards"]
-package-dir = {meta_flow = "src/meta_flow", "meta_flow._standards" = "templates/standards"}
+packages = [
+    "meta_flow",
+    "meta_flow._standards",
+    "meta_flow._schemas",
+    "meta_flow.artifact_store",
+    "meta_flow.authority",
+    "meta_flow.goal_view",
+    "meta_flow.host_adapter",
+    "meta_flow.inventory",
+    "meta_flow.release_r5",
+    "meta_flow.roadmap_exit",
+    "meta_flow.state_store",
+    "meta_flow.task_flow",
+    "meta_flow.upgrade_r5",
+]
+package-dir = {meta_flow = "src/meta_flow", "meta_flow._standards" = "templates/standards", "meta_flow._schemas" = "templates/schemas"}
 
 [tool.setuptools.package-data]
 "meta_flow._standards" = ["*.md"]
+"meta_flow._schemas" = ["*.json"]
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6"]

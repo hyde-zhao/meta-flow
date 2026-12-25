@@ -8,8 +8,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import guard, roles
-from .install import InstallError, load_install_manifest
+from . import guard, install_r5, roles
+from .host_adapter.rules import ROLE_RULE_IDS, ROLE_RULES
+from .install import InstallError, _write_manifest, load_install_manifest
 from .workspace import registered_subprojects, resolve_contract
 
 START = "<!-- meta-flow:codex:start -->"
@@ -44,6 +45,14 @@ HOOKS = {
 }
 
 
+def _rules_for_legacy(role: str) -> str:
+    if role not in ROLE_RULES:
+        return ""
+    return "\n".join(
+        ROLE_RULES[role][rule_id] for rule_id in ROLE_RULE_IDS[role]
+    )
+
+
 def _instructions(text: str, role: str, remove: bool) -> str:
     if START in text or END in text:
         if text.count(START) != 1 or text.count(END) != 1 or text.index(START) > text.index(END):
@@ -54,6 +63,7 @@ def _instructions(text: str, role: str, remove: bool) -> str:
         before, after = "", text
     if remove:
         return before + after
+    rules = _rules_for_legacy(role)
     return (
         before
         + f"""{START}
@@ -62,6 +72,8 @@ def _instructions(text: str, role: str, remove: bool) -> str:
 在本目录启动独立 Codex 会话。先运行 `mf role --json`，确认角色为 {role}、
 会话 ID 与当前宿主一致且有 session-start 锚点。异常时暂停写入并检查 hooks。
 {GUIDANCE[role]}
+
+{rules}
 
 遵循任务包的读取、写入和验收边界。缺少输入时报告阻塞，不自行扩大权限。
 不要在同一会话切换角色或自审。独立评审需要不同 owner 和新会话。
@@ -97,6 +109,31 @@ def _hooks(text: str, remove: bool) -> str:
     return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
 
 
+def _canonical_artifact(path: Path, manifest: dict[str, Any]):
+    role = str(manifest.get("role") or "")
+    if role not in install_r5.ROLE_IDS:
+        return None
+    project_id, project_kind = install_r5.manifest_identity(manifest)
+    if not install_r5.canonical_ready(project_id, project_kind):
+        return None
+    recorded_host = str(manifest.get("host") or "")
+    has_claude = (
+        recorded_host in {"claude-code", "both"}
+        or (path / ".claude").exists()
+        or (path / "CLAUDE.md").exists()
+    )
+    host = "both" if has_claude else "codex"
+    artifact = install_r5.render_artifact(role, host, project_id, project_kind)
+    return artifact
+
+
+def _ensure_state_for_canonical(path: Path, manifest: dict[str, Any]) -> None:
+    if install_r5.load_legacy_state(path) is not None:
+        return
+    if (path / install_r5.MANIFEST_REL).is_file():
+        install_r5.write_legacy_state(path, manifest)
+
+
 def configure(
     project: Path, *, workspace: bool = False, remove: bool = False, dry_run: bool = False
 ) -> list[Path]:
@@ -111,30 +148,133 @@ def configure(
             if (path / ".meta-flow/install.yaml").is_file():
                 targets.append(path)
         targets.extend(item["path"] for item in registered_subprojects(contract))
-    changes: dict[Path, str] = {}
+    changes: dict[Path, bytes | None] = {}
+    state_updates: list[tuple[Path, dict[str, Any]]] = []
+    state_sources: dict[Path, dict[str, Any]] = {}
     for path in targets:
         if not path.resolve().is_relative_to(root):
             raise InstallError(f"工作区外的目录需单独指定 --project-dir: {path}")
-        role = load_install_manifest(path).get("role")
+        manifest = load_install_manifest(path)
+        role = manifest.get("role")
         if not isinstance(role, str) or role not in GUIDANCE:
             raise InstallError(f"无法识别安装角色: {path}")
+        artifact = _canonical_artifact(path, manifest) if not remove else None
         for target in (path / "AGENTS.md", path / ".codex/hooks.json"):
             if target.is_symlink() or target.parent.is_symlink():
                 raise InstallError(f"拒绝修改符号链接: {target}")
-            old = target.read_bytes().decode() if target.exists() else ""
+            old_bytes = target.read_bytes() if target.exists() else b""
+            old = old_bytes.decode("utf-8", errors="replace") if old_bytes else ""
+            new_bytes: bytes | None
             if target.name == "AGENTS.md":
-                new = _instructions(old, role, remove)
+                if artifact is not None:
+                    if remove:
+                        restored = install_r5.restore_agents_text(old, role)
+                        new_bytes = restored.encode("utf-8") if restored is not None else None
+                    else:
+                        target_text = artifact.file_map()["AGENTS.md"].text
+                        merged = install_r5.merge_agents_text(old, target_text, role)
+                        new_bytes = merged.encode("utf-8")
+                elif remove and (
+                    "<!-- mf:managed:start role=" in old
+                    or "<!-- mf:user:start id=custom -->" in old
+                ):
+                    restored = install_r5.restore_agents_text(old, role)
+                    new_bytes = restored.encode("utf-8") if restored is not None else None
+                else:
+                    new_text = _instructions(old, role, remove)
+                    new_bytes = new_text.encode("utf-8") if new_text else None
             else:
-                new = _hooks(old, remove)
-            if old != new:
-                changes[target] = new
+                if artifact is not None:
+                    hooks_bytes = artifact.file_map()[".codex/hooks.json"].content
+                    merged_hooks = install_r5.merge_codex_hooks(
+                        old if old_bytes else None, hooks_bytes, remove=remove
+                    )
+                    new_bytes = merged_hooks.get("content")
+                elif remove and (
+                    "mf hook codex-pretool" in old
+                    and "hooks" in old
+                    and START not in old
+                ):
+                    merged_hooks = install_r5.merge_codex_hooks(old, None, remove=True)
+                    new_bytes = merged_hooks.get("content")
+                else:
+                    new_text = _hooks(old, remove)
+                    new_bytes = new_text.encode("utf-8") if new_text else None
+            if new_bytes != old_bytes:
+                changes[target] = new_bytes
+        if artifact is not None and not remove:
+            # Metadata + skills are shared with the canonical Claude install.
+            for item in artifact.files:
+                if item.path not in {
+                    ".meta-flow/install.yaml",
+                    f".meta-flow/anchors/{role}.json",
+                    # skills are written by every host artifact
+                } and not item.path.startswith(".claude/skills/"):
+                    continue
+                target = path / item.path
+                if target.is_symlink() or target.parent.is_symlink():
+                    raise InstallError(f"拒绝修改符号链接: {target}")
+                old_bytes = target.read_bytes() if target.exists() else b""
+                if old_bytes != item.content:
+                    changes[target] = item.content
+            host_value = artifact.host
+            state_sources[path] = dict(manifest)
+            state_updates.append((path, {"host": host_value}))
+        if remove:
+            has_claude = (path / ".claude").exists() or (path / "CLAUDE.md").exists()
+            mf_host = str(manifest.get("host") or "")
+            if has_claude and mf_host in {"both", "codex"}:
+                role_artifact = install_r5.render_artifact(
+                    role,
+                    "claude-code",
+                    str(install_r5.manifest_identity(manifest)[0]),
+                    str(install_r5.manifest_identity(manifest)[1]),
+                )
+                for item in role_artifact.files:
+                    if item.path not in {
+                        ".meta-flow/install.yaml",
+                        f".meta-flow/anchors/{role}.json",
+                    }:
+                        continue
+                    target = path / item.path
+                    if target.is_symlink() or target.parent.is_symlink():
+                        raise InstallError(f"拒绝修改符号链接: {target}")
+                    old_bytes = target.read_bytes() if target.exists() else b""
+                    if old_bytes != item.content:
+                        changes[target] = item.content
+                state_updates.append((path, {"host": "claude-code"}))
+            elif (path / ".meta-flow/install.yaml").is_file() and mf_host in {
+                "both",
+                "codex",
+            }:
+                state_updates.append((path, {"host": None}))
     if not dry_run:
+        for path, fields in state_updates:
+            if fields.get("host") in {"both", "codex"} and path in state_sources:
+                _ensure_state_for_canonical(path, state_sources[path])
         for target, content in changes.items():
-            if content:
-                target.parent.mkdir(exist_ok=True)
-                target.write_bytes(content.encode())
+            if content is not None:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(content)
             else:
-                target.unlink()
+                if target.exists():
+                    target.unlink()
+        for path, fields in state_updates:
+            manifest = load_install_manifest(path)
+            changed_manifest = False
+            for key, value in fields.items():
+                if value is None:
+                    if key in manifest:
+                        manifest.pop(key, None)
+                        changed_manifest = True
+                elif manifest.get(key) != value:
+                    manifest[key] = value
+                    changed_manifest = True
+            if changed_manifest:
+                if install_r5.load_legacy_state(path) is not None:
+                    install_r5.write_legacy_state(path, manifest)
+                else:
+                    _write_manifest(path, manifest)
     return list(changes)
 
 

@@ -258,8 +258,13 @@ def _install_production_workspace(tmp_path, monkeypatch, name: str = "Demo"):
 
 @pytest.mark.parametrize("name", ["Demo", "meta-flow"])
 def test_install_maintainer_renders_by_project_kind(tmp_path, monkeypatch, name):
-    """A1：production/meta-flow 分别渲染正确模板并保留项目根 manager。"""
+    """A1：production/meta-flow 分别渲染正确同源规则并保留项目根 manager。"""
     from meta_flow import templates
+    from meta_flow.host_adapter import (
+        CURRENT_RULE_VERSION,
+        ROLE_RULES,
+        render_install_artifact,
+    )
 
     root, _contract, maintainer_dir, result = _install_production_workspace(
         tmp_path, monkeypatch, name
@@ -270,24 +275,17 @@ def test_install_maintainer_renders_by_project_kind(tmp_path, monkeypatch, name)
     assert project_id and project_id != "pending"
     kind = manifest["project_kind"]
     assert kind == ("production" if name == "Demo" else "meta-flow")
-    template = (
-        templates.AGENT_MAINTAINER_PRODUCTION
-        if kind == "production"
-        else templates.AGENT_MAINTAINER
+    artifact = render_install_artifact(
+        CURRENT_RULE_VERSION, "maintainer", "claude-code", kind, project_id
     )
-    claude_template = (
-        templates.MAINTAINER_PRODUCTION_CLAUDE
-        if kind == "production"
-        else templates.MAINTAINER_CLAUDE
-    )
+    assert artifact.ok, artifact.deny
     content = agent_path.read_text(encoding="utf-8")
-    assert content == _rendered(template, project_id)
-    from meta_flow.install import _managed_block
-
-    assert (
-        maintainer_dir / "CLAUDE.md"
-    ).read_text(encoding="utf-8") == _managed_block(
-        "maintainer", _rendered(claude_template, project_id)
+    assert content == artifact.file_map()[".claude/agents/maintainer.md"].text
+    for rule_id in ROLE_RULES["maintainer"]:
+        assert ROLE_RULES["maintainer"][rule_id] in content
+    assert f"项目（{kind}）" in content
+    assert (maintainer_dir / "CLAUDE.md").read_text(encoding="utf-8") == (
+        artifact.file_map()["CLAUDE.md"].text
     )
     assert manifest["template"] == templates.MAINTAINER_TEMPLATE_BY_KIND[kind]
     assert manifest["identity_status"] == "complete"
@@ -301,20 +299,28 @@ def test_install_maintainer_renders_by_project_kind(tmp_path, monkeypatch, name)
     assert maintainer_dir.parent.name == ".meta-flow"
     manager_agent = root / ".claude" / "agents" / "manager.md"
     assert manager_agent.is_file()
-    assert manager_agent.read_text(encoding="utf-8") == templates.AGENT_MANAGER
+    root_manifest = load_install_manifest(root)
+    manager_artifact = render_install_artifact(
+        CURRENT_RULE_VERSION,
+        "manager",
+        "claude-code",
+        kind,
+        str(root_manifest["project_id"]),
+    )
+    assert manager_artifact.ok, manager_artifact.deny
+    assert manager_agent.read_text(encoding="utf-8") == manager_artifact.file_map()[
+        ".claude/agents/manager.md"
+    ].text
+    for rule_id in ROLE_RULES["manager"]:
+        assert ROLE_RULES["manager"][rule_id] in manager_agent.read_text(
+            encoding="utf-8"
+        )
     assert (
         root / ".claude" / "settings.json"
     ).read_text(encoding="utf-8").count("maintainer") == 0
-    # 生产模板职责矩阵必需段落
+    # 生产项目 maintainer 规则必须包含职责与边界，且不得扩权到工具维护
     if kind == "production":
-        for marker in (
-            "生产项目 maintainer",
-            "本项目 meta-flow 流程/工具",
-            f"improvements/inbox/{project_id}/",
-            "mf improve push",
-            "不读写本机 meta-flow 源码",
-            "全局",
-        ):
+        for marker in ("生产项目仅诊断", "禁止跨项目", "写工具源码或全局", "用户明确授权"):
             assert marker in content, marker
         assert "你负责维护 meta-flow 源码" not in content
 
@@ -347,11 +353,12 @@ def test_install_maintainer_pending_placeholder(mf_env):
 
 
 def test_upgrade_rerenders_after_identity_backfill(mf_env):
-    """A2：workspace 身份回填后 mf upgrade 重渲染 production 模板与 digest。"""
+    """A2：workspace 身份回填后 mf upgrade 重渲染 production 同源规则与 digest。"""
     import yaml
 
     from meta_flow import templates
-    from meta_flow.install import _managed_block, upgrade_project
+    from meta_flow.host_adapter import CURRENT_RULE_VERSION, render_install_artifact
+    from meta_flow.install import upgrade_project
 
     install_dir = mf_env["install_dir"]
     install_root(
@@ -378,15 +385,21 @@ def test_upgrade_rerenders_after_identity_backfill(mf_env):
 
     upgrade_project(install_dir, force=True)
 
+    artifact = render_install_artifact(
+        CURRENT_RULE_VERSION,
+        "maintainer",
+        "claude-code",
+        "production",
+        "demo",
+    )
+    assert artifact.ok, artifact.deny
     content = (
         install_dir / ".claude" / "agents" / "maintainer.md"
     ).read_text(encoding="utf-8")
-    assert content == _rendered(templates.AGENT_MAINTAINER_PRODUCTION, "demo")
+    assert content == artifact.file_map()[".claude/agents/maintainer.md"].text
     assert (
         install_dir / "CLAUDE.md"
-    ).read_text(encoding="utf-8") == _managed_block(
-        "maintainer", _rendered(templates.MAINTAINER_PRODUCTION_CLAUDE, "demo")
-    )
+    ).read_text(encoding="utf-8") == artifact.file_map()["CLAUDE.md"].text
     manifest = load_install_manifest(install_dir)
     assert manifest["project_id"] == "demo"
     assert manifest["project_kind"] == "production"

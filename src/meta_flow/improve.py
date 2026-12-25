@@ -14,6 +14,7 @@ from typing import Any
 import yaml
 
 from . import __version__, global_store
+from .identity import PENDING
 from .workspace import resolve_contract
 
 MFP_DIR = "improvements"
@@ -239,8 +240,140 @@ def _project_kind_of(project: str | Path) -> str:
     return project_kind(project)
 
 
+def _identity_value(data: dict[str, Any], key: str) -> str:
+    """读取显式身份字段；空值与 pending 视为缺失（与 identity 语义一致）。"""
+    value = str(data.get(key) or "").strip()
+    return "" if value in {"", PENDING} else value
+
+
+def _load_install_manifest(project_path: Path) -> dict[str, Any] | None:
+    """统一读取安装记录（T025 S2 R2）。
+
+    canonical 安装的 ``install.yaml`` 是 HostAdapter schema3 精确字节，legacy
+    绑定字段（workspace_root/contract_dir 等）保存在 ``install-state.yaml``。
+    复用 ``install.load_install_manifest`` 公开入口，避免旧读取方直接解析
+    ``install.yaml`` 时丢失工作区/子项目绑定，也不改写 canonical 产物或摘要。
+    """
+    project_path = project_path.expanduser().resolve()
+    install_path = project_path / ".meta-flow" / "install.yaml"
+    state_path = project_path / ".meta-flow" / "install-state.yaml"
+    if not install_path.is_file() and not state_path.is_file():
+        return None
+    from .install import load_install_manifest
+
+    try:
+        manifest = load_install_manifest(project_path)
+    except Exception as exc:
+        code = getattr(exc, "code", 1)
+        raise ImproveError(str(exc), code if isinstance(code, int) else 1) from exc
+    if not isinstance(manifest, dict):
+        raise ImproveError(f"{install_path} 顶层必须是映射")
+    if state_path.is_file() and install_path.is_file():
+        canonical = _load(install_path)
+        for key in ("project_id", "project_kind"):
+            state_value = _identity_value(manifest, key)
+            canonical_value = _identity_value(canonical, key)
+            if state_value and canonical_value and state_value != canonical_value:
+                raise ImproveError(
+                    f"安装记录与 canonical 清单 {key} 不一致: "
+                    f"{state_path}={state_value} / {install_path}={canonical_value}",
+                    3,
+                )
+    return manifest
+
+
+def _registered_subproject_paths(workspace: Path, data: dict[str, Any]) -> set[Path]:
+    paths: set[Path] = set()
+    for item in data.get("subprojects") or []:
+        if not isinstance(item, dict):
+            continue
+        raw = str(item.get("path") or "").strip()
+        if not raw:
+            continue
+        candidate = Path(raw).expanduser()
+        resolved = (
+            candidate.resolve() if candidate.is_absolute() else (workspace / candidate).resolve()
+        )
+        paths.add(resolved)
+    return paths
+
+
+def _manifest_identity_binding(
+    project_path: Path, manifest: dict[str, Any]
+) -> tuple[Path, dict[str, Any]] | None:
+    """按受控清单校验并返回 (workspace_root, workspace_data)。
+
+    绑定错误、未注册子目录或安装记录与工作区身份不一致时 fail-closed，
+    不得用目录名或错绑的工作区推导 project_id（INV-1）。
+    """
+    project_path = project_path.expanduser().resolve()
+    raw_root = str(manifest.get("workspace_root") or "").strip()
+    declared_root = (
+        Path(raw_root).expanduser().resolve() if raw_root else None
+    )
+    workspace: Path | None = None
+    if declared_root is not None and (
+        declared_root / ".meta-flow" / "workspace.yaml"
+    ).is_file():
+        workspace = declared_root
+    if workspace is None:
+        from .workspace import find_workspace_root
+
+        workspace = find_workspace_root(project_path)
+    if workspace is None:
+        return None
+    workspace = workspace.expanduser().resolve()
+    data = _load(workspace / ".meta-flow" / "workspace.yaml")
+    if declared_root is not None and declared_root != workspace:
+        raise ImproveError(
+            f"安装记录 workspace_root={raw_root} 与实际工作区 {workspace} 不一致: "
+            f"{project_path}",
+            3,
+        )
+    if project_path != workspace:
+        registered = _registered_subproject_paths(workspace, data)
+        if project_path not in registered:
+            raise ImproveError(
+                "目录未在 workspace.yaml 注册为子项目（不得用目录名冒充工作区/项目身份）: "
+                f"{project_path}（workspace={workspace}）",
+                3,
+            )
+    workspace_pid = _identity_value(data, "project_id")
+    workspace_kind = _identity_value(data, "project_kind")
+    manifest_pid = _identity_value(manifest, "project_id")
+    manifest_kind = _identity_value(manifest, "project_kind")
+    if manifest_pid and workspace_pid and manifest_pid != workspace_pid:
+        raise ImproveError(
+            f"安装记录 project_id={manifest_pid} 与工作区 {workspace_pid} 绑定不一致: "
+            f"{project_path}",
+            3,
+        )
+    if manifest_kind and workspace_kind and manifest_kind != workspace_kind:
+        raise ImproveError(
+            f"安装记录 project_kind={manifest_kind} 与工作区 {workspace_kind} 绑定不一致: "
+            f"{project_path}",
+            3,
+        )
+    return workspace, data
+
+
+def _ancestor_installation(project_path: Path) -> Path | None:
+    """返回最近的祖先安装/工作区根（用于拒绝无自身清单的子目录冒充项目）。"""
+    for candidate in project_path.expanduser().resolve().parents:
+        if (candidate / ".meta-flow" / "workspace.yaml").is_file():
+            return candidate
+        if (candidate / ".meta-flow" / "install.yaml").is_file():
+            return candidate
+        if (candidate / ".meta-flow" / "role.yaml").is_file() and (
+            candidate / "workspace"
+        ).is_dir():
+            return candidate
+    return None
+
+
 def _workspace_root_for(project_path: Path) -> Path | None:
     """返回项目所属 workspace 根；standalone install 返回 None。"""
+    project_path = project_path.expanduser().resolve()
     local = project_path / ".meta-flow" / "workspace.yaml"
     if local.is_file():
         return project_path
@@ -259,17 +392,14 @@ def _workspace_root_for(project_path: Path) -> Path | None:
             candidate = (parent / registered).resolve() if registered else None
             if candidate == project_path.resolve():
                 return parent
-    install_path = project_path / ".meta-flow" / "install.yaml"
-    if install_path.is_file():
-        try:
-            data = _load(install_path)
-        except ImproveError:
-            return None
-        parent = data.get("workspace_root")
-        if parent:
-            candidate = Path(str(parent)).expanduser().resolve()
-            if (candidate / ".meta-flow" / "workspace.yaml").is_file():
-                return candidate
+    try:
+        manifest = _load_install_manifest(project_path)
+    except ImproveError:
+        return None
+    if manifest is not None:
+        binding = _manifest_identity_binding(project_path, manifest)
+        if binding is not None:
+            return binding[0]
     return None
 
 
@@ -442,17 +572,19 @@ def _project_meta(project: Path) -> tuple[str, Path | None]:
                 3,
             )
         return registered[0], _contract_workspace_root(project) or project
-    install_path = project / ".meta-flow" / "install.yaml"
-    if install_path.is_file():
-        install = _load(install_path)
-        parent = install.get("workspace_root")
-        if parent:
-            parent_path = Path(str(parent)).expanduser().resolve()
-            parent_local = parent_path / ".meta-flow" / "workspace.yaml"
-            if parent_local.is_file():
-                data = _load(parent_local)
-                return str(data.get("project_id") or parent_path.name), parent_path
+    manifest = _load_install_manifest(project)
+    if manifest is not None:
+        binding = _manifest_identity_binding(project, manifest)
+        if binding is not None:
+            workspace, data = binding
+            return str(data.get("project_id") or workspace.name), workspace
         return str(project.name), None
+    if _ancestor_installation(project) is not None:
+        raise ImproveError(
+            "目录缺少自身安装清单/工作区注册（不得用子目录名冒充项目身份）: "
+            f"{project}",
+            3,
+        )
     return project.name, None
 
 
@@ -514,14 +646,31 @@ def project_kind(project: str | Path) -> str:
         if kind in {"meta-flow", "production"}:
             return kind
         return derive_project_kind(project_id) or "production"
-    install_path = path / ".meta-flow" / "install.yaml"
-    if install_path.is_file():
-        data = _load(install_path)
-        pid = str(data.get("project_id") or "").strip()
-        kind = str(data.get("project_kind") or "").strip()
+    manifest = _load_install_manifest(path)
+    if manifest is not None:
+        binding = _manifest_identity_binding(path, manifest)
+        if binding is not None:
+            workspace, data = binding
+            kind = _identity_value(data, "project_kind") or _identity_value(
+                manifest, "project_kind"
+            )
+            pid = _identity_value(data, "project_id") or _identity_value(
+                manifest, "project_id"
+            )
+            if kind in {"meta-flow", "production"}:
+                return kind
+            return derive_project_kind(pid) or "production"
+        pid = _identity_value(manifest, "project_id")
+        kind = _identity_value(manifest, "project_kind")
         if kind in {"meta-flow", "production"}:
             return kind
         return derive_project_kind(pid) or "production"
+    if _ancestor_installation(path) is not None:
+        raise ImproveError(
+            "目录缺少自身安装清单/工作区注册（不得用子目录名冒充项目身份）: "
+            f"{path}",
+            3,
+        )
     return "production"
 
 
