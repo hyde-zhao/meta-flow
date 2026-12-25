@@ -30,6 +30,7 @@ PHASE_STATUS_VALUES = ("pending", "active", "exited", "closed", "done")
 
 LOCAL_META = Path(".meta-flow")
 INSTALL_REL = LOCAL_META / "install.yaml"
+INSTALL_STATE_REL = LOCAL_META / "install-state.yaml"
 LOCAL_WORKSPACE = LOCAL_META / "workspace.yaml"
 WORKSPACE_MANIFEST = "mf.workspace.yaml"
 CONTRACT_ROLE = LOCAL_META / "role.yaml"
@@ -90,6 +91,23 @@ def _load_yaml(path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise WorkspaceError(f"{path} 顶层必须是映射")
     return data
+
+
+def _has_install_record(directory: Path) -> bool:
+    return (directory / INSTALL_REL).is_file() or (
+        directory / INSTALL_STATE_REL
+    ).is_file()
+
+
+def _load_install_data(directory: Path) -> dict[str, Any]:
+    from .install import InstallError, load_install_manifest
+
+    try:
+        return load_install_manifest(directory)
+    except WorkspaceError:
+        raise
+    except InstallError as exc:
+        raise WorkspaceError(str(exc), getattr(exc, "code", 1)) from exc
 
 
 WORKSPACE_STATE_FORMAT_VERSION = 2
@@ -346,8 +364,8 @@ def _contract_path(
             identities["contract project.id"] = project.get("id")
     for directory in (root, contract):
         path = directory / INSTALL_REL
-        if path.is_file():
-            install = _load_yaml(path)
+        if _has_install_record(directory):
+            install = _load_install_data(directory)
             _check_install_binding(root, contract, install)
             identities[f"{path} project_id"] = install.get("project_id")
     if role_install is not None:
@@ -382,13 +400,22 @@ def resolve_contract(project: str | Path) -> Path:
         if workspace and resolve_contract(workspace) != project_path:
             raise WorkspaceError(f"契约目录 {project_path} 与工作区 {workspace} 绑定不一致", 3)
         return project_path
-    install = project_path / INSTALL_REL
-    if install.is_file():
-        install_data = _load_yaml(install)
+    if _has_install_record(project_path):
+        install_data = _load_install_data(project_path)
         workspace = find_workspace_root(project_path)
         parent = install_data.get("workspace_root")
-        if workspace is None and parent:
-            workspace = Path(str(parent)).expanduser().resolve()
+        if parent:
+            parent_path = Path(str(parent)).expanduser()
+            if not parent_path.is_absolute():
+                parent_path = project_path / parent_path
+            parent_path = parent_path.resolve()
+            if workspace is None:
+                workspace = parent_path
+            elif workspace != parent_path:
+                raise WorkspaceError(
+                    f"install.yaml workspace_root={parent} 与当前工作区 {workspace} 不一致，"
+                    "请核对 .meta-flow/workspace.yaml 和安装记录后重试", 3
+                )
         if workspace and (workspace / LOCAL_WORKSPACE).is_file():
             return _contract_path(
                 workspace, _load_local_workspace(workspace), role_install=install_data
@@ -1908,10 +1935,15 @@ def doctor_warnings(root: str | Path) -> list[str]:
         if not isinstance(item, dict):
             continue
         sub_path = Path(root, str(item.get("path") or "")).resolve()
-        sub_install = Path(sub_path, INSTALL_REL)
-        if not sub_install.is_file():
+        if not _has_install_record(sub_path):
             continue
-        sub_data = _load_optional_yaml(sub_install) or {}
+        try:
+            sub_data = _load_install_data(sub_path)
+        except WorkspaceError as exc:
+            warnings.append(
+                "子项目 " + str(item.get("id")) + " 安装绑定无法读取: " + str(exc)
+            )
+            continue
         missing = [
             field
             for field in ("workspace_root", "contract_dir")
@@ -2247,9 +2279,13 @@ def _project_identity_errors(
         errors.append(
             f"根安装 project_id={root_pid} 与 workspace project_id={project_id} 不一致"
         )
-    maintainer_install = root / ".meta-flow" / "maintainer" / INSTALL_REL
-    if maintainer_install.is_file():
-        maintainer_data = _load_optional_yaml(maintainer_install) or {}
+    maintainer_dir = root / ".meta-flow" / "maintainer"
+    if _has_install_record(maintainer_dir):
+        try:
+            maintainer_data = _load_install_data(maintainer_dir)
+        except WorkspaceError as exc:
+            errors.append(str(exc))
+            maintainer_data = {}
         maintainer_pid = str(maintainer_data.get("project_id") or "").strip()
         if maintainer_pid and maintainer_pid not in {"pending", project_id}:
             errors.append(
@@ -2283,10 +2319,10 @@ def doctor(root: str | Path) -> list[str]:
     root = Path(root).expanduser().resolve()
     errors: list[str] = []
     install_path = root / INSTALL_REL
-    if not install_path.is_file():
+    if not _has_install_record(root):
         return [f"缺少项目安装记录: {install_path}"]
     try:
-        install_data = _load_yaml(install_path)
+        install_data = _load_install_data(root)
     except WorkspaceError as exc:
         return [str(exc)]
     if install_data.get("role") != "manager":
@@ -2329,10 +2365,9 @@ def doctor(root: str | Path) -> list[str]:
     project_id = str(local.get("project_id") or "").strip()
     errors.extend(_project_identity_errors(root, contract, install_data, local))
 
-    designer_install = contract / INSTALL_REL
-    if designer_install.is_file():
+    if _has_install_record(contract):
         try:
-            designer_data = _load_yaml(designer_install)
+            designer_data = _load_install_data(contract)
         except WorkspaceError as exc:
             errors.append(str(exc))
         else:
@@ -2412,12 +2447,11 @@ def doctor(root: str | Path) -> list[str]:
         if not path.is_dir():
             errors.append(f"子项目目录不存在: {item.get('path')}")
             continue
-        sub_install = path / INSTALL_REL
-        if not sub_install.is_file():
+        if not _has_install_record(path):
             errors.append(f"子项目缺少安装记录: {path / INSTALL_REL}")
             continue
         try:
-            sub_data = _load_yaml(sub_install)
+            sub_data = _load_install_data(path)
         except WorkspaceError as exc:
             errors.append(str(exc))
             continue

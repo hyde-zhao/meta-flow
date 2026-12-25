@@ -172,17 +172,29 @@ def test_unbound_subproject_install_resolves_contract_and_task_commands(env, mon
     root, _contract, frontend = env["root"], env["contract"], env["frontend"]
     # GUARD-R11：已注册工作区内重装 worker 自动写入 workspace_root 与 contract_dir。
     install_worker(frontend, "frontend", force=True)
-    install_path = frontend.joinpath(
-        chr(46) + "meta-flow", "install" + chr(46) + "yaml"
-    )
-    manifest = yaml.safe_load(install_path.read_text(encoding="utf-8"))
+    from meta_flow.install import load_install_manifest
+
+    manifest = load_install_manifest(frontend)
     assert manifest["workspace_root"] == str(root.resolve())
     assert manifest["contract_dir"] == str(env["contract"].resolve())
-    # 模拟 1.0.3 旧安装：绑定为 null，但子项目仍在已注册工作区内。
-    manifest["workspace_root"] = None
-    manifest["contract_dir"] = None
-    install_path.write_text(
-        yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8"
+    # A2：本地机器路径只存权威本地状态，不写入受控规范清单。
+    canonical = yaml.safe_load(
+        frontend.joinpath(
+            chr(46) + "meta-flow", "install" + chr(46) + "yaml"
+        ).read_text(encoding="utf-8")
+    )
+    assert "workspace_root" not in canonical
+    assert "contract_dir" not in canonical
+    # 模拟旧安装：绑定为 null，但子项目仍在已注册工作区内（写权威本地状态）。
+    state_path = frontend.joinpath(
+        chr(46) + "meta-flow", "install-state" + chr(46) + "yaml"
+    )
+    assert state_path.is_file()
+    state = yaml.safe_load(state_path.read_text(encoding="utf-8"))
+    state["workspace_root"] = None
+    state["contract_dir"] = None
+    state_path.write_text(
+        yaml.safe_dump(state, sort_keys=False, allow_unicode=True), encoding="utf-8"
     )
     from meta_flow.workspace import doctor_warnings
 
@@ -221,6 +233,80 @@ def test_mismatched_workspace_binding_is_rejected(env, tmp_path):
 
     with pytest.raises(WorkspaceError, match="不一致"):
         resolve_contract(frontend)
+
+
+def test_same_identity_workspace_path_conflict_is_rejected(env, tmp_path):
+    """同一 project_id 的另一工作区路径也必须拒绝，不能因身份相同而静默跳过。"""
+    root, frontend = env["root"], env["frontend"]
+    other = tmp_path / "other-same-identity"
+    other.mkdir()
+    install_root(other)
+    workspace_init(other, "Demo")
+    assert (
+        yaml.safe_load((other / ".meta-flow" / "workspace.yaml").read_text(encoding="utf-8"))[
+            "project_id"
+        ]
+        == yaml.safe_load((root / ".meta-flow" / "workspace.yaml").read_text(encoding="utf-8"))[
+            "project_id"
+        ]
+    )
+    install_worker(frontend, "frontend", workspace_root=other, force=True)
+    from meta_flow.workspace import doctor, resolve_contract
+
+    with pytest.raises(WorkspaceError, match="workspace_root.*不一致"):
+        resolve_contract(frontend)
+    assert any(
+        "workspace_root" in item and "不一致" in item for item in doctor(root)
+    )
+    target = frontend / "src" / "main.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("print('front')\n", encoding="utf-8")
+    decision = guard.pretool_decision(_payload("Write", frontend, target))
+    assert decision is not None
+    assert "fail-closed" in decision["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+def test_legacy_subproject_install_binding_is_read(env):
+    """1.3.8 旧版仅 install.yaml：真实工作区绑定应正确读取且不误报缺失。"""
+    root, contract, frontend = env["root"], env["contract"], env["frontend"]
+    state_path = frontend.joinpath(
+        chr(46) + "meta-flow", "install-state" + chr(46) + "yaml"
+    )
+    if state_path.exists():
+        state_path.unlink()
+    legacy_install = frontend.joinpath(
+        chr(46) + "meta-flow", "install" + chr(46) + "yaml"
+    )
+    legacy_install.write_text(
+        yaml.safe_dump(
+            {
+                "schema": 1,
+                "role": "worker",
+                "project_id": "demo",
+                "project_kind": "production",
+                "install_scope": "subproject",
+                "project_dir": str(frontend),
+                "workspace_root": str(root.resolve()),
+                "contract_dir": str(contract.resolve()),
+                "delivery": "frontend",
+                "agents": ["worker", "reviewer"],
+                "files": [],
+                "claude": {"path": "CLAUDE.md", "managed_role": "worker"},
+            },
+            sort_keys=False,
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    from meta_flow.install import load_install_manifest
+    from meta_flow.workspace import doctor_warnings, resolve_contract
+
+    loaded = load_install_manifest(frontend)
+    assert loaded["workspace_root"] == str(root.resolve())
+    assert loaded["contract_dir"] == str(contract.resolve())
+    assert resolve_contract(frontend) == contract
+    warnings = doctor_warnings(root)
+    assert not any("子项目 frontend 安装记录缺少" in item for item in warnings)
 
 
 def test_binding_to_other_valid_workspace_rejected(env, tmp_path):

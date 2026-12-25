@@ -817,14 +817,10 @@ def remove_gitignore(project: Path) -> dict[str, Any]:
     return {"path": str(GITIGNORE_REL), "removed": True}
 
 
-def load_install_manifest(project: Path) -> dict[str, Any]:
-    base = Path(project).expanduser().resolve()
-    state = install_r5.load_legacy_state(base)
-    if state is not None:
-        return state
+def _read_install_file(base: Path) -> dict[str, Any] | None:
     path = base / INSTALL_REL
     if not path.is_file():
-        raise InstallError(f"缺少安装记录: {path}")
+        return None
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
     except yaml.YAMLError as exc:
@@ -832,6 +828,114 @@ def load_install_manifest(project: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise InstallError(f"{path} 顶层必须是映射")
     return data
+
+
+def _manifest_binding_root(base: Path) -> Path:
+    for candidate in (base, *base.parents):
+        if (candidate / ".meta-flow" / "workspace.yaml").is_file():
+            return candidate
+    return base
+
+
+def _manifest_binding_path(base: Path, raw: Any) -> Path:
+    root = _manifest_binding_root(base)
+    path = Path(str(raw)).expanduser()
+    if not path.is_absolute():
+        path = root / path
+    return path.resolve()
+
+
+def _manifest_conflict_error(message: str) -> Exception:
+    from .workspace import WorkspaceError
+
+    class _InstallManifestConflict(InstallError, WorkspaceError):
+        pass
+
+    return _InstallManifestConflict(message, 3)
+
+
+def _merge_install_manifests(
+    base: Path, canonical: dict[str, Any], state: dict[str, Any]
+) -> dict[str, Any]:
+    """Safely merge canonical install.yaml and local install-state.yaml.
+
+    Canonical (HostAdapter) manifest owns controlled identity fields; local
+    state owns machine binding paths. Conflicting security fields fail closed.
+    """
+
+    def conflict(field: str, left: Any, right: Any) -> None:
+        raise _manifest_conflict_error(
+            f"install.yaml {field}={left} 与本地安装状态 {field}={right} 不一致"
+            "，请核对 .meta-flow/workspace.yaml 和安装记录后重试"
+        )
+
+    for field in ("role", "delivery"):
+        left = str(canonical.get(field) or "").strip()
+        right = str(state.get(field) or "").strip()
+        if left and right and left != right:
+            conflict(field, left, right)
+    for field in ("project_id", "project_kind"):
+        left = str(canonical.get(field) or "").strip()
+        right = str(state.get(field) or "").strip()
+        if left == identity.PENDING:
+            left = ""
+        if right == identity.PENDING:
+            right = ""
+        if left and right and left != right:
+            conflict(field, left, right)
+    canonical_type = str(canonical.get("project_type") or "").strip()
+    state_kind = str(state.get("project_kind") or "").strip()
+    if (
+        canonical_type
+        and state_kind
+        and canonical_type != identity.PENDING
+        and state_kind != identity.PENDING
+        and canonical_type != state_kind
+    ):
+        conflict("project_kind", canonical_type, state_kind)
+    for field in ("workspace_root", "contract_dir"):
+        left_raw = canonical.get(field)
+        right_raw = state.get(field)
+        if not left_raw or not right_raw:
+            continue
+        if _manifest_binding_path(base, left_raw) != _manifest_binding_path(
+            base, right_raw
+        ):
+            conflict(field, left_raw, right_raw)
+    merged = dict(canonical)
+    merged.update(state)
+    # BUG-0069 / T053：canonical install.yaml（schema 3）是受管版本元数据的
+    # 权威来源；本地 legacy install-state.yaml 只能提供机器绑定路径与附加
+    # 状态，不得覆盖 canonical 的版本/入口控制字段，否则发布预检会把已落后
+    # 的根/子项目安装误判为最新，修复目标也会漏列。
+    for field in (
+        "schema",
+        "version",
+        "rule_version",
+        "tool_version",
+        "template_version",
+        "host",
+        "artifact_digest",
+        "rule_source_digest",
+        "install_scope",
+    ):
+        value = canonical.get(field)
+        if value is not None and str(value).strip() != "":
+            merged[field] = value
+    return merged
+
+
+def load_install_manifest(project: Path) -> dict[str, Any]:
+    base = Path(project).expanduser().resolve()
+    state = install_r5.load_legacy_state(base)
+    canonical = _read_install_file(base)
+    if state is None:
+        if canonical is None:
+            raise InstallError(f"缺少安装记录: {base / INSTALL_REL}")
+        return canonical
+    if canonical is None:
+        return state
+    return _merge_install_manifests(base, canonical, state)
 
 
 def refresh_install_files(project: str | Path) -> dict[str, Any]:

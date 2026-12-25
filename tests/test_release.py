@@ -212,22 +212,29 @@ def test_repository_version_single_source():
 
 
 def test_install_manifest_tool_version_sync(env):
-    """A4：安装后 install.yaml 的 tool_version 与源码版本一致。"""
+    """A4：安装后 install.yaml 的版本字段（schema 3）与源码版本一致。"""
     root, _contract = env
     manifest = yaml.safe_load((root / ".meta-flow" / "install.yaml").read_text(encoding="utf-8"))
-    assert manifest["tool_version"] == __version__
+    assert manifest["version"] == __version__
+    assert manifest["rule_version"] == __version__
+    assert manifest.get("tool_version", __version__) == __version__
 
 
 def test_upgrade_syncs_tool_version(env):
-    """A4：升级后 install.yaml 的 tool_version 重新同步到当前源码版本。"""
+    """A4：升级后 install.yaml 的版本字段重新同步到当前源码版本。"""
     root, _contract = env
     path = root / ".meta-flow" / "install.yaml"
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    data["tool_version"] = "0.0.0"
+    data["version"] = "0.0.0"
+    data["rule_version"] = "0.0.0"
+    if "tool_version" in data:
+        data["tool_version"] = "0.0.0"
     path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     upgrade_project(root)
     manifest = yaml.safe_load(path.read_text(encoding="utf-8"))
-    assert manifest["tool_version"] == __version__
+    assert manifest["version"] == __version__
+    assert manifest["rule_version"] == __version__
+    assert manifest.get("tool_version", __version__) == __version__
 
 
 def test_release_check_passes_when_sources_consistent(env, tmp_path):
@@ -1129,6 +1136,8 @@ def test_release_preflight_detects_pending_upgrade(env, tmp_path, target):
         project = root
     install_path = project / ".meta-flow" / "install.yaml"
     data = yaml.safe_load(install_path.read_text(encoding="utf-8"))
+    data["version"] = "0.0.0"
+    data["rule_version"] = "0.0.0"
     data["tool_version"] = "0.0.0"
     install_path.write_text(
         yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
@@ -1244,6 +1253,8 @@ def _write_maintainer_install(root, contract, *, tool_version):
             "workspace_root": str(root),
             "contract_dir": str(contract),
             "agents": ["manager", "maintainer", "reviewer"],
+            "version": tool_version,
+            "rule_version": tool_version,
             "tool_version": tool_version,
         }
     )
@@ -1311,6 +1322,8 @@ def test_release_preflight_fixes_only_failed_and_in_fixed_order(env, tmp_path):
         if not install_path.is_file():
             continue
         data = yaml.safe_load(install_path.read_text(encoding="utf-8"))
+        data["version"] = "0.0.0"
+        data["rule_version"] = "0.0.0"
         data["tool_version"] = "0.0.0"
         install_path.write_text(
             yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
@@ -1319,6 +1332,8 @@ def test_release_preflight_fixes_only_failed_and_in_fixed_order(env, tmp_path):
     maintainer = _write_maintainer_install(root, contract, tool_version="0.0.0")
     frontend_install = root / "frontend" / ".meta-flow" / "install.yaml"
     frontend_data = yaml.safe_load(frontend_install.read_text(encoding="utf-8"))
+    frontend_data["version"] = "0.0.0"
+    frontend_data["rule_version"] = "0.0.0"
     frontend_data["tool_version"] = "0.0.0"
     frontend_install.write_text(
         yaml.safe_dump(frontend_data, sort_keys=False, allow_unicode=True),

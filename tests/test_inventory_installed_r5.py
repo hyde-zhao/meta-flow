@@ -28,7 +28,7 @@ from typing import Any
 import pytest
 import yaml
 
-from meta_flow import codex, install, roles, templates
+from meta_flow import __version__, codex, install, roles, templates
 from meta_flow.global_store import bootstrap
 from meta_flow.install import install_root
 from meta_flow.inventory import (
@@ -1159,47 +1159,47 @@ def test_digest(isolated_machine: Path) -> None:
 
 def test_a2_candidate_template_digest(isolated_machine: Path) -> None:
     global_home = isolated_machine / "home" / ".meta-flow"
-    info = compute_candidate_template_manifest(global_home, "1.3.8")
-    assert info["version"] == "1.3.8"
+    info = compute_candidate_template_manifest(global_home, __version__)
+    assert info["version"] == __version__
     assert info["digest"]
     assert info["files"] > 0
-    assert info["tool_version"] == "1.3.8"
+    assert info["tool_version"] == __version__
     assert isinstance(info["template_version"], str)
 
     # Independent copy: same managed files -> same digest; modified template
     # file -> different digest; volatile metadata/backups/secrets excluded.
     copy_home = isolated_machine.parent / "candidate-copy"
     shutil.copytree(global_home, copy_home)
-    same = compute_candidate_template_manifest(copy_home, "1.3.8")
+    same = compute_candidate_template_manifest(copy_home, __version__)
     assert same["digest"] == info["digest"]
     (copy_home / "templates" / "standards" / "SECURITY.md").write_text(
         "tampered\n", encoding="utf-8"
     )
-    changed = compute_candidate_template_manifest(copy_home, "1.3.8")
+    changed = compute_candidate_template_manifest(copy_home, __version__)
     assert changed["digest"] != info["digest"]
     (copy_home / "templates" / "standards" / "SECURITY.md.bak").write_text(
         "backup\n", encoding="utf-8"
     )
     (copy_home / "credentials.json").write_text('{"token": "secret"}', encoding="utf-8")
-    after_noise = compute_candidate_template_manifest(copy_home, "1.3.8")
+    after_noise = compute_candidate_template_manifest(copy_home, __version__)
     assert after_noise["digest"] == changed["digest"]
 
     # Only managed trees are read; a secret file outside them never changes it.
-    before_secret = compute_candidate_template_manifest(copy_home, "1.3.8")
+    before_secret = compute_candidate_template_manifest(copy_home, __version__)
     (copy_home / "secrets.env").write_text("TOKEN=supersecret\n", encoding="utf-8")
-    after_secret = compute_candidate_template_manifest(copy_home, "1.3.8")
+    after_secret = compute_candidate_template_manifest(copy_home, __version__)
     assert after_secret["digest"] == before_secret["digest"]
 
     # Credential-like file names inside managed trees are excluded by name
     # without being read into the content digest.
-    before_managed_secret = compute_candidate_template_manifest(copy_home, "1.3.8")
+    before_managed_secret = compute_candidate_template_manifest(copy_home, __version__)
     (copy_home / "templates" / "credentials.json").write_text(
         '{"token": "managed-secret-t032"}', encoding="utf-8"
     )
     (copy_home / "agents" / ".env").write_text(
         "TOKEN=managed-env-secret\n", encoding="utf-8"
     )
-    after_managed_secret = compute_candidate_template_manifest(copy_home, "1.3.8")
+    after_managed_secret = compute_candidate_template_manifest(copy_home, __version__)
     assert after_managed_secret["digest"] == before_managed_secret["digest"]
     assert after_managed_secret["files"] == before_managed_secret["files"]
 
