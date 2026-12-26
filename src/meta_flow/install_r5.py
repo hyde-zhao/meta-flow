@@ -470,31 +470,30 @@ def _merge_hook_entries(
                 if isinstance(item, Mapping) and isinstance(item.get("command"), str)
             }
             matched = False
-            for entry in current:
+            for entry in list(current):
                 if not isinstance(entry, dict):
                     continue
                 entry_hooks = entry.get("hooks") if isinstance(entry.get("hooks"), list) else []
-                if any(
-                    isinstance(item, dict) and item.get("command") in commands
-                    for item in entry_hooks
-                ):
-                    if "matcher" in group:
-                        entry["matcher"] = group.get("matcher")
-                    else:
-                        entry.pop("matcher", None)
-                    kept = [
-                        item
-                        for item in entry_hooks
-                        if not (
-                            isinstance(item, dict)
-                            and item.get("command") in commands
-                            and item.get("type") == "command"
-                        )
-                    ]
-                    merged = [dict(item) for item in wanted_hooks] + kept
-                    entry["hooks"] = merged
-                    matched = True
-                    break
+                kept = [
+                    item for item in entry_hooks
+                    if not (
+                        isinstance(item, dict) and item.get("type") == "command"
+                        and item.get("command") in commands
+                    )
+                ]
+                if len(kept) == len(entry_hooks):
+                    continue
+                if matched:
+                    entry["hooks"] = kept
+                    if not kept:
+                        current.remove(entry)
+                    continue
+                if "matcher" in group:
+                    entry["matcher"] = group.get("matcher")
+                else:
+                    entry.pop("matcher", None)
+                entry["hooks"] = [dict(item) for item in wanted_hooks] + kept
+                matched = True
             if not matched:
                 current.append(dict(group))
 
@@ -644,8 +643,8 @@ def merge_codex_hooks(
         artifact_payload,
         events=("PreToolUse", "SessionStart"),
     )
-    if "version" in data and artifact_payload.get("version") is not None:
-        data["version"] = artifact_payload.get("version")
+    # Older mf releases wrote this metadata into the strict Codex schema.
+    data.pop("version", None)
     new_text = json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     if new_text == current_text:
         return {"action": "unchanged", "content": current_text.encode("utf-8")}
@@ -796,7 +795,13 @@ def install_artifact_files(
             else:
                 template_status = (
                     "customized"
-                    if not _is_unmodified(
+                    if not (
+                        item.kind == "role_rule" and preserve_user_content
+                        and target_bytes.startswith(b"---\n")
+                        and _only_user_changes(
+                            current_text, target_bytes.decode().partition("\n---\n\n")[2],
+                        )
+                    ) and not _is_unmodified(
                         current_text, rel, recorded, baseline, template_status=None
                     )
                     else "template_newer"

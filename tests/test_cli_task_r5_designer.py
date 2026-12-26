@@ -105,7 +105,11 @@ def test_protected_dispatch(tmp_path, monkeypatch, capsys):
     _write_yaml(path, raw)
     ws.use(monkeypatch, sid)
     cmd = _args(ws, ws.store_root, "worker", "r5", "state", "info")
-    _fail(capsys, cmd, rule="anchor_actor")
+    def reason():
+        return _fail(capsys, cmd, rule="anchor_actor")[1]["error"]["details"]["reason"]
+
+    assert reason() == "missing_assignment"
+    _fail(capsys, _args(ws, ws.store_root, "worker", "r5", "task", "list"), rule="anchor_actor")
     _fail(capsys, [*cmd, "--owner", "named"], rule="anchor_actor")
     folder = local_control.ROOT / sha256_hex(ws.project_id)
     folder.mkdir(parents=True)
@@ -122,7 +126,7 @@ def test_protected_dispatch(tmp_path, monkeypatch, capsys):
     order = dispatch(ws, sid, "named", issue, monkeypatch, capsys)
     assignment = json.loads(order.read_text())
     issue(order, "session", foreign=True)
-    _fail(capsys, cmd, rule="anchor_actor")
+    assert reason() == "invalid_signature"
     issue(order)
     _fail(capsys, cmd, rule="anchor_actor")
     issue(order, "session")
@@ -130,10 +134,10 @@ def test_protected_dispatch(tmp_path, monkeypatch, capsys):
     _fail(capsys, [*cmd, "--owner", "other"], rule="anchor_actor")
     order.write_text(json.dumps({**assignment, "role": "designer"}))
     issue(order, "session")
-    _fail(capsys, cmd, rule="anchor_actor")
+    assert reason() == "assignment_mismatch"
     order.write_text(json.dumps({**assignment, "expires": assignment["issued"]}))
     issue(order, "session")
-    _fail(capsys, cmd, rule="anchor_actor")
+    assert reason() == "assignment_time"
     order.write_text(json.dumps(assignment))
     issue(order, "session")
     path.write_bytes(path.read_bytes() + b"\n")

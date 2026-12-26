@@ -29,6 +29,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from .common import (
     canonical_digest,
     normalize_host,
@@ -432,6 +434,29 @@ def settings_document(role: str, version: str) -> bytes:
     )
 
 
+def valid_agent_header(text: str, role: str) -> bool:
+    lines = text.splitlines()
+    if not lines or lines[0] != "---":
+        return False
+    try:
+        header = yaml.safe_load("\n".join(lines[1:lines.index("---", 1)]))
+    except (ValueError, yaml.YAMLError):
+        return False
+    return (
+        isinstance(header, dict) and header.get("name") == role
+        and isinstance(header.get("description"), str) and bool(header["description"].strip())
+    )
+
+
+def invalid_codex_hooks_fields(payload: Any) -> str | None:
+    if not isinstance(payload, dict) or not isinstance(payload.get("hooks"), dict):
+        return "Codex hooks.json 缺少 hooks 对象。"
+    unknown = sorted(set(payload) - {"hooks", "description"})
+    if unknown:
+        return "Codex hooks.json 不支持顶层字段 " + ", ".join(unknown)
+    return None
+
+
 def codex_hooks_document(version: str) -> bytes:
     payload: dict[str, Any] = {
         "hooks": {
@@ -445,7 +470,6 @@ def codex_hooks_document(version: str) -> bytes:
                 {"hooks": [{"type": "command", "command": _SESSION_HOOK_COMMAND}]}
             ],
         },
-        "version": version,
     }
     return (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
@@ -567,6 +591,28 @@ def _normalize_artifact_host(host: Any) -> str | None:
     if text == "both":
         return "both"
     return normalize_host(text)
+
+
+def install_candidate_digest(
+    version: str, role: str, host: str, kind: str, project_id: str,
+    source_digest: str, files: list[InstallFile],
+) -> str:
+    """Hash managed files before adding the two anchors that store this digest."""
+    return "sha256:" + canonical_digest(
+        {
+            "schema": INSTALL_ARTIFACT_SCHEMA,
+            "version": version,
+            "role": role,
+            "host": host,
+            "project_kind": kind,
+            "project_id": project_id,
+            "source_digest": source_digest,
+            "files": [
+                item.identity()
+                for item in sorted(files, key=lambda entry: entry.path)
+            ],
+        }
+    )
 
 
 def render_install_artifact(
@@ -716,7 +762,10 @@ def render_install_artifact(
                     entry_path,
                     "role_rule",
                     "managed",
-                    _sectioned_entry_document(
+                    (
+                        f"---\nname: {normalized_role}\n"
+                        f"description: Meta Flow {normalized_role} 角色入口\n---\n\n"
+                    ).encode() + _sectioned_entry_document(
                         f"Meta Flow 角色入口（{normalized_role}）", result
                     ),
                     host="claude-code",
@@ -773,20 +822,9 @@ def render_install_artifact(
 
     source_digest = canonical_body_digest(normalized_role)
     if candidate_digest is None:
-        candidate_digest = "sha256:" + canonical_digest(
-            {
-                "schema": INSTALL_ARTIFACT_SCHEMA,
-                "version": version,
-                "role": normalized_role,
-                "host": normalized_host,
-                "project_kind": normalized_kind,
-                "project_id": normalized_project_id,
-                "source_digest": source_digest,
-                "files": [
-                    item.identity()
-                    for item in sorted(files, key=lambda entry: entry.path)
-                ],
-            }
+        candidate_digest = install_candidate_digest(
+            version, normalized_role, normalized_host, normalized_kind,
+            normalized_project_id, source_digest, files,
         )
 
     files.append(
@@ -1062,6 +1100,11 @@ def validate_install_artifacts(
             continue
         text = data.decode("utf-8", errors="replace")
         if item.kind in {"entry_doc", "role_rule"}:
+            if item.kind == "role_rule" and not valid_agent_header(text, artifact.role):
+                findings.append({
+                    "code": "AGENT_HEADER_INVALID", "path": item.path,
+                    "message": "Claude Agent 文件头缺失、角色不匹配或描述为空。",
+                })
             inner, marker, terminated = managed_entry_text(text)
             if marker is None:
                 findings.append(
@@ -1256,16 +1299,9 @@ def validate_install_artifacts(
                             "message": "hooks 含权限授予/放宽字段。",
                         }
                     )
-                version_value = payload.get("version") if isinstance(payload, Mapping) else None
-                if version_value not in (None, "") and str(version_value) != artifact.rule_version:
+                if error := invalid_codex_hooks_fields(payload):
                     findings.append(
-                        {
-                            "code": "VERSION_MISMATCH",
-                            "path": item.path,
-                            "message": (
-                                f"hooks version={version_value!r} 与 {artifact.rule_version!r} 不一致。"
-                            ),
-                        }
+                        {"code": "HOOKS_UNREADABLE", "path": item.path, "message": error}
                     )
         elif item.kind == "anchor" and item.path.endswith("install.yaml"):
             fields = parse_flat_yaml(text)

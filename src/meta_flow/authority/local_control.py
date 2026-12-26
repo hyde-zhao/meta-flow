@@ -114,16 +114,30 @@ def session_request(anchor: dict, host: str, digest: str) -> dict:
     }
 
 
+class MissingAssignment(ValueError):
+    """No assignment exists. An invalid or unsigned record is a separate failure."""
+
+
 def session_actor(anchor: dict, host: str, now: datetime, digest: str) -> str:
     """Old hosts can use an independently provisioned assignment for this session."""
     values = [anchor[k] for k in ("actor_id", "owner") if k in anchor]
     if not values:
         sid = anchor["session_id"]
         request = session_request(anchor, host, digest)
-        assignment, _ = approved(anchor["project_id"], "session-" + sha256_hex(sid), "session")
+        name = "session-" + sha256_hex(sid)
+        try:
+            assignment, _ = approved(anchor["project_id"], name, "session")
+        except FileNotFoundError as exc:
+            missing = Path(exc.filename).name if exc.filename else ""
+            if missing in {"allowed_signers", name + ".json.sig"}:
+                raise ValueError("missing approval signature or signers") from exc
+            if missing not in {ROOT.name, sha256_hex(anchor["project_id"]), name + ".json"}:
+                raise
+            raise MissingAssignment(name) from exc
+        if not current(assignment, now, 480):
+            raise ValueError("session assignment expired or outside validity")
         if (
-            not current(assignment, now, 480)
-            or any(assignment[k] != value for k, value in request.items())
+            any(assignment[k] != value for k, value in request.items())
             or set(assignment) != set(request) | {"actor_id", "issued", "expires"}
         ):
             raise ValueError("session assignment mismatch")

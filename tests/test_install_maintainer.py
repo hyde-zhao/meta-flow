@@ -34,6 +34,39 @@ def mf_env(tmp_path, monkeypatch):
     }
 
 
+def test_tool_maintainer_local_commands_and_event_identity(mf_env, monkeypatch):
+    from unittest.mock import Mock
+
+    from meta_flow import codex, roles
+
+    ws = mf_env["workspace"]
+    root = mf_env["install_dir"]
+    with (ws / ".meta-flow/workspace.yaml").open("a") as stream:
+        stream.write("project_id: meta-flow\nproject_kind: meta-flow\n")
+    install_root(root, agent="maintainer", workspace_root=ws, contract_dir=mf_env["contract"])
+    roles.session_start(root, session_id="local")
+    spy = Mock(wraps=roles.read_anchor)
+    monkeypatch.setattr(roles, "read_anchor", spy)
+
+    def run(command, sid="local", tool="Bash"):
+        spy.reset_mock()
+        result = codex.pretool(dict(cwd=str(root), session_id=sid, tool_name=tool,
+                                     tool_input={"command": command}))
+        assert spy.call_count == 1
+        return result
+
+    for command in ("git tag -l", "git remote -v", "uv tool list", "echo ok | tee",
+                    "mf install codex --dry-run", "mf bootstrap"):
+        assert run(command) is None, command
+    assert run("git tag -l && git push origin main")
+    assert run("cat <<'EOF'\ngit push origin main\nEOF") is None
+    assert run("cat <<'EOF'\ntext\nEOF\ngit push origin main")
+    assert run("mf install codex && curl https://example.invalid")
+    assert run("git status", "missing")
+    assert run("*** Begin Patch\n*** Add File: a\n+x\n*** Add File: b\n+y\n*** End Patch",
+               tool="apply_patch") is None
+
+
 def test_install_maintainer_into_meta_flow_dir(mf_env):
     ws = mf_env["workspace"]
     install_dir = mf_env["install_dir"]

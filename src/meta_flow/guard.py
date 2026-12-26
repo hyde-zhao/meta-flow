@@ -207,10 +207,9 @@ def _role_project_identity(
     role: str,
     role_root: Path | None,
     cwd: Path,
-    session_id: str | None,
+    anchor: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
     """ROLE-R03/R04：当前角色所属项目身份（锚点优先，其次安装/工作区记录）。"""
-    anchor = roles.read_anchor(cwd, session_id)
     if anchor is not None:
         ident = roles._anchor_identity(anchor)
         if ident and ident.get("project_id"):
@@ -224,9 +223,8 @@ def _role_project_identity(
     return identity.workspace_identity(cwd)
 
 
-def _anchor_identity_error(cwd: Path, session_id: str | None) -> str | None:
+def _anchor_identity_error(cwd: Path, anchor: dict[str, Any] | None) -> str | None:
     """锚点 project_id 与 cwd 工作区身份不一致 → guard fail-closed（ROLE-R04）。"""
-    anchor = roles.read_anchor(cwd, session_id)
     if anchor is None:
         return None
     anchor_identity = roles._anchor_identity(anchor)
@@ -428,10 +426,13 @@ def _resolve_role(cwd: Path, session_id: str | None = None) -> tuple[str, Path |
     ``MF_ROLE=designer`` 不得由 worker/manager 会话通过环境变量伪造，
     只有目录/锚点本身是 designer 时才生效（fail-closed）。
     """
-    detected_role, detected_root = detect_role(cwd)
-    anchor = roles.read_anchor(cwd, session_id)
+    return _event_role(cwd, roles.read_anchor(cwd, session_id))
+
+
+def _event_role(cwd: Path, anchor: dict[str, Any] | None) -> tuple[str, Path | None]:
     if anchor is not None:
         return anchor["role"], anchor["root"]
+    detected_role, detected_root = detect_role(cwd)
     env_role = roles.normalize_role(os.environ.get("MF_ROLE"))
     if env_role:
         if env_role == detected_role:
@@ -2770,6 +2771,34 @@ def _segment_runs_interpreter(name: str, rest: list[str]) -> bool:
     return False
 
 
+def _has_nested_execution(segment: str) -> bool:
+    quote = ""
+    escaped = False
+    for index, char in enumerate(segment):
+        if escaped:
+            escaped = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+        elif char == quote:
+            quote = ""
+        elif not quote and char in {"'", '"'}:
+            quote = char
+        elif quote != "'" and (char == "`" or segment.startswith("$(", index)):
+            return True
+        elif not quote and (char == "&" or segment.startswith(("<(", ">("), index)):
+            return True
+    return bool(quote or escaped)
+
+
+def _mf_literal_arguments(segment: str, name: str, rest: list[str]) -> bool:
+    """Only direct CLI arguments are data. Keep checking nested execution."""
+    if name not in {"mf", "mf.exe", "meta_flow", "meta_flow.cli"}:
+        return False
+    if _has_nested_execution(segment):
+        return False
+    return _help_only_command(segment) or rest[:1] == ["bug"]
+
+
 def _session_hook_command(command: str) -> bool:
     """识别实际执行段中的 SessionStart hook 调用（M1a/R4/R8）。
 
@@ -2787,6 +2816,8 @@ def _session_hook_command(command: str) -> bool:
         if program is None:
             continue
         name, rest = program
+        if _mf_literal_arguments(segment, name, rest):
+            continue
         if name in BASH_READ_COMMANDS or name in {"git", "gh"}:
             continue
         if not _segment_runs_interpreter(name, rest):
@@ -2808,6 +2839,8 @@ def _anchor_api_command(command: str) -> bool:
         if program is None:
             continue
         name, rest = program
+        if _mf_literal_arguments(segment, name, rest):
+            continue
         if name in BASH_READ_COMMANDS or name in {"git", "gh"}:
             continue
         if not _segment_runs_interpreter(name, rest):
@@ -3100,7 +3133,7 @@ def _help_only_command(command: str) -> bool:
 
     BUG-0023：help 混入文件重定向时不属于只读，仍走写路径校验。
     """
-    if _has_redirect_write(command):
+    if _has_redirect_write(command) or _has_nested_execution(command):
         return False
     if len(_command_segments(command)) != 1:
         return False
@@ -3111,7 +3144,8 @@ def _help_only_command(command: str) -> bool:
     _index, name, rest, _base = program
     if name not in {"mf", "mf.exe", "meta_flow", "meta_flow.cli"}:
         return False
-    return any(item in {"--help", "-h"} for item in rest)
+    options = rest[:rest.index("--")] if "--" in rest else rest
+    return any(item in {"--help", "-h"} for item in options)
 
 
 def _readonly_mf_command(command: str) -> bool:
@@ -3491,8 +3525,36 @@ def _external_program_at(
     return None
 
 
+def _maintenance_shell(command: str) -> str:
+    """A quoted cat heredoc contains literal file data, not shell commands."""
+    return re.sub(
+        r"""(?m)\A(?P<head>[ \t]*cat[ \t]+(?:>>?[ \t]*[\w./-]+[ \t]+)?)"""
+        r"""<<[ \t]*(?P<quote>['"])(?P<end>\w+)(?P=quote)[ \t]*\n"""
+        r"""(?s:.*?)^(?P=end)$""",
+        r"\g<head>",
+        command,
+    )
+
+
+def _local_maintenance_command(name: str, args: list[str]) -> bool:
+    """Classify one direct command only. Later segments still need inspection."""
+    if name == "git":
+        while len(args) >= 2 and args[0] == "-C":
+            args = args[2:]
+        return args in (
+            ["tag"], ["tag", "-l"], ["tag", "--list"], ["remote"],
+            ["remote", "-v"], ["remote", "--verbose"],
+        ) or args[:2] == ["remote", "get-url"]
+    if name == "uv":
+        return args in (["tool", "list"], ["tool", "dir"], ["python", "list"]) or (
+            len(args) >= 2 and args[0] == "pip" and args[1] in _PIP_READONLY_SUBCOMMANDS
+        )
+    return name == "mf" and args[:1] in (["install"], ["upgrade"], ["bootstrap"])
+
+
 def _external_action_info(
-    command: str, *, depth: int = 0, seen: set[str] | None = None
+    command: str, *, depth: int = 0, seen: set[str] | None = None,
+    local_maintenance: bool = False,
 ) -> tuple[str | None, bool]:
     """识别外部动作，并标记是否经 launcher 包装（MFP-0052）。
 
@@ -3512,6 +3574,8 @@ def _external_action_info(
         if program is None:
             continue
         index, name, rest, wrapped = program
+        if local_maintenance and not wrapped and _local_maintenance_command(name, rest):
+            continue
         if name == UNRESOLVABLE_PROGRAM:
             return "无法判定的 launcher 外部动作", True
         if name in BASH_SHELLS:
@@ -3609,6 +3673,8 @@ def _role_admin_action(command: str) -> str | None:
         _index, name, rest, _base = program
         if name not in {"mf", "mf.exe"}:
             continue
+        if _help_only_command(segment):
+            continue
         positional = [item.strip("'\"") for item in rest if not item.startswith("-")]
         if len(positional) >= 2 and (positional[0], positional[1]) in ROLE_ADMIN_ACTIONS:
             return f"mf {positional[0]} {positional[1]}"
@@ -3630,6 +3696,8 @@ def _archive_move_command_error(command: str, role: str) -> str | None:
             continue
         name, rest = program
         if name not in {"mf", "mf.exe", "meta_flow", "meta_flow.cli"}:
+            continue
+        if _help_only_command(segment):
             continue
         positional = [item.strip("'\"") for item in rest if not item.startswith("-")]
         if (
@@ -5205,7 +5273,7 @@ def _designer_contract_write(relative: str) -> bool:
     )
 
 
-def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
+def _bash_decision(payload: dict[str, Any], cwd: Path, anchor: dict[str, Any] | None) -> dict[str, Any] | None:
     """Bash 路径策略与审计（BUG-0014/R7/R8/R10/R11）。
 
     覆盖常见读写命令、重定向、引号/绝对路径，展开 `$HOME` 等变量并递归解析
@@ -5213,7 +5281,7 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
     deny。契约/交付/读预算 deny 区不放宽；本地 `.meta-flow/improvements/MFP-*.yaml`
     作为受控 write 白名单（带审计）。允许/拒绝持久化到 READ-LOG。
     """
-    role, role_root = _resolve_role(cwd, payload.get("session_id"))
+    role, role_root = _event_role(cwd, anchor)
     if role == "unbound":
         return None
     tool_input = payload.get("tool_input") or {}
@@ -5239,11 +5307,11 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
             )
         return None
     role_identity = _role_project_identity(
-        role, role_root, cwd, payload.get("session_id")
+        role, role_root, cwd, anchor
     )
     project_id = (role_identity or {}).get("project_id")
     project_kind = (role_identity or {}).get("project_kind")
-    anchor_error = _anchor_identity_error(cwd, payload.get("session_id"))
+    anchor_error = _anchor_identity_error(cwd, anchor)
     if anchor_error is not None:
         _audit_guard(
             contract,
@@ -5273,7 +5341,15 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
     authorized_external = False
     # ROLE-R18：外部/不可逆动作仅 manager/maintainer 可经用户确认授权执行；
     # designer/worker 不具备外部动作授权（git push 仍由 branch guard 校验当前分支）。
-    external, external_wrapped = _external_action_info(command)
+    local_maintenance = (
+        role == "maintainer" and project_kind == "meta-flow" and project_id == "meta-flow"
+        and anchor is not None and anchor.get("source") == "session-start"
+    )
+    if local_maintenance:
+        command = _maintenance_shell(command)
+    external, external_wrapped = _external_action_info(
+        command, local_maintenance=local_maintenance,
+    )
     if external == "python -c 外部动作":
         lowered = command.lower()
         if "git" in lowered and "push" in lowered:
@@ -5567,7 +5643,7 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
     )
     parsed_paths = audit_paths
 
-    if deny_reason is None and write_intent and not write_paths and not unsafe:
+    if not local_maintenance and write_intent and not write_paths and not unsafe:
         # R1/R6 返工：声明了写形态却解析不到写目标（如 sed -i 无文件、
         # sort -o 缺值）一律 fail-closed，不让“写意图”绕过写边界。
         deny_reason = (
@@ -5926,17 +6002,22 @@ def _bash_decision(payload: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
     return None
 
 
-def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
+def pretool_decision(
+    payload: dict[str, Any], *, anchor: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     tool = str(payload.get("tool_name") or "")
     cwd = Path(str(payload.get("cwd") or os.getcwd())).expanduser().resolve()
-    if tool == "Bash":
-        return _bash_decision(payload, cwd)
-    if tool not in READ_TOOLS | WRITE_TOOLS:
+    # Only the host adapter can supply a verified snapshot, never the event JSON.
+    if tool not in READ_TOOLS | WRITE_TOOLS | {"Bash"}:
         return None
+    if anchor is None:
+        anchor = roles.read_anchor(cwd, payload.get("session_id"))
+    if tool == "Bash":
+        return _bash_decision(payload, cwd, anchor)
     path = _hook_path(payload, cwd)
     if path is None:
         return None
-    role, role_root = _resolve_role(cwd, payload.get("session_id"))
+    role, role_root = _event_role(cwd, anchor)
     if role == "unbound":
         return None
     try:
@@ -5968,9 +6049,9 @@ def pretool_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
     audit_task = str(tasks[0].get("id")) if tasks else (
         str(reporting[0].get("id")) if reporting else "无"
     )
-    anchor_error = _anchor_identity_error(cwd, payload.get("session_id"))
+    anchor_error = _anchor_identity_error(cwd, anchor)
     role_identity = _role_project_identity(
-        role, role_root, cwd, payload.get("session_id")
+        role, role_root, cwd, anchor
     )
     project_id = (role_identity or {}).get("project_id")
     project_kind = (role_identity or {}).get("project_kind")

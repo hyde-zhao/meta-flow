@@ -89,7 +89,7 @@ def _hooks(text: str, remove: bool) -> str:
     if not isinstance(data, dict) or not isinstance(data.setdefault("hooks", {}), dict):
         raise InstallError("hooks.json 缺少 hooks 对象")
     events = data["hooks"]
-    changed = False
+    changed = data.pop("version", None) is not None
     for event, group in HOOKS.items():
         groups = events.get(event, [])
         if not isinstance(groups, list):
@@ -314,13 +314,14 @@ def pretool(payload: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(command, str) or not command.strip():
         return guard._deny("缺少 Codex 工具命令")
     if payload.get("tool_name") == "Bash":
-        return guard.pretool_decision(payload)
+        return guard.pretool_decision(payload, anchor=anchor)
     paths = _patch_paths(command) if payload.get("tool_name") == "apply_patch" else []
     if not paths:
         return guard._deny("无法确定 Codex 补丁写入路径")
     for path in paths:
         decision = guard.pretool_decision(
-            {**payload, "tool_name": "Edit", "tool_input": {"file_path": path}}
+            {**payload, "tool_name": "Edit", "tool_input": {"file_path": path}},
+            anchor=anchor,
         )
         if decision:
             return decision

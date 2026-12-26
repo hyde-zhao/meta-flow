@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from . import documents, errors, legacy_baseline
-from .baselines import MIGRATION_ONLY_VERSIONS
+from .baselines import MIGRATION_ONLY_VERSIONS, historical_codex_baseline
 from .digest import digest_bytes, object_digest
 from .errors import (
     UnsafePathError,
@@ -593,6 +594,11 @@ class PlanningMixin:
             version, dir_obs.role, dir_obs.host, dir_obs.project_kind,
             dir_obs.project_id,
         )
+        historical_files = {}
+        if from_version == "1.5.0":
+            historical_files = historical_codex_baseline(
+                dir_obs.role, dir_obs.host, dir_obs.project_kind, dir_obs.project_id,
+            )
         legacy_mode = legacy_baseline.is_real_legacy_install(
             dir_obs.root,
             role=dir_obs.role,
@@ -650,6 +656,21 @@ class PlanningMixin:
                 )
                 continue
             baseline_spec = baseline_manifest.get(rel)
+            # Accept only the exact historical mf rendering as an alternate baseline.
+            if baseline_spec and rel in historical_files:
+                historical = historical_files[rel]
+                if current.digest == digest_bytes(historical):
+                    baseline_spec = replace(baseline_spec, content=historical)
+                elif current.exists and candidate.kind == "role_rule":
+                    from ..install_r5 import _only_user_changes
+
+                    original = read_bytes(path)
+                    if candidate.content.endswith(historical) and _only_user_changes(
+                        original.decode(errors="replace"), historical.decode(),
+                    ):
+                        header = candidate.content.removesuffix(historical)
+                        baseline_spec = replace(baseline_spec, content=original)
+                        candidate = replace(candidate, content=header + original)
             if legacy_mode:
                 current_bytes: bytes | None = None
                 if current.exists and not current.is_dir:

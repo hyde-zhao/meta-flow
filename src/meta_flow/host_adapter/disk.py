@@ -26,6 +26,7 @@ from .artifacts import (
     extract_skill_references,
     extract_skill_version,
     extract_version_header,
+    invalid_codex_hooks_fields,
     lstat_no_symlinks,
     managed_entry_text,
     parse_flat_yaml,
@@ -33,6 +34,7 @@ from .artifacts import (
     parse_rule_paragraphs,
     safe_relative_parts,
     settings_session_hook,
+    valid_agent_header,
 )
 from .bind import bind
 from .common import normalize_host, normalize_role
@@ -624,6 +626,14 @@ def read_install_snapshot(
                 "mode": mode if mode is not None else 0o644,
             }
             text = _decode(data)
+            # Preserve the existing missing/legacy rule diagnostics for old installs.
+            if (
+                kind == "role-file" and extract_version_header(text) == CURRENT_RULE_VERSION
+                and not valid_agent_header(text, normalized_role)
+            ):
+                findings.append(_localized_finding(
+                    "AGENT_HEADER_INVALID", rel, "Claude Agent 文件头缺失、角色不匹配或描述为空。",
+                ))
             marker = extract_render_marker(text)
             if marker is not None and marker.get("host") != "claude-code":
                 findings.append(
@@ -699,6 +709,16 @@ def read_install_snapshot(
                         "hooks.json 不是合法 JSON。",
                     )
                 )
+            elif isinstance(payload, Mapping) and (
+                payload.get("permissions") or payload.get("grants")
+            ):
+                findings.append(
+                    _localized_finding(
+                        "BINDING_WIDENS_SCOPE", hooks_rel, "Codex hooks 含权限授予字段。",
+                    )
+                )
+            elif error := invalid_codex_hooks_fields(payload):
+                findings.append(_localized_finding("HOOKS_UNREADABLE", hooks_rel, error))
             hooks_entry = _hooks_entry(hooks_rel, host="codex", text=text)
             entries.append(hooks_entry)
             selection_chain.update(

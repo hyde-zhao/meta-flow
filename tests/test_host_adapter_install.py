@@ -64,6 +64,9 @@ def test_artifact_matches_real_install_selection_chain(tmp_path: Path) -> None:
     _write(root, claude)
     settings = json.loads((root / ".claude/settings.json").read_text(encoding="utf-8"))
     assert settings["agent"] == "worker"
+    agent = (root / ".claude/agents/worker.md").read_text()
+    assert agent.startswith("---\nname: worker\ndescription: ")
+    assert "\n---\n\n# Meta Flow" in agent
     assert "defaultAgent" not in settings
     assert "permissions" not in settings
     commands = {
@@ -83,6 +86,9 @@ def test_artifact_matches_real_install_selection_chain(tmp_path: Path) -> None:
     assert snapshot.selection_chain["role_file"] == ".claude/agents/worker.md"
     assert snapshot.selection_chain["session_start_hook"] == "mf hook session-start"
     assert snapshot.files[".claude/settings.json"]["mode"] == 0o644
+    (root / ".claude/agents/worker.md").write_text(agent.split("\n---\n", 1)[1])
+    broken = read_install_snapshot(root, role="worker", host="claude-code")
+    assert any(item["code"] == "AGENT_HEADER_INVALID" for item in broken.findings)
 
     codex = render_install_artifact(
         CURRENT_RULE_VERSION, "worker", "codex", "meta-flow", "meta-flow"

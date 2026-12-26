@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import dataclasses
 import enum
-import hashlib
 import platform
 import socket
 import sqlite3
@@ -34,7 +33,7 @@ from . import identity, roles
 from .artifact_store import ArtifactStore, default_store_root, project_home
 from .authority import Clock, SystemClock, TrustedBinding
 from .authority.first_home import check_local_home
-from .authority.local_control import session_actor, session_request
+from .authority.local_control import MissingAssignment, session_actor, session_request
 from .authority.registry import registry_db_path
 from .state_store import StateStore
 from .task_flow import (
@@ -227,46 +226,72 @@ def resolve_paths(
 
 
 def _original_anchor(anchor: dict, host: str) -> tuple[dict, str]:
+    """Use exactly the bytes selected and checked by roles.read_anchor."""
     try:
-        # Older read_anchor projections discard the optional principal fields.
-        # Only take them from the same verified SessionStart record.
-        if not anchor.get("actor_id") and not anchor.get("owner") and anchor.get("workspace_root"):
-            digest = hashlib.sha256(anchor["session_id"].encode()).hexdigest()[:32]
-            path = Path(anchor["workspace_root"]) / roles.ANCHOR_DIR / (digest + ".yaml")
-            if path.is_file():
-                content = path.read_bytes()
-                raw = yaml.safe_load(content)
-                keys = ("role", "root", "session_id", "source", "workspace_root",
-                        "project_id", "project_kind", "updated_at", "contract_dir")
-                if (path.resolve() != path or not isinstance(raw, dict)
-                        or any(str(raw.get(k)) != str(anchor.get(k)) for k in keys)
-                        or raw.get("host", host) != host):
-                    raise ValueError("session mismatch")
-                return raw, hashlib.sha256(content).hexdigest()
-        return anchor, ""
-    except (KeyError, TypeError, ValueError, OSError, yaml.YAMLError) as exc:
-        raise R5RuntimeError("DENIED", "宿主原锚点与会话不一致", rule="anchor_actor") from exc
+        path, raw, digest = anchor["_record"]
+        keys = ("role", "root", "session_id", "source", "workspace_root",
+                "project_id", "project_kind", "updated_at", "contract_dir")
+        mismatch = [key for key in keys if str(raw.get(key)) != str(anchor.get(key))]
+        if raw.get("host", host) != host:
+            mismatch.append("host")
+        if path.resolve() != path:
+            mismatch.append("path")
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise R5RuntimeError(
+            "DENIED", "无法读取原始 SessionStart 记录", rule="anchor_actor",
+            details={"reason": "missing_record"}, alternative="从绑定目录重启宿主会话",
+        ) from exc
+    if mismatch:
+        raise R5RuntimeError(
+            "DENIED", "宿主原锚点与会话不一致", rule="anchor_actor",
+            details={"reason": "anchor_mismatch", "fields": mismatch},
+            alternative="核对宿主和项目目录，从绑定目录启动新会话",
+        )
+    return raw, digest
 
 
-def _bound_actor(anchor: dict, host: str, owner: str | None) -> str:
+def _bound_actor(
+    anchor: dict, host: str, owner: str | None, *, manager_query: bool = False,
+) -> str:
+    original, digest = _original_anchor(anchor, host)
+    recovery = "运行 mf r5 state session-request，交独立用户核验并签发本次会话派发记录"
     try:
-        original, digest = _original_anchor(anchor, host)
         actor = session_actor(original, host, datetime.now(UTC), digest)
-        if owner is None or owner == actor:
-            return actor
-    except (KeyError, TypeError, ValueError, OSError, OverflowError, yaml.YAMLError):
-        pass
-    raise R5RuntimeError(
-        "DENIED", "宿主身份或受保护的派发记录缺失、过期或与 owner 不符",
-        target=anchor["session_id"], rule="anchor_actor",
-        alternative="核对本次具名身份，无名会话用 state session-request 交独立用户核验签发",
-    )
+    except MissingAssignment as exc:
+        if manager_query and anchor["role"] == "manager" and digest:
+            actor = "manager"
+        else:
+            raise R5RuntimeError(
+                "DENIED", "宿主锚点缺少 actor_id/owner，未找到本会话的签名派发记录",
+                target=anchor["session_id"], rule="anchor_actor", alternative=recovery,
+                details={"reason": "missing_assignment", "credential": str(exc) + ".json"},
+            ) from exc
+    except (KeyError, TypeError, ValueError, OSError, OverflowError, yaml.YAMLError) as exc:
+        reason, message = {
+            "session assignment expired or outside validity": ("assignment_time", "派发记录过期或有效期不合法"),
+            "session assignment mismatch": ("assignment_mismatch", "派发记录与本次会话锚点不匹配"),
+            "missing approval signature or signers": ("missing_signature", "缺少派发签名或 allowed_signers"),
+            "invalid user approval": ("invalid_signature", "派发记录签名无效"),
+            "missing or inconsistent actor": ("invalid_actor", "actor_id/owner 为空或不一致"),
+        }.get(str(exc), ("invalid_credential", "身份记录字段、权限或格式不符合要求"))
+        raise R5RuntimeError(
+            "DENIED", message, target=anchor["session_id"], rule="anchor_actor",
+            alternative=recovery, details={"reason": reason},
+        ) from exc
+    if owner is not None and owner != actor:
+        raise R5RuntimeError(
+            "DENIED", "--owner 与已核验身份不一致", target=anchor["session_id"],
+            rule="anchor_actor", alternative="省略 --owner 使用当前身份，或填写已核验的 owner",
+            details={"reason": "owner_mismatch"},
+        )
+    return actor
 
 
 def resolve_binding(
     paths: R5Paths,
     *,
     owner: str | None = None,
+    manager_query: bool = False,
 ) -> TrustedBinding:
     """Resolve the trusted identity from an existing host SessionStart anchor.
 
@@ -278,7 +303,7 @@ def resolve_binding(
     anchor, host = _session_context(paths)
     return TrustedBinding(
         project_id=paths.project_id,
-        actor_id=_bound_actor(anchor, host, owner),
+        actor_id=_bound_actor(anchor, host, owner, manager_query=manager_query),
         role=anchor["role"],
         session_id=anchor["session_id"],
         host=host,
@@ -295,7 +320,11 @@ def unsigned_session_request(paths: R5Paths) -> dict:
     try:
         return session_request(original, host, digest)
     except (KeyError, TypeError, ValueError) as exc:
-        raise R5RuntimeError("DENIED", "仅支持完整无名宿主锚点", rule="anchor_actor") from exc
+        raise R5RuntimeError(
+            "DENIED", "会话请求仅支持完整无名宿主锚点", rule="anchor_actor",
+            details={"reason": "named_or_incomplete_anchor"},
+            alternative="具名会话可直接使用宿主身份。字段缺失时从绑定目录重启宿主",
+        ) from exc
 
 
 def _session_context(paths: R5Paths) -> tuple[dict, str]:
@@ -312,7 +341,7 @@ def _session_context(paths: R5Paths) -> tuple[dict, str]:
             ),
         )
     try:
-        anchor = roles.read_anchor(paths.project_dir, session_id=sid)
+        anchor = roles.read_anchor(paths.project_dir, session_id=sid, include_record=True)
     except roles.RoleError as exc:
         raise R5RuntimeError(
             "DENIED",
@@ -444,7 +473,7 @@ def resolve_target_binding(
             alternative="先确认任务提交记录中的 owner/role 后再开启返工轮次",
         )
     try:
-        anchor = roles.read_anchor(paths.project_dir, session_id=sid)
+        anchor = roles.read_anchor(paths.project_dir, session_id=sid, include_record=True)
     except roles.RoleError as exc:
         raise R5RuntimeError(
             "DENIED",
@@ -673,7 +702,13 @@ def runtime_session(
 ) -> Iterator[R5Runtime]:
     """Resolve identity/roles (zero writes on denial) then open the runtime."""
     paths = resolve_paths(args.project_dir, store_root=getattr(args, "store_root", None))
-    binding = resolve_binding(paths, owner=getattr(args, "owner", None))
+    manager_query = (
+        getattr(args, "r5_task_action", None) == "list"
+        or getattr(args, "r5_state_action", None) == "inspect-first"
+    )
+    binding = resolve_binding(
+        paths, owner=getattr(args, "owner", None), manager_query=manager_query,
+    )
     action = str(
         getattr(args, "r5_task_action", "")
         or getattr(args, "r5_state_action", "")

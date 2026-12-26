@@ -147,11 +147,14 @@ def user_anchor_path(start: Path) -> Path | None:
     return root / ANCHOR_DIR / USER_ANCHOR_NAME if root is not None else None
 
 
-def _load_anchor_file(path: Path, workspace: Path) -> dict[str, Any] | None:
+def _load_anchor_file(
+    path: Path, workspace: Path, *, include_record: bool = False,
+) -> dict[str, Any] | None:
     if not path.is_file():
         return None
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        content = path.read_bytes()
+        data = yaml.safe_load(content.decode("utf-8")) or {}
     except (yaml.YAMLError, OSError):
         return None
     if not isinstance(data, dict):
@@ -167,6 +170,7 @@ def _load_anchor_file(path: Path, workspace: Path) -> dict[str, Any] | None:
     if source not in ANCHOR_SOURCES:
         return None
     return {
+        **({"_record": (path, data, hashlib.sha256(content).hexdigest())} if include_record else {}),
         "role": role,
         "root": role_root,
         "cwd": str(data.get("cwd") or ""),
@@ -204,7 +208,9 @@ def _anchor_contract(workspace: Path, role_root: Path, contract_dir: str | None)
     return contract
 
 
-def read_anchor(start: Path, session_id: str | None = None) -> dict[str, Any] | None:
+def read_anchor(
+    start: Path, session_id: str | None = None, *, include_record: bool = False,
+) -> dict[str, Any] | None:
     """读取当前会话锚点；无 session_id 时只认用户 TTY 显式切换，fail-closed。
 
     多会话：不同 session_id 的 SessionStart 文件互不覆盖；同一 session 的
@@ -217,7 +223,7 @@ def read_anchor(start: Path, session_id: str | None = None) -> dict[str, Any] | 
     sid = current_session_id(session_id)
     candidates: list[dict[str, Any]] = []
     if sid is not None:
-        item = _load_anchor_file(_session_file(root, sid), root)
+        item = _load_anchor_file(_session_file(root, sid), root, include_record=include_record)
         if item is not None:
             candidates.append(item)
     user_item = _load_anchor_file(root / ANCHOR_DIR / USER_ANCHOR_NAME, root)

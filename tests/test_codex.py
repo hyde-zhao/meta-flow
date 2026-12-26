@@ -22,6 +22,34 @@ def root(tmp_path, monkeypatch):
     return project
 
 
+def test_manager_help_and_bug_evidence_are_data(root):
+    roles.session_start(root, session_id="manager")
+
+    def check(command):
+        return codex.pretool({
+            "cwd": str(root), "session_id": "manager", "tool_name": "Bash",
+            "tool_input": {"command": command},
+        })
+
+    for command in (
+        "mf role --json; mf hook session-start --help",
+        "mf hook session-start -h && mf role --json",
+        "mf role grant --help; mf hook session-start --help | head",
+        "mf bug new --steps 'mf role --json; mf hook session-start --help'",
+        "mf bug new --actual 'mf hook session-start 和 meta_flow.roles.write_anchor 被拒绝'",
+        "mf bug new --actual '$(mf hook session-start)'",
+    ):
+        assert check(command) is None, command
+    for command in (
+        "mf role --json; mf hook session-start",
+        "mf hook session-start -h && mf hook session-start",
+        "mf bug new --actual 'help'; mf hook session-start",
+        'mf bug new --actual "$(mf hook session-start)"',
+        "mf hook session-start -- --help",
+    ):
+        assert check(command), command
+
+
 def test_install_roundtrip(root, monkeypatch):
     monkeypatch.chdir(root)
     claude = (root / ".claude/settings.json").read_bytes()
@@ -94,7 +122,7 @@ def test_patch_all_paths_and_move(monkeypatch):
     )
     seen = []
 
-    def check(payload):
+    def check(payload, *, anchor):
         path = payload["tool_input"]["file_path"]
         seen.append(path)
         if path == "forbidden":

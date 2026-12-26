@@ -260,6 +260,41 @@ def _registry(ws):
     return registry_db_path(ws.project_id, ws.store_root / "projects" / ws.project_id / "protected")
 
 
+def test_manager_queries_with_only_host_anchor(legacy, monkeypatch, capsys):
+    import yaml
+
+    ws, run, _, _ = legacy
+    for sid in ("manager-first", "manager-next"):
+        path = ws.manager_anchor(sid)
+        raw = yaml.safe_load(path.read_text())
+        del raw["actor_id"]
+        _write_yaml(path, raw)
+        for options in ((), ("--owner", "manager")):
+            assert run(sid, "task", "list", *options)["tasks"]
+        assert run(sid, "state", "inspect-first")["candidate"]["principal"]["session"] == sid
+        mismatch = run(sid, "task", "list", "--owner", "other", deny=True)
+        assert mismatch["details"]["reason"] == "owner_mismatch"
+        denied = run(sid, "state", "prepare-first", deny=True)
+        assert denied["rule"] == "anchor_actor"
+        assert denied["details"]["reason"] == "missing_assignment"
+        assert "session-request" in denied["alternative"]
+
+    # Reproduce the workspace-root Codex invocation without --project-dir.
+    from meta_flow import roles
+
+    _write_yaml(ws.root / ".meta-flow/install.yaml", {
+        "role": "manager", "project_id": ws.project_id, "project_kind": "production",
+        "workspace_root": str(ws.root), "contract_dir": str(ws.contract),
+    })
+    monkeypatch.chdir(ws.root)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+    monkeypatch.setenv("CODEX_THREAD_ID", "codex-manager")
+    assert roles.session_start(ws.root, session_id="codex-manager")["role"] == "manager"
+    for cmd in (["task", "list"], ["task", "list", "--owner", "manager"],
+                ["state", "inspect-first"]):
+        assert _ok(capsys, ["r5", *cmd, "--store-root", str(ws.store_root)])["ok"]
+
+
 @pytest.mark.parametrize("legacy", ["136"], indirect=True)
 def test_verified_136_receipts(legacy, monkeypatch, capsys):
     ws, run, made, resume = legacy

@@ -7,12 +7,13 @@ There is deliberately no dependency on 1.4.0 between 1.3.7/1.3.8 and 1.5.0.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from meta_flow.host_adapter.artifacts import (
     INSTALL_SKILLS,
     codex_hooks_document,
+    install_candidate_digest,
     render_install_artifact,
     settings_document,
     skill_document,
@@ -114,8 +115,36 @@ def _settings_json(version: str, role: str) -> bytes:
     return settings_document(role, version)
 
 
-def _hooks_json(version: str) -> bytes:
-    return codex_hooks_document(version)
+def historical_codex_baseline(
+    role: str, host: str, project_kind: str, project_id: str,
+) -> dict[str, bytes]:
+    """Recover the pre-fix 1.5.0 host files and their exact anchor digests."""
+    version = "1.5.0"
+    artifact = render_install_artifact(version, role, host, project_kind, project_id)
+    old_hooks = historical_hooks_json(version)
+    files = [
+        replace(item, content=old_hooks) if item.kind == "hooks"
+        else replace(item, content=item.content.split(b"\n---\n\n", 1)[1])
+        if item.kind == "role_rule" else item
+        for item in artifact.files if item.kind != "anchor"
+    ]
+    digest = install_candidate_digest(
+        version, role, host, project_kind, project_id, artifact.source_digest, files,
+    )
+    old = render_install_artifact(
+        version, role, host, project_kind, project_id, candidate_digest=digest,
+    )
+    return {
+        **{item.path: item.content for item in files if item.kind in {"hooks", "role_rule"}},
+        **{item.path: item.content for item in old.files if item.kind == "anchor"},
+    }
+
+
+def historical_hooks_json(version: str) -> bytes:
+    """Reproduce pre-fix bytes for baseline comparisons only."""
+    payload = json.loads(codex_hooks_document(version))
+    payload["version"] = version
+    return (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode()
 
 
 def _install_yaml(
@@ -241,7 +270,7 @@ class ManifestRegistry:
                 if not (version == "1.3.7"):
                     files[".codex/hooks.json"] = FileSpec(
                         ".codex/hooks.json", "hooks", MANAGED,
-                        _hooks_json(version), 0o644, version=version,
+                        historical_hooks_json(version), 0o644, version=version,
                     )
 
         files[".meta-flow/install.yaml"] = FileSpec(
