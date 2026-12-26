@@ -22,3 +22,7 @@ __pycache__/
 .ruff_cache/
 *.bak
 # <<< meta-flow install mirror <<<
+
+# Meta Flow 的本地 Codex 入口
+/AGENTS.md
+/.codex/hooks.json
