@@ -19,6 +19,7 @@ from typing import Any
 from . import cli_r5
 from .artifact_store import ArtifactError
 from .runtime_r5 import (
+    EXECUTION_ROLES,
     R5Runtime,
     R5RuntimeError,
     ensure_roles,
@@ -46,6 +47,7 @@ from .task_flow import (
     normalize_path,
     read_task_submit_records,
 )
+from .task_flow.production import execution_preflight
 
 _MANAGER_RESULTS = frozenset(
     {
@@ -83,7 +85,7 @@ def _register_task(subparsers: Any) -> None:
     create_p.add_argument("--stage", default="S1", help="当前实施阶段 ID")
     create_p.add_argument("--round", type=int, default=0)
     create_p.add_argument("--owner-role", default="worker")
-    create_p.add_argument("--task-owner", default="worker", help="任务卡初始 owner 字段")
+    create_p.add_argument("--task-owner", help="任务卡初始 owner，默认使用获派角色")
     create_p.add_argument("--allowed-path", action="append", default=None)
     create_p.add_argument("--scope-path", action="append", default=None)
     create_p.add_argument("--verify-scope", action="append", default=None)
@@ -94,7 +96,7 @@ def _register_task(subparsers: Any) -> None:
     create_p.add_argument("--review-required", action="store_true")
     create_p.set_defaults(func=cli_r5.command(_task_create))
 
-    start_p = task_sub.add_parser("start", help="领取当前阶段唯一租约（worker）")
+    start_p = task_sub.add_parser("start", help="获派 Worker 或 Designer 领取当前阶段唯一租约")
     _add_task_common(start_p)
     start_p.add_argument("task_id")
     start_p.add_argument("--stage", default=None)
@@ -709,8 +711,10 @@ def _task_create(args: argparse.Namespace) -> dict[str, Any]:
         verify_scope = tuple(args.verify_scope or ())
         verify_commands = tuple(args.verify_command or ())
         obligations = tuple(args.obligation or ())
-        review_stage = args.review_stage
+        review_stage = args.review_stage or ("S2" if args.owner_role == "designer" else None)
         review_mode = args.review_mode or ("independent" if review_stage else "manager")
+        if review_stage == args.stage or (args.owner_role == "designer" and review_mode != "independent"):
+            raise R5RuntimeError("DENIED", "需独立复核阶段", rule="independent_review_stage")
         review_required = bool(review_stage) or bool(args.review_required)
         if review_required and review_mode == "independent" and not review_stage:
             raise R5RuntimeError(
@@ -752,7 +756,7 @@ def _task_create(args: argparse.Namespace) -> dict[str, Any]:
             open=True,
             rev=0,
             result=ResultKind.IN_PROGRESS.value,
-            owner=args.task_owner,
+            owner=args.task_owner or args.owner_role,
             owner_role=args.owner_role,
             stage=args.stage,
             round=args.round,
@@ -776,7 +780,7 @@ def _task_create(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _task_start(args: argparse.Namespace) -> dict[str, Any]:
-    with runtime_session(args, required_roles=("worker",)) as runtime:
+    with runtime_session(args, required_roles=EXECUTION_ROLES) as runtime:
         task = runtime.flow.task(runtime.project_id, args.task_id)
         stage = args.stage or task.stage
         round_no = args.round if args.round is not None else task.current_round
@@ -805,7 +809,7 @@ def _task_start(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _task_heartbeat(args: argparse.Namespace) -> dict[str, Any]:
-    with runtime_session(args, required_roles=("worker",)) as runtime:
+    with runtime_session(args, required_roles=EXECUTION_ROLES) as runtime:
         task = runtime.flow.task(runtime.project_id, args.task_id)
         current = _require_current_lease(runtime, args.task_id)
         now = runtime.now()
@@ -852,7 +856,7 @@ def _task_heartbeat(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _task_submit(args: argparse.Namespace) -> dict[str, Any]:
-    with runtime_session(args, required_roles=("worker",)) as runtime:
+    with runtime_session(args, required_roles=EXECUTION_ROLES) as runtime:
         task = runtime.flow.task(runtime.project_id, args.task_id)
         current = _require_current_lease(runtime, args.task_id)
         if args.lease_id and args.lease_id != current.lease_id:
@@ -887,7 +891,7 @@ def _task_submit(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _task_withdraw(args: argparse.Namespace) -> dict[str, Any]:
-    with runtime_session(args, required_roles=("worker",)) as runtime:
+    with runtime_session(args, required_roles=EXECUTION_ROLES) as runtime:
         receipt = runtime.flow.Withdraw(
             args.submission_id,
             expected_rev=args.expected_rev,
@@ -1188,6 +1192,7 @@ def _task_resolve(args: argparse.Namespace) -> dict[str, Any]:
                     )
                 target_binding = resolve_target_binding(
                     paths,
+                    prior_sessions=tuple(s.session_id for s in probe_task.submissions),
                     session_id=args.new_session_id or "",
                     actor_id=submission.owner,
                     role=submission.owner_role,
@@ -1487,7 +1492,8 @@ def _task_preflight(args: argparse.Namespace) -> dict[str, Any]:
             stage,
             actor=_actor(runtime),
         )
-        return {"ok": True, "project": runtime.project_id, "preflight": result.to_dict()}
+        payload = execution_preflight(runtime.production, task, result, runtime.binding, runtime.now())
+        return {"ok": True, "project": runtime.project_id, "preflight": payload}
 
 
 def register(subparsers: Any) -> None:

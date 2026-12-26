@@ -66,6 +66,7 @@ def _write_anchor(
     source: str = "session-start",
     session_id_in_file: str | None = None,
     filename: str | None = None,
+    actor: str | None = None,
 ) -> Path:
     """Write an isolated fixture anchor inside tmp workspace (never real)."""
     root_resolved = workspace_root.resolve()
@@ -78,6 +79,7 @@ def _write_anchor(
     assert target.resolve().is_relative_to(root_resolved)
     data = {
         "schema": 3,
+        "actor_id": actor or f"{role}-1",
         "role": role,
         "root": str(root_path.resolve()),
         "cwd": str(root_path.resolve()),
@@ -662,6 +664,8 @@ def test_state(
     retry = _ok(capsys, start_args)["lease"]
     assert retry["lease_id"] == lease1["lease_id"]
     assert retry["fence"] == lease1["fence"]
+    ws.worker_anchor("sess-second", actor="worker-2")
+    ws.use(monkeypatch, "sess-second")
     _, leaked = _fail(
         capsys,
         _args(
@@ -680,6 +684,7 @@ def test_state(
         error_code="CONFLICT",
     )
     assert leaked["error"]["details"].get("authority_code") == "LEASE_HELD"
+    ws.use(monkeypatch, "sess-worker")
     shown = _ok(
         capsys,
         _args(ws, store_root, "worker", "r5", "task", "show", "T1", owner="worker-1"),
@@ -1556,12 +1561,13 @@ def test_scope(
 def test_positive_cli_chain(tmp_path: Path) -> None:
     ws = _make_workspace(tmp_path, "proj-chain")
     store_root = tmp_path / "chain-private"
+    ws.worker_anchor(actor="worker-chain")
 
     init = _proc_ok(
         _proc(
             ws,
             "sess-worker",
-            _args(ws, store_root, "worker", "r5", "state", "init", owner="worker-1"),
+            _args(ws, store_root, "worker", "r5", "state", "init", owner="worker-chain"),
         )
     )
     assert init["initialized"] is True

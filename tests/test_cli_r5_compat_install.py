@@ -338,7 +338,13 @@ def test_binding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> Non
     )
     with pytest.raises(improve.ImproveError) as canonical_mismatch:
         improve.project_identity(canon_alpha)
-    assert "canonical 清单" in str(canonical_mismatch.value)
+    # The local installation check can reject the conflicting pair before
+    # canonical workspace resolution. Both diagnostics identify this boundary.
+    message = str(canonical_mismatch.value)
+    assert "canonical 清单" in message or (
+        "install.yaml project_id=other" in message
+        and "本地安装状态 project_id=demo 不一致" in message
+    )
 
     # Negative: subdirectory cannot impersonate workspace/registered subproject.
     rogue = project / "rogue"

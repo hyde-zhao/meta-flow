@@ -61,17 +61,25 @@ def to_authority_task(task: TaskState) -> Any:
     if owner in _ROLE_TOKENS or owner == "":
         owner = None
     stage_state = task.stage_state(task.stage)
-    terminal = stage_state is not None and stage_state.status in {
-        "completed",
-        "rejected",
-        "cancelled",
-    }
+    # Implicit legacy cards are worker-only. Review never grants write scope.
+    executor = stage_state.executor_role if stage_state else "worker"
+    assigned = (
+        task.owner_role == executor
+        and (not task.stages or stage_state is not None)
+        and (stage_state is None or (
+            stage_state.kind in {"implement", "design"}
+            and stage_state.status in {"ready", "in_progress"}
+            and stage_state.round == task.current_round
+            and stage_state.owner_role == executor
+        ))
+    )
     dispatchable = (
         task.open
         and task.close is None
         and not task.frozen
         and task.result not in {"escalated", "awaiting_user"}
-        and not terminal
+        and assigned
+        and not task.superseded_by
     )
     return AuthorityTaskState(
         task_id=task.task_id,
@@ -83,6 +91,7 @@ def to_authority_task(task: TaskState) -> Any:
         open=bool(task.open and task.close is None),
         dispatchable=bool(dispatchable),
         owner=owner,
+        executor_role=executor if assigned else "",
         title=task.title,
     )
 

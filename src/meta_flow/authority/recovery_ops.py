@@ -33,6 +33,15 @@ from .recovery import (
 class RecoveryMixin:
     """Methods composed into :class:`AuthorityService`."""
 
+    def _check_home_operator(self, binding: TrustedBinding) -> None:
+        self._check_binding(binding)
+        if binding.role == "designer":
+            raise AuthorityDenied(
+                "design stage rights do not include home operations",
+                code=Code.ROLE_MISMATCH, obj=self.project_id, rule="home_operator",
+                alternative="use the authorized home operator", evidence=binding.role,
+            )
+
     def initialize_new_project(
         self,
         binding: TrustedBinding,
@@ -45,7 +54,7 @@ class RecoveryMixin:
         initialized as new: it requires a registered MoveHome handoff or
         old-end isolation.
         """
-        self._check_binding(binding)
+        self._check_home_operator(binding)
         if not empty_business:
             raise AuthorityDenied(
                 "existing business data cannot initialize as a new project",
@@ -290,7 +299,7 @@ class RecoveryMixin:
         binding: TrustedBinding,
         evidence: RecoveryEvidence,
     ) -> RecoveryReceipt:
-        self._check_binding(binding)
+        self._check_home_operator(binding)
         if not isinstance(evidence, RecoveryEvidence):
             raise AuthorityDenied(
                 "recovery evidence is required",

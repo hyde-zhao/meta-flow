@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import hashlib
 import platform
 import socket
 import sqlite3
@@ -27,9 +28,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from . import identity, roles
 from .artifact_store import ArtifactStore, default_store_root, project_home
 from .authority import Clock, SystemClock, TrustedBinding
+from .authority.first_home import check_local_home
+from .authority.local_control import session_actor, session_request
+from .authority.registry import registry_db_path
 from .state_store import StateStore
 from .task_flow import (
     ProductionTaskFlow,
@@ -41,7 +47,7 @@ R5_TASK_FLOW_DB = "task_flow.sqlite"
 R5_PROTECTED_DIR = "protected"
 R5_ARTIFACTS_DIR = "artifacts"
 DEFAULT_TTL_SECONDS = 300.0
-EXECUTION_ROLES: tuple[str, ...] = ("worker",)
+EXECUTION_ROLES: tuple[str, ...] = ("worker", "designer")
 
 
 class R5RuntimeError(Exception):
@@ -220,6 +226,43 @@ def resolve_paths(
     )
 
 
+def _original_anchor(anchor: dict, host: str) -> tuple[dict, str]:
+    try:
+        # Older read_anchor projections discard the optional principal fields.
+        # Only take them from the same verified SessionStart record.
+        if not anchor.get("actor_id") and not anchor.get("owner") and anchor.get("workspace_root"):
+            digest = hashlib.sha256(anchor["session_id"].encode()).hexdigest()[:32]
+            path = Path(anchor["workspace_root"]) / roles.ANCHOR_DIR / (digest + ".yaml")
+            if path.is_file():
+                content = path.read_bytes()
+                raw = yaml.safe_load(content)
+                keys = ("role", "root", "session_id", "source", "workspace_root",
+                        "project_id", "project_kind", "updated_at", "contract_dir")
+                if (path.resolve() != path or not isinstance(raw, dict)
+                        or any(str(raw.get(k)) != str(anchor.get(k)) for k in keys)
+                        or raw.get("host", host) != host):
+                    raise ValueError("session mismatch")
+                return raw, hashlib.sha256(content).hexdigest()
+        return anchor, ""
+    except (KeyError, TypeError, ValueError, OSError, yaml.YAMLError) as exc:
+        raise R5RuntimeError("DENIED", "宿主原锚点与会话不一致", rule="anchor_actor") from exc
+
+
+def _bound_actor(anchor: dict, host: str, owner: str | None) -> str:
+    try:
+        original, digest = _original_anchor(anchor, host)
+        actor = session_actor(original, host, datetime.now(UTC), digest)
+        if owner is None or owner == actor:
+            return actor
+    except (KeyError, TypeError, ValueError, OSError, OverflowError, yaml.YAMLError):
+        pass
+    raise R5RuntimeError(
+        "DENIED", "宿主身份或受保护的派发记录缺失、过期或与 owner 不符",
+        target=anchor["session_id"], rule="anchor_actor",
+        alternative="核对本次具名身份，无名会话用 state session-request 交独立用户核验签发",
+    )
+
+
 def resolve_binding(
     paths: R5Paths,
     *,
@@ -232,6 +275,30 @@ def resolve_binding(
     anchor root, project identity and session id to match the current host
     session and target project.
     """
+    anchor, host = _session_context(paths)
+    return TrustedBinding(
+        project_id=paths.project_id,
+        actor_id=_bound_actor(anchor, host, owner),
+        role=anchor["role"],
+        session_id=anchor["session_id"],
+        host=host,
+        machine_id=local_machine_id(),
+        source="session-start",
+        anchor_valid=True,
+    )
+
+
+def unsigned_session_request(paths: R5Paths) -> dict:
+    """Diagnostic only. No TrustedBinding or runtime is constructed here."""
+    anchor, host = _session_context(paths)
+    original, digest = _original_anchor(anchor, host)
+    try:
+        return session_request(original, host, digest)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise R5RuntimeError("DENIED", "仅支持完整无名宿主锚点", rule="anchor_actor") from exc
+
+
+def _session_context(paths: R5Paths) -> tuple[dict, str]:
     sid = roles.current_session_id()
     if not sid:
         raise R5RuntimeError(
@@ -280,7 +347,7 @@ def resolve_binding(
             alternative="在当前宿主会话重新启动以获取匹配的 SessionStart 锚点；禁止复用旧会话锚点",
         )
     anchor_root = Path(str(anchor.get("root") or "")).expanduser().resolve()
-    if anchor_root != paths.project_dir:
+    if not anchor.get("root") or anchor_root != paths.project_dir:
         raise R5RuntimeError(
             "DENIED",
             f"会话锚点根 {anchor_root} 与 --project-dir {paths.project_dir} 不一致",
@@ -326,7 +393,7 @@ def resolve_binding(
             alternative="在角色对应目录运行并使用该目录的 SessionStart 锚点",
         )
     host = roles.current_host()
-    if host not in {"claude-code", "codex"}:
+    if host not in {"claude-code", "codex"} or anchor.get("host", host) != host:
         raise R5RuntimeError(
             "DENIED",
             f"无法识别宿主: {host}",
@@ -334,19 +401,7 @@ def resolve_binding(
             rule="host_unknown",
             alternative="在受支持的宿主会话中运行",
         )
-    actor_id = str(owner).strip() if owner is not None else ""
-    if not actor_id:
-        actor_id = f"{role}-{sid[:8]}"
-    return TrustedBinding(
-        project_id=paths.project_id,
-        actor_id=actor_id,
-        role=role,
-        session_id=sid,
-        host=host,
-        machine_id=local_machine_id(),
-        source="session-start",
-        anchor_valid=True,
-    )
+    return anchor, host
 
 
 def resolve_target_binding(
@@ -354,13 +409,14 @@ def resolve_target_binding(
     *,
     session_id: str,
     actor_id: str,
+    prior_sessions: Sequence[str] = (),
     role: str | None = None,
     host: str | None = None,
 ) -> TrustedBinding:
     """Resolve a trusted binding for an existing host session anchor (read-only).
 
     Used only by Manager rework to bind the new round's lease to the target
-    worker session.  It never creates or modifies anchors and validates source,
+    execution session. It never creates or modifies anchors and validates source,
     session id, project, project kind and anchor role against the target owner.
     """
     sid = str(session_id or "").strip()
@@ -371,6 +427,12 @@ def resolve_target_binding(
             target="new_session_id",
             rule="target_session_required",
             alternative="提供存在真实 SessionStart 锚点的目标 worker 会话 ID；不接受自报角色",
+        )
+    if sid in prior_sessions:
+        raise R5RuntimeError(
+            "DENIED", "返工必须使用未参与旧轮提交的新会话",
+            target=sid, rule="fresh_rework_session",
+            alternative="由获派执行者启动新宿主会话",
         )
     target_actor = str(actor_id or "").strip()
     if not target_actor:
@@ -451,7 +513,21 @@ def resolve_target_binding(
             rule="target_anchor_role_mismatch",
             alternative="选择与任务 owner_role 匹配的目标会话",
         )
-    anchor_host = str(host or "").strip() or roles.current_host()
+    target_root = Path(str(anchor.get("root") or "")).resolve()
+    target_identity = identity.identity_for_path(target_root) or {}
+    target_install = identity.install_identity(target_root) or {}
+    current_anchor = roles.read_anchor(paths.project_dir, session_id=roles.current_session_id())
+    if (not current_anchor or not anchor.get("root") or not target_root.is_dir()
+            or target_identity.get("project_id") != paths.project_id
+            or (target_install.get("role") and target_install["role"] != anchor_role)
+            or any(current_anchor.get(key) and (
+                not anchor.get(key) or Path(anchor[key]).resolve() != Path(current_anchor[key]).resolve()
+            ) for key in ("contract_dir", "workspace_root"))):
+        raise R5RuntimeError(
+            "DENIED", "目标角色目录或契约绑定与当前项目不匹配", target=sid,
+            rule="target_install_binding", alternative="从获派项目角色目录启动目标会话",
+        )
+    anchor_host = str(anchor.get("host") or host or roles.current_host()).strip()
     if anchor_host not in {"claude-code", "codex"}:
         raise R5RuntimeError(
             "DENIED",
@@ -462,7 +538,7 @@ def resolve_target_binding(
         )
     return TrustedBinding(
         project_id=paths.project_id,
-        actor_id=target_actor,
+        actor_id=_bound_actor(anchor, anchor_host, target_actor),
         role=anchor_role,
         session_id=sid,
         host=anchor_host,
@@ -526,6 +602,14 @@ def open_runtime(
             )
     clock_obj = clock or SystemClock()
     try:
+        check_local_home(paths)
+        registry_file = registry_db_path(paths.project_id, paths.protected_dir)
+        if paths.db_path.is_file() and paths.db_path.stat().st_size and not registry_file.is_file():
+            raise R5RuntimeError(
+                "UNCERTAIN", "已有业务库缺少原受保护登记，禁止补造首次写点证明",
+                target=paths.project_id, rule="state_store_unavailable",
+                alternative="核实原登记、交接或旧端隔离后恢复",
+            )
         production = open_production_task_flow(
             project_id=paths.project_id,
             project_dir=paths.project_dir,
@@ -539,6 +623,18 @@ def open_runtime(
             default_ttl_seconds=default_ttl_seconds,
             execution_roles=execution_roles,
         )
+        try:
+            registry = production.authority.registry
+            with registry.transaction(immediate=False) as conn:
+                meta = registry.meta(conn)
+                active = meta["state"] == "active"
+                if active:
+                    registry.require_fresh(conn)
+                check_local_home(paths, registry, reserve=active and "first_receipt" not in meta,
+                                 required="first_receipt" in meta or "first_plan" in meta)
+        except Exception:
+            production.state_store.close()
+            raise
     except R5RuntimeError:
         raise
     except (sqlite3.Error, OSError) as exc:
@@ -587,6 +683,18 @@ def runtime_session(
         or getattr(args, "command", "")
     )
     ensure_roles(binding, required_roles, action)
+    if action in {"inspect-first", "prepare-first", "activate-first"}:
+        db = registry_db_path(paths.project_id, paths.protected_dir)
+        prefix = db.name.removesuffix(".registry.sqlite3")
+        files = (paths.db_path, db, db.with_name(prefix + ".registration.json"),
+                 db.with_name(prefix + ".secret.key"))
+        if any(not p.is_file() or p.resolve() != p or p.stat().st_nlink != 1
+               or not p.stat().st_size for p in files):
+            raise R5RuntimeError(
+                "UNCERTAIN", "缺少可验证的原始业务库、登记、标记或本机密钥",
+                target=paths.project_id, rule="original_files_required",
+                alternative="只读核查原机备份和迁移回执，不重建登记或密钥",
+            )
     runtime = open_runtime(paths, binding, extra_bindings=extra_bindings)
     try:
         yield runtime

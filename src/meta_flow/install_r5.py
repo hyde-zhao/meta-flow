@@ -273,6 +273,16 @@ def _user_body(text: str) -> str | None:
     return found[1]
 
 
+def _only_user_changes(current: str, target: str) -> bool:
+    if current.count(USER_START) != 1 or current.count(USER_END) != 1:
+        return False
+    if current.index(USER_START) > current.index(USER_END):
+        return False
+    actual = _split_markers(current, USER_START, USER_END)
+    expected = _split_markers(target, USER_START, USER_END)
+    return bool(actual and expected and actual[::2] == expected[::2])
+
+
 def _decode_user_body(body: str) -> str:
     if body.startswith("\n"):
         return body[1:]
@@ -777,7 +787,9 @@ def install_artifact_files(
                 final_text = target_bytes.decode("utf-8")
                 template_status = "create"
                 action = "create"
-            elif current == target_bytes:
+            elif current == target_bytes or (
+                preserve_user_content and _only_user_changes(current_text, target_bytes.decode())
+            ):
                 final_text = current_text
                 template_status = "identical"
                 action = "unchanged"
@@ -831,12 +843,16 @@ def install_artifact_files(
                 final_bytes = current
                 action = "unchanged"
                 template_status = "identical"
-            elif _is_unmodified(
-                current_text or "", rel, recorded, baseline, template_status=None
-            ):
+            elif current == baseline.get(rel):
                 final_bytes = target_bytes
                 action = "update"
                 template_status = "template_newer"
+            elif item.policy == "managed":
+                # Unknown same-name files are not proof of an earlier install.
+                info.update(action="conflict", reason="正式技能内容冲突，请核对后修复")
+                conflicts.append(rel)
+                infos.append(info)
+                continue
             else:
                 # Preserve customised skill / protected reviewer skill bytes.
                 final_bytes = current
@@ -1075,7 +1091,7 @@ def build_candidate_manifest(
                         "version": version,
                         "sha256": hashlib.sha256(item.content).hexdigest(),
                     }
-                    if item.policy == "protected":
+                    if item.policy in {"protected", "managed"}:
                         spec["roles"] = [role]
                     current = skills.setdefault(name, spec)
                     if "roles" in current:

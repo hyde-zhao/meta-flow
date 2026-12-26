@@ -1403,6 +1403,9 @@ def test_install_entry_reuse_interface(tmp_path: Path) -> None:
     assert snap.metadata["schema"] == "3"
     assert snap.metadata["rule_version"] == CURRENT_RULE_VERSION
     assert {skill["name"] for skill in snap.skills} == {
+        "design-option-compare",
+        "requirement-mapping",
+        "joint-verification-plan",
         "skill-a",
         "skill-b",
         "skill-c",

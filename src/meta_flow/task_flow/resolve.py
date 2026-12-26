@@ -203,6 +203,14 @@ def check_close_conflicts(
 
 def review_satisfied(task: TaskState) -> tuple[bool, str]:
     review_stages = [s for s in task.stages if s.kind == "review"]
+    sub = task.current_submission()
+    if sub and sub.owner_role == "designer":
+        if (not review_stages or task.review_mode != "independent"
+                or not sub.review_claimed_by or not sub.review_claimed_session
+                or any(s.round != task.current_round for s in review_stages)
+                or any(s.owner == sub.review_claimed_by or s.session_id == sub.review_claimed_session
+                       for s in task.submissions)):
+            return False, "Designer submission requires independent review for this round"
     if review_stages:
         for stage in review_stages:
             if stage.status != StageStatus.COMPLETED.value:
@@ -243,7 +251,7 @@ def validate_reviewer_independence(
             target=submission.submission_id,
             rule="actor_authorized",
         )
-    if task.review_mode == "manager":
+    if task.review_mode == "manager" and submission.owner_role != "designer":
         if actor.role != "manager":
             raise TaskFlowError(
                 "DENIED",
@@ -261,7 +269,9 @@ def validate_reviewer_independence(
             rule="review_role",
             alternative="assign an independent reviewer/worker session",
         )
-    if actor.subject == submission.owner:
+    if not actor.subject.strip() or actor.subject == submission.owner or any(
+        actor.subject == previous.owner for previous in task.submissions
+    ):
         raise TaskFlowError(
             "DENIED",
             "reviewer is the implementer (same owner)",
@@ -278,7 +288,9 @@ def validate_reviewer_independence(
             rule="review_independent_session",
             alternative="open a new session for the independent reviewer",
         )
-    if actor.session_id == submission.session_id:
+    if actor.session_id == submission.session_id or any(
+        actor.session_id == previous.session_id for previous in task.submissions
+    ):
         raise TaskFlowError(
             "DENIED",
             "reviewer used the implementer's session (/clear is not a new session)",

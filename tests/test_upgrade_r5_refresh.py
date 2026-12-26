@@ -74,7 +74,14 @@ def test_refresh_before_apply(tmp_path: Path, source, form, change, path) -> Non
     before = {key: snapshot(root) for key, root in roots.items()}
     original = service.plan("refresh", target, actor=actor)
     assert not original.has_conflicts_or_blockers
-    assert all(len(dp.operations) == 11 for dp in original.directories.values())
+    native_skills = {
+        f"{base}/skills/{name}/SKILL.md"
+        for base in (".agents", ".claude")
+        for name in ("task-execution", "self-verification", "readonly-review")
+    }
+    for directory in original.directories.values():
+        assert len(directory.operations) == 11 + len(native_skills)
+        assert native_skills <= {op.path for op in directory.operations}
 
     case = change.removesuffix("_pair")
     if case in ("unknown", "conflict", "needs_migration"):

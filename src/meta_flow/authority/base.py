@@ -350,6 +350,17 @@ class AuthorityBase:
             )
         return paths, compute_scope_digest(paths)
 
+    @staticmethod
+    def _check_executor(task: TaskState, binding: TrustedBinding) -> None:
+        if task.executor_role != binding.role:
+            raise AuthorityDenied(
+                "stage executor does not match the trusted session role",
+                code=Code.ROLE_MISMATCH, obj=f"task={task.task_id}",
+                rule="execution rights require the assigned stage role",
+                alternative="use the session assigned to this stage",
+                evidence=f"stage={task.stage} role={binding.role}",
+            )
+
     def _check_task_ready(
         self,
         task: TaskState,
@@ -376,6 +387,7 @@ class AuthorityBase:
                 alternative="resume open work through the current responsibility",
                 evidence=f"task={task.task_id} open={task.open}",
             )
+        self._check_executor(task, binding)
         if not task.dispatchable:
             raise AuthorityDenied(
                 "task is not dispatchable",
@@ -710,6 +722,7 @@ class AuthorityBase:
                 alternative="resume open work through current responsibility",
                 evidence=f"task={task.task_id} open=False",
             )
+        self._check_executor(task, binding)
         if task.stage != row["stage"]:
             raise AuthorityDenied(
                 "credential stage is no longer current",

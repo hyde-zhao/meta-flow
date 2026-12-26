@@ -952,9 +952,12 @@ def test_interrupt_and_drift_recovery(tmp_path: Path) -> None:
         adapted.inventory_id, service.registry.target_digest("1.5.0"), actor=make_actor()
     )
     ops = plan.directories[dir_id].operations
-    second_op = ops[1]
+    # Native skills are creates on 1.3.8. Inject drift after the second
+    # replacement with a pre-existing value to restore during recovery.
+    index = [i for i, op in enumerate(ops) if (worker_dir / op.path).is_file()][1]
+    second_op = ops[index]
     original_second = (worker_dir / second_op.path).read_bytes()
-    service.fault_hook = FaultRecorder(crash_after_replace_count=2)
+    service.fault_hook = FaultRecorder(crash_after_replace_count=index + 1)
     with pytest.raises(PowerLoss):
         service.apply(plan.plan_id, plan.expected_manifest_digest, actor=make_actor())
     service.fault_hook = None

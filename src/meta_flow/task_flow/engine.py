@@ -902,6 +902,19 @@ class TaskFlow:
 
         new_task = copy.deepcopy(task)
         new_task.submissions.append(new_submission)
+        # Upgrade legacy Designer cards in the normal submit transaction.
+        # Recovery itself must leave the original 1/3 snapshot intact.
+        if new_submission.owner_role == "designer":
+            new_task.review_required = True
+            new_task.review_mode = "independent"
+            if not any(s.kind == "review" for s in new_task.stages):
+                number = 2
+                while new_task.stage_state(f"S{number}") is not None:
+                    number += 1
+                new_task.stages.append(StageState(
+                    stage_id=f"S{number}", kind="review", status=StageStatus.PLANNED.value,
+                    round=task.current_round, review_scope=task.allowed_paths or task.scope_paths,
+                ))
         new_task.result = ResultKind.SUBMITTED.value
         new_task.rev = task.rev + 1
         advanced_stage = None

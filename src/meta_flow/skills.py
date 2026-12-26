@@ -12,7 +12,11 @@ from typing import Any
 import yaml
 
 from . import global_store
-from .workspace import resolve_contract
+from .host_adapter.artifacts import parse_flat_yaml
+from .host_adapter.disk import read_install_snapshot
+from .host_adapter.role_skills import SKILL_ROOTS, role_document, role_triggers, skill_path
+from .host_adapter.rules import CURRENT_RULE_VERSION
+from .workspace import WorkspaceError, resolve_contract
 
 REQUIRED_KEYS = ("name", "roles", "trigger", "inputs", "outputs", "read", "write")
 REQUIRED_SECTIONS = ("步骤", "门禁", "失败/升级", "证据", "反模式")
@@ -69,11 +73,89 @@ def skill_dirs(project: str | Path) -> list[Path]:
     return result
 
 
-def discover_skills(project: str | Path) -> list[dict[str, Any]]:
-    """发现技能；同名技能按 skill_dirs 优先级取第一个（项目覆盖全局）。"""
+def _installed_skills(project: str | Path) -> list[dict[str, Any]]:
+    """Check every native copy before allowing a name to shadow the old catalog."""
+    root = Path(project).expanduser().resolve()
+    manifest = root / ".meta-flow/install.yaml"
+    if manifest.parent.is_symlink() or manifest.is_symlink():
+        raise SkillError(f"拒绝通过符号链接读取安装记录: {manifest}")
+    if not manifest.is_file():
+        return []
+    metadata = parse_flat_yaml(manifest.read_text(encoding="utf-8"))
+    role = metadata.get("role", "")
+    triggers = role_triggers(role)
+    host = metadata.get("host", "")
+    if not metadata.get("rule_version") and metadata.get("schema") != "3":
+        return []
+    if not triggers:
+        raise SkillError(f"{manifest} 安装角色不可解析: {role}")
+    if host not in (*SKILL_ROOTS, "both"):
+        raise SkillError(f"{manifest} {role} 的宿主不可解析: {host}")
+    results = []
+    for selected in SKILL_ROOTS if host == "both" else (host,):
+        snapshot = read_install_snapshot(root, role=role, host=selected)
+        for trigger, name in triggers.items():
+            path = root / skill_path(selected, name)
+            errors = [
+                f["message"]
+                for f in snapshot.findings
+                # Both snapshots check both copies. Attribute each error only
+                # to its own host's row, keeping host-independent findings.
+                if f.get("host", selected) == selected
+                and (f.get("name") == name or f.get("name") not in triggers.values())
+            ]
+            if snapshot.rule_version != CURRENT_RULE_VERSION or not snapshot.project_id:
+                errors.append(f"{manifest} 项目或版本不匹配: {snapshot.rule_version}")
+            results.append(
+                {
+                    "name": name,
+                    "path": str(path),
+                    "role": role,
+                    "host": selected,
+                    "version": CURRENT_RULE_VERSION,
+                    "trigger": trigger,
+                    "errors": errors,
+                }
+            )
+    return results
+
+
+def _checked_document(item: dict[str, Any]) -> str:
+    # The snapshot verified the exact bytes. Do not reopen a replacement
+    # (possibly a symlink) between validation and display.
+    return role_document(item["role"], item["trigger"], item["name"]).decode()
+
+
+def _catalog(project: str | Path, installed: list[dict[str, Any]]) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for directory in skill_dirs(project):
+    for item in installed:
+        name = item["name"]
+        if name in seen:
+            continue
+        seen.add(name)
+        if any(row["errors"] for row in installed if row["name"] == name):
+            continue
+        path = Path(item["path"])
+        meta, _ = _split(_checked_document(item))
+        items.append(
+            {
+                "name": name,
+                "path": path,
+                "source": str(path.parent),
+                "roles": meta["roles"],
+                "trigger": meta["trigger"],
+                "meta": meta,
+            }
+        )
+    try:
+        directories = skill_dirs(project)
+    except WorkspaceError:
+        if not installed:
+            raise
+        # Standalone canonical installations have no legacy contract catalog.
+        return items
+    for directory in directories:
         for path in sorted(directory.glob("*.md")):
             if path.name.upper().startswith("INDEX"):
                 continue
@@ -95,8 +177,20 @@ def discover_skills(project: str | Path) -> list[dict[str, Any]]:
     return items
 
 
+def discover_skills(project: str | Path) -> list[dict[str, Any]]:
+    return _catalog(project, _installed_skills(project))
+
+
 def show_skill(project: str | Path, name: str) -> dict[str, Any]:
-    matches = [item for item in discover_skills(project) if item["name"] == name]
+    installed = _installed_skills(project)
+    errors = [error for row in installed if row["name"] == name for error in row["errors"]]
+    if errors:
+        raise SkillError("；".join(errors))
+    for row in installed:
+        if row["name"] == name:
+            meta, body = _split(_checked_document(row))
+            return {"name": name, "path": row["path"], "meta": meta, "body": body}
+    matches = [item for item in _catalog(project, installed) if item["name"] == name]
     if not matches:
         raise SkillError(f"技能不存在: {name}")
     item = matches[0]
@@ -138,8 +232,11 @@ def validate_skill(path: Path) -> list[str]:
 
 
 def validate_skills(project: str | Path) -> list[dict[str, Any]]:
-    results = []
-    for item in discover_skills(project):
+    installed = _installed_skills(project)
+    results = list(installed)
+    for item in _catalog(project, installed):
+        if any(row["name"] == item["name"] for row in installed):
+            continue
         path = Path(item["path"])
         errors = validate_skill(path)
         results.append({"name": item["name"], "path": str(path), "errors": errors})

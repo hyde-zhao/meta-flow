@@ -38,6 +38,7 @@ from .common import (
 )
 from .models import Denial, RenderResult
 from .render import render
+from .role_skills import parse_triggers, role_document, role_triggers, skill_path
 from .rules import (
     HOST_IDS,
     ROLE_LOCATIONS,
@@ -331,7 +332,8 @@ def parse_rule_paragraphs(text: str, role: str) -> dict[str, str]:
 
 
 def extract_skill_references(text: str) -> tuple[str, ...]:
-    return tuple(sorted(set(_SKILL_REF_RE.findall(text))))
+    pairs, _ = parse_triggers(text)
+    return tuple(sorted(set(_SKILL_REF_RE.findall(text)) | {name for _, name in pairs}))
 
 
 def default_agent_from_settings(payload: Any) -> str | None:
@@ -683,6 +685,17 @@ def render_install_artifact(
                 project_id=normalized_project_id,
             )
         renders.append(result)
+        for trigger, name in role_triggers(normalized_role).items():
+            files.append(
+                InstallFile(
+                    skill_path(current_host, name),
+                    "skill",
+                    "managed",
+                    role_document(normalized_role, trigger, name, version),
+                    host=current_host,
+                    rule_version=version,
+                )
+            )
         if current_host == "claude-code":
             entry_path = f".claude/agents/{normalized_role}.md"
             entry_files["claude-code"] = entry_path

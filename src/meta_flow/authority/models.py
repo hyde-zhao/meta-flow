@@ -76,6 +76,7 @@ class TaskState:
     dependencies: tuple[Dependency, ...] = ()
     required_reads: tuple[RequiredRead, ...] = ()
     title: str = ""
+    executor_role: str = "worker"
 
     def replaced(self, **changes: Any) -> TaskState:
         return replace(self, **changes)

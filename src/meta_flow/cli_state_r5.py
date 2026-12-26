@@ -9,19 +9,23 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import sqlite3
 from pathlib import Path
 from typing import Any
 
 from . import cli_r5
 from .artifact_store import load_project_config
+from .authority.first_home import check_local_home, first_home
 from .goal_view import GoalView, Viewer
 from .runtime_r5 import (
     R5Runtime,
     R5RuntimeError,
     binding_payload,
     paths_payload,
+    resolve_paths,
     runtime_session,
     to_jsonable,
+    unsigned_session_request,
 )
 
 TASK_FLOW_KINDS = (
@@ -40,9 +44,25 @@ def _register_state(subparsers: Any) -> None:
     state_p = subparsers.add_parser("state", help="R5 项目主库 StateStore 状态命令")
     state_sub = state_p.add_subparsers(dest="r5_state_action", required=True)
 
+    request = state_sub.add_parser("session-request", help="只读核对无名宿主会话，不授予身份")
+    request.add_argument("--project-dir", default=".")
+    request.add_argument("--json", action="store_true")
+    request.set_defaults(func=cli_r5.command(_session_request))
+
     init_p = state_sub.add_parser("init", help="激活项目 Authority 写点（空业务初始化）")
     cli_r5.add_common_arguments(init_p)
     init_p.set_defaults(func=cli_r5.command(_state_init))
+
+    inspect = state_sub.add_parser("inspect-first", help="只核对首次续办原库，不预留写点")
+    cli_r5.add_common_arguments(inspect)
+    inspect.set_defaults(func=cli_r5.command(_state_first), proof=None)
+    prepare = state_sub.add_parser("prepare-first", help="Manager 核实本机首次续办库并准备激活")
+    cli_r5.add_common_arguments(prepare)
+    prepare.set_defaults(func=cli_r5.command(_state_first), proof=None)
+    activate = state_sub.add_parser("activate-first", help="同一 Manager 会话确认首次写点")
+    cli_r5.add_common_arguments(activate)
+    activate.add_argument("--proof", required=True, help="本机 prepare-first 签发的短期凭据")
+    activate.set_defaults(func=cli_r5.command(_state_first))
 
     info_p = state_sub.add_parser("info", help="显示项目私有路径、写点与 DB 路径交接")
     cli_r5.add_common_arguments(info_p)
@@ -142,49 +162,73 @@ def _register_evidence(subparsers: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _session_request(args: argparse.Namespace) -> dict[str, Any]:
+    return {"ok": True, "request": unsigned_session_request(resolve_paths(args.project_dir))}
+
+
+def _state_first(args: argparse.Namespace) -> dict[str, Any]:
+    with runtime_session(args, required_roles=("manager",)) as runtime:
+        try:
+            return {"ok": True, **first_home(
+                runtime, args.proof, inspect=args.r5_state_action == "inspect-first"
+            )}
+        except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError) as exc:
+            raise R5RuntimeError(
+                "UNCERTAIN", "原库或登记不完整，停止激活", target=runtime.project_id,
+                rule="verified_first_import", alternative="保留原库，核对来源与受保护登记后重试",
+            ) from exc
+
+
 def _state_init(args: argparse.Namespace) -> dict[str, Any]:
     with runtime_session(args, required_roles=("worker",)) as runtime:
-        status = runtime.authority.registration_status()
-        if status.state == "active":
-            return {
-                "ok": True,
-                "project": runtime.project_id,
-                "initialized": False,
-                "authority": to_jsonable(runtime.authority.registration_status()),
-                "paths": paths_payload(runtime.paths),
-            }
-        if status.state != "uninitialized":
-            raise R5RuntimeError(
-                "DENIED",
-                f"项目写点状态为 {status.state}，停止初始化",
-                target=runtime.project_id,
-                rule="home_initializable",
-                alternative="按 Lease/MoveHome 恢复流程核实本机登记后再操作",
-                details={"state": status.state},
-            )
-        snapshot = runtime.state_store.snapshot(
-            runtime.project_id,
-            actor=runtime.binding.actor_id,
-            session=runtime.binding.session_id,
-        )
-        if snapshot.get("rows"):
-            raise R5RuntimeError(
-                "CONFLICT",
-                "现有业务数据不可按新项目初始化",
-                target=runtime.project_id,
-                rule="empty_business_required",
-                alternative="已有业务数据需走已登记的交接/恢复流程；不得以新项目初始化覆盖",
-                details={"rowCount": len(snapshot.get("rows") or [])},
-            )
-        receipt = runtime.authority.initialize_new_project(runtime.binding, empty_business=True)
+        with runtime.authority.registry.writer_lock(), runtime.state_store.transaction():
+            return _initialize_empty(runtime)
+
+
+def _initialize_empty(runtime: R5Runtime) -> dict[str, Any]:
+    runtime.authority.verify_freshness()
+    status = runtime.authority.registration_status()
+    if status.state == "active":
         return {
             "ok": True,
             "project": runtime.project_id,
-            "initialized": True,
-            "receipt": to_jsonable(receipt),
+            "initialized": False,
             "authority": to_jsonable(runtime.authority.registration_status()),
             "paths": paths_payload(runtime.paths),
         }
+    if status.state != "uninitialized":
+        raise R5RuntimeError(
+            "DENIED",
+            f"项目写点状态为 {status.state}，停止初始化",
+            target=runtime.project_id,
+            rule="home_initializable",
+            alternative="按 Lease/MoveHome 恢复流程核实本机登记后再操作",
+            details={"state": status.state},
+        )
+    snapshot = runtime.state_store.snapshot(
+        runtime.project_id,
+        actor=runtime.binding.actor_id,
+        session=runtime.binding.session_id,
+    )
+    if snapshot.get("rows") or snapshot.get("seq"):
+        raise R5RuntimeError(
+            "CONFLICT",
+            "现有业务数据不可按新项目初始化",
+            target=runtime.project_id,
+            rule="empty_business_required",
+            alternative="首次续办由 Manager 核验 prepare-first，已有登记走交接或隔离",
+            details={"rowCount": len(snapshot.get("rows") or [])},
+        )
+    check_local_home(runtime.paths, runtime.authority.registry, reserve=True)
+    receipt = runtime.authority.initialize_new_project(runtime.binding, empty_business=True)
+    return {
+        "ok": True,
+        "project": runtime.project_id,
+        "initialized": True,
+        "receipt": to_jsonable(receipt),
+        "authority": to_jsonable(runtime.authority.registration_status()),
+        "paths": paths_payload(runtime.paths),
+    }
 
 
 def _state_info(args: argparse.Namespace) -> dict[str, Any]:

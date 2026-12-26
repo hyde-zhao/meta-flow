@@ -38,6 +38,7 @@ from .bind import bind
 from .common import normalize_host, normalize_role
 from .models import BindResult, Denial, ProbeResult
 from .probe import probe
+from .role_skills import SKILL_ROOTS, parse_triggers, role_document, role_triggers, skill_path
 from .rules import (
     CURRENT_RULE_VERSION,
     ROLE_RULE_IDS,
@@ -186,6 +187,7 @@ def _instruction_entry(
     inner, marker, _terminated = managed_entry_text(text)
     marker_role = marker.get("role") if marker is not None else None
     body = inner if inner is not None else text
+    pairs, errors = parse_triggers(text)
     return {
         "path": rel,
         "host": host,
@@ -196,6 +198,8 @@ def _instruction_entry(
         "rules": parse_rule_paragraphs(text, role),
         "body": body,
         "skill_references": list(extract_skill_references(text)),
+        "skill_triggers": pairs,
+        "trigger_errors": errors,
     }
 
 
@@ -260,7 +264,10 @@ def _read_skills(
     findings: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
-    for base_rel in (".claude/skills", ".codex/skills"):
+    roots = [SKILL_ROOTS[host]]
+    if host == "codex":
+        roots.append(".codex/skills")
+    for base_rel in roots:
         base_parts, base_path_error = safe_relative_parts(base_rel)
         if base_parts is None:
             findings.append(
@@ -332,6 +339,7 @@ def _read_skills(
             records.append(
                 {
                     "name": child.name,
+                    "path": rel,
                     "version": extract_skill_version(text) or "",
                     "source": "managed",
                     "project_id": project_id or None,
@@ -342,6 +350,62 @@ def _read_skills(
                 }
             )
     return records
+
+
+def _check_role_skills(
+    entries: list[dict[str, Any]],
+    skills: list[dict[str, Any]],
+    role: str,
+    host: str,
+    findings: list[dict[str, Any]],
+) -> None:
+    expected = role_triggers(role)
+    if not expected:
+        return
+    version = CURRENT_RULE_VERSION
+    by_path = {s["path"]: s for s in skills}
+
+    def report(code: str, path: str, name: str, detail: str, actual: str = "") -> None:
+        findings.append(_localized_finding(
+            code, path, f"{host}/{role} {name} 期望 {version}，{detail}：{path}。"
+            "请保留定制，按对应版本恢复受管文件，再运行 mf skill validate 并重新绑定。",
+            role=role, host=host, name=name, expected_version=version, actual_version=actual,
+        ))
+
+    for skill in skills:
+        name = skill["name"]
+        if name in expected.values() and skill["path"] != skill_path(host, name):
+            report("SKILL_CONFLICT", skill["path"], name, "存在同名异源技能", skill["version"])
+    for entry in entries:
+        if "skill_references" not in entry:
+            continue
+        if entry["rule_version"] != version:
+            code = "OLD_RULE_VERSION" if entry["rule_version"] else "UNKNOWN_RULE_VERSION"
+            for name in expected.values():
+                report(code, entry["path"], name,
+                       f"入口规则版本 {entry['rule_version']!r} 不匹配", entry["rule_version"] or "")
+        pairs = entry["skill_triggers"]
+        for trigger, name in expected.items():
+            if pairs.count((trigger, name)) != 1 or entry["trigger_errors"]:
+                report("SKILL_TRIGGER_INVALID", entry["path"], name,
+                       f"触发项 {trigger}->{name} 缺失、重复或不可解析 {entry['trigger_errors']}")
+        for trigger, name in pairs:
+            if expected.get(trigger) != name:
+                report("SKILL_TRIGGER_INVALID", entry["path"], name, f"未知映射 {trigger}->{name}")
+        for ref in entry["skill_references"]:
+            if ref not in expected.values() and not any(s["name"] == ref for s in skills):
+                report("BROKEN_SKILL_REFERENCE", entry["path"], ref, "引用无法解析")
+
+    for trigger, name in expected.items():
+        path = skill_path(host, name)
+        record = by_path.get(path)
+        if record is None:
+            report("SKILL_MISSING", path, name, "文件缺失或不可读取")
+        elif record["version"] and record["version"] != version:
+            actual = record["version"]
+            report("SKILL_VERSION_MISMATCH", path, name, f"实际版本 {actual}", actual)
+        elif record["digest"] != _sha256_bytes(role_document(role, trigger, name)):
+            report("SKILL_INVALID", path, name, "无法解析或与正式技能不一致", record["version"])
 
 
 def read_install_snapshot(
@@ -677,6 +741,27 @@ def read_install_snapshot(
         files=files,
         findings=findings,
     )
+    _check_role_skills(entries, skills, normalized_role, normalized_host, findings)
+    if metadata.get("host") == "both":
+        # Check only the peer's required documents. Its skills and entry chain
+        # must never become binding inputs for the selected host.
+        for peer in SKILL_ROOTS:
+            if peer == normalized_host:
+                continue
+            peer_skills = []
+            for name in role_triggers(normalized_role).values():
+                path = skill_path(peer, name)
+                data, _, _, error = _read_file(root_path, path)
+                if error is not None:
+                    findings.append(dict(error, host=peer, name=name))
+                if data is not None:
+                    peer_skills.append({
+                        "name": name,
+                        "path": path,
+                        "version": extract_skill_version(_decode(data)) or "",
+                        "digest": _sha256_bytes(data),
+                    })
+            _check_role_skills([], peer_skills, normalized_role, peer, findings)
     if not any(entry.get("kind") == "hooks" or entry.get("kind") == "settings" for entry in entries):
         selection_chain.setdefault("session_start_hook", None)
     rule_version = metadata.get("rule_version") or metadata.get("version") or None

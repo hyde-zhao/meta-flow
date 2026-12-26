@@ -349,9 +349,8 @@ def ensure_withdrawable(
             rule="project_isolation",
             alternative=f"use an actor bound to {task.project}",
         )
-    if actor.subject != submission.owner or (
-        actor.session_id and submission.session_id and actor.session_id != submission.session_id
-    ):
+    if (actor.subject != submission.owner or actor.role != submission.owner_role
+            or actor.session_id != submission.session_id or actor.host != submission.host):
         raise TaskFlowError(
             "DENIED",
             "only the original submitter/session may withdraw",

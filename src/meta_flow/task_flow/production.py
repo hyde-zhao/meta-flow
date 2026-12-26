@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,7 @@ from ..state_store import StateStore
 from .authority_adapter import AuthorityLeaseAdapter, to_authority_task
 from .engine import TaskFlow
 from .errors import TaskFlowError
-from .models import TaskState
+from .models import PreflightResult, TaskState
 from .persistence import (
     StateStoreTaskFlowStore,
     decode_model,
@@ -104,6 +105,36 @@ class ProductionTaskFlow:
     bindings: tuple[TrustedBinding, ...]
 
 
+def execution_preflight(
+    runtime: ProductionTaskFlow, task: TaskState, result: PreflightResult,
+    binding: TrustedBinding, now: datetime,
+) -> dict[str, Any]:
+    """Structural readiness never substitutes for a current session-bound lease."""
+    stage = result.stage
+    assignment = to_authority_task(task)
+    lease = runtime.lease_port.current_lease(task.key())
+    ready = bool(assignment.dispatchable and stage == task.stage)
+    assigned = (assignment.executor_role == binding.role
+                and assignment.owner in (None, binding.actor_id))
+    home = runtime.authority.verify_freshness()
+    authorized = bool(
+        ready and assigned and lease and lease.session_id == binding.session_id
+        and lease.owner == binding.actor_id and lease.host == binding.host
+        and runtime.lease_port.validate_current(
+            lease, task_key=task.key(), stage=stage, round=task.current_round, now=now,
+        ).valid
+    )
+    held = any(item.task_id == task.task_id for item in runtime.authority.active_leases())
+    actionable = bool(ready and assigned and result.actionable and home.state == "active"
+                      and (not held or authorized))
+    payload = result.to_dict()
+    payload.update(ready=ready, actionable=actionable, writeAuthorized=authorized)
+    if not actionable and not payload["blocking_reasons"]:
+        payload["blocking_reasons"] = [{"code": "DENIED", "rule": "stage_session_or_home",
+                                        "alternative": "核实阶段角色、当前写点和会话租约"}]
+    return payload
+
+
 def open_production_task_flow(
     *,
     project_id: str,
@@ -119,7 +150,7 @@ def open_production_task_flow(
     state_authorizer: Callable[[dict[str, Any]], Any] | None = None,
     state_db_name: str = "task_flow.sqlite",
     default_ttl_seconds: float = 300.0,
-    execution_roles: Sequence[str] = ("worker",),
+    execution_roles: Sequence[str] = ("worker", "designer"),
     store_fault_hook: Callable[[], None] | None = None,
 ) -> ProductionTaskFlow:
     """Explicitly wire a production TaskFlow with real Authority and durability.

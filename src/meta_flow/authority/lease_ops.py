@@ -1202,7 +1202,7 @@ class LeaseOpsMixin:
         verification_digest: str = "",
         request_id: str | None = None,
     ) -> ReclaimReceipt:
-        self._check_binding(binding)
+        self._check_home_operator(binding)
         if not isinstance(verification_digest, str) or not verification_digest.strip():
             raise AuthorityDenied(
                 "reclaim needs a side-effect verification digest",

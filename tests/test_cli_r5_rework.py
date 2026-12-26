@@ -43,6 +43,7 @@ def _write_anchor(
     project_id: str,
     sid: str,
     install_scope: str,
+    actor: str | None = None,
 ) -> Path:
     root_resolved = workspace_root.resolve()
     assert not root_resolved.is_relative_to(REAL_WORKSPACE), "test anchor must stay isolated"
@@ -50,6 +51,7 @@ def _write_anchor(
     assert target.resolve().is_relative_to(root_resolved)
     data = {
         "schema": 3,
+        "actor_id": actor if actor is not None else f"{role}-1",
         "role": role,
         "root": str(root_path.resolve()),
         "cwd": str(root_path.resolve()),

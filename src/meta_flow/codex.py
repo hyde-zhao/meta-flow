@@ -203,18 +203,20 @@ def configure(
             if new_bytes != old_bytes:
                 changes[target] = new_bytes
         if artifact is not None and not remove:
-            # Metadata + skills are shared with the canonical Claude install.
+            # Include native project skills for each selected host. Never
+            # replace a local reviewer or a customised skill during setup.
             for item in artifact.files:
                 if item.path not in {
                     ".meta-flow/install.yaml",
                     f".meta-flow/anchors/{role}.json",
-                    # skills are written by every host artifact
-                } and not item.path.startswith(".claude/skills/"):
+                } and item.kind not in {"skill", "reviewer"}:
                     continue
-                target = path / item.path
-                if target.is_symlink() or target.parent.is_symlink():
-                    raise InstallError(f"拒绝修改符号链接: {target}")
-                old_bytes = target.read_bytes() if target.exists() else b""
+                target, st = install_r5._target_path(path, item.path)
+                old_bytes = target.read_bytes() if st else b""
+                if st and item.kind in {"skill", "reviewer"} and old_bytes != item.content:
+                    if item.policy == "managed":
+                        raise InstallError(f"正式技能与安装目标冲突，保留原件，请核对: {target}")
+                    continue
                 if old_bytes != item.content:
                     changes[target] = item.content
             host_value = artifact.host
