@@ -26,3 +26,5 @@ __pycache__/
 # Meta Flow 的本地 Codex 入口
 /AGENTS.md
 /.codex/hooks.json
+/.agent/
+/.agents/
