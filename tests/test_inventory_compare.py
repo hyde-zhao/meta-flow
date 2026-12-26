@@ -504,3 +504,23 @@ def test_cli_inspect_compare_and_demo(tmp_path: Path) -> None:
     assert "read_only=True" in demo_proc.stdout
     assert (evidence_root / "cli-demo" / "inventory" / "inventory-report.json").is_file()
     assert (evidence_root / "cli-demo" / "inventory" / "compare-report.json").is_file()
+
+
+def test_legacy_global_skill_requires_original_digest(tmp_path):
+    from meta_flow.inventory.fsutil import sha256_text
+    from meta_flow.inventory.models import as_plain
+    from meta_flow.widp_templates import SKILL_TEMPLATES
+
+    report = as_plain(_inspect(build_snapshot(tmp_path / "old", now=NOW)))
+    worker = next(d for d in report["directories"] if d["role"] == "worker")
+    candidate = candidate_manifest("1.5.0")
+    name = "self-verification"
+    candidate["skills"][name] = {"roles": ["worker"], "version": "1.5.0", "sha256": "a" * 64}
+    skill = {"name": name, "scope": "global", "effective": True, "present": True,
+             "host": "codex", "digest": sha256_text(SKILL_TEMPLATES[name + ".md"])}
+    worker["skills"].append(skill)
+    assert compare(report, candidate, support_matrix(), now=NOW).summary["direct_upgrade"] == 4
+    skill["scope"] = "project"
+    assert compare(report, candidate, support_matrix(), now=NOW).summary["conflict"] == 1
+    skill.update(scope="global", digest="b" * 64)
+    assert compare(report, candidate, support_matrix(), now=NOW).summary["conflict"] == 1

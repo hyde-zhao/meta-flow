@@ -287,6 +287,8 @@ def detect_role(start: Path) -> tuple[str, Path | None]:
         except WorkspaceError:
             data = {}
         if isinstance(data, dict) and data.get("role") == "maintainer":
+            if data.get("install_scope") == "maintainer-standalone":
+                return "maintainer", current
             raw_root = data.get("workspace_root")
             root = Path(str(raw_root)).expanduser().resolve() if raw_root else current
             return "maintainer", root

@@ -3528,7 +3528,7 @@ def _external_program_at(
 def _maintenance_shell(command: str) -> str:
     """A quoted cat heredoc contains literal file data, not shell commands."""
     return re.sub(
-        r"""(?m)\A(?P<head>[ \t]*cat[ \t]+(?:>>?[ \t]*[\w./-]+[ \t]+)?)"""
+        r"""(?m)^(?P<head>[ \t]*cat[ \t]+(?:>>?[ \t]*(?:"[^"\n]+"|'[^'\n]+'|[\w./-]+)[ \t]+)?)"""
         r"""<<[ \t]*(?P<quote>['"])(?P<end>\w+)(?P=quote)[ \t]*\n"""
         r"""(?s:.*?)^(?P=end)$""",
         r"\g<head>",
@@ -4878,7 +4878,8 @@ def _directory_builtin_target(
     if raw == "-":
         return None, None
     if _unresolved_path(raw):
-        return None, f"{name} 目标含动态变量，无法证明 push 仓库"
+        # Preserve unknown cwd for the read guard and any later push.
+        return None, None
     expanded = Path(os.path.expandvars(raw)).expanduser()
     if base is None:
         if not os.path.isabs(expanded):
@@ -5168,7 +5169,7 @@ def _git_push_segment_error(
         if env_unprovable or unprovable:
             return "git push 带 GIT_* / --git-dir 等环境或全局选项，无法证明当前分支，保守拒绝", base
         if repo is None:
-            return "pushd 或 popd 后无法证明 git push 目录，保守拒绝", base
+            return "cd、pushd 或 popd 后无法证明 git push 目录，保守拒绝", base
         return (
             _git_push_args_error(
                 sub_args,

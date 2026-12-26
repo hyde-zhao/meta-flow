@@ -1346,8 +1346,11 @@ def test_release_preflight_fixes_only_failed_and_in_fixed_order(env, tmp_path):
     assert result["ok"] is False
     checks = {item["name"]: item for item in result["checks"]}
     # 通过项不得携带 fix（CLI 不再对通过项打印修复命令）。
-    assert "fix" not in checks["skill_validate"]
     assert "fix" not in checks["release_consistency"]
+    # The fixture also sets rule_version to 0.0.0, invalidating Skill bindings.
+    assert "0.0.0" in checks["skill_validate"]["detail"]
+    assert checks["skill_validate"]["ok"] is False
+    assert "mf skill validate" in checks["skill_validate"]["fix"]
     # 失败项 fix 非空。
     for name in ("global_templates", "workspace_upgrade", "doctor", "role",
                  "external_authorization"):
@@ -1361,6 +1364,7 @@ def test_release_preflight_fixes_only_failed_and_in_fixed_order(env, tmp_path):
         joined.index("mf bootstrap --force"),
         joined.index("mf upgrade --project-dir"),
         joined.index("mf doctor"),
+        joined.index("mf skill validate"),
         joined.index("mf role --as maintainer"),
         joined.index("authorize-external"),
     ]

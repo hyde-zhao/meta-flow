@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 
 from meta_flow import host_adapter, roles
 from meta_flow.cli import main
@@ -303,7 +304,12 @@ def test_agent_tools_match_role_matrix(env):
         agent_file = path / ".claude" / "agents" / f"{role}.md"
         assert agent_file.is_file(), agent_file
         text = agent_file.read_text(encoding="utf-8")
-        assert not text.startswith("---"), (role, "legacy YAML front matter")
+        # Claude discovers the role by name and description. No tool grants.
+        prefix, metadata, _ = text.split("---", 2)
+        assert prefix == ""
+        assert yaml.safe_load(metadata) == {
+            "name": role, "description": f"Meta Flow {role} 角色入口",
+        }
         assert host_adapter.artifacts.extract_managed_entry(text) is not None, role
         assert (
             host_adapter.artifacts.extract_version_header(text)

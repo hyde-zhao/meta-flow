@@ -9,7 +9,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from .fsutil import compare_versions, version_lt
+from ..widp_templates import SKILL_TEMPLATES
+from .fsutil import compare_versions, sha256_text, version_lt
 from .models import (
     ACTION_DO_NOT_MODIFY_SHARED,
     ACTION_GENERATE_PREVIEW,
@@ -1035,6 +1036,12 @@ def compare(
                             rules_behind.append(f"skill:{skill_name}:missing")
                             continue
                         actual_version = actual.get("version")
+                        # Legacy global templates have no version header. Only an
+                        # unchanged distributed copy can inherit the tool version.
+                        if not actual_version and actual.get("scope") == "global":
+                            original = SKILL_TEMPLATES.get(f"{skill_name}.md")
+                            if original and actual.get("digest") == sha256_text(original):
+                                actual_version = observed_version
                         if expected_version and actual_version:
                             cmp = compare_versions(str(actual_version), str(expected_version))
                             if cmp == -1:

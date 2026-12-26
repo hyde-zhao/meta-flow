@@ -251,15 +251,15 @@ def _original_anchor(anchor: dict, host: str) -> tuple[dict, str]:
 
 
 def _bound_actor(
-    anchor: dict, host: str, owner: str | None, *, manager_query: bool = False,
+    anchor: dict, host: str, owner: str | None, *, require_named_actor: bool = False,
 ) -> str:
     original, digest = _original_anchor(anchor, host)
     recovery = "运行 mf r5 state session-request，交独立用户核验并签发本次会话派发记录"
     try:
         actor = session_actor(original, host, datetime.now(UTC), digest)
     except MissingAssignment as exc:
-        if manager_query and anchor["role"] == "manager" and digest:
-            actor = "manager"
+        if not require_named_actor and digest:
+            actor = anchor["role"]
         else:
             raise R5RuntimeError(
                 "DENIED", "宿主锚点缺少 actor_id/owner，未找到本会话的签名派发记录",
@@ -291,7 +291,7 @@ def resolve_binding(
     paths: R5Paths,
     *,
     owner: str | None = None,
-    manager_query: bool = False,
+    require_named_actor: bool = False,
 ) -> TrustedBinding:
     """Resolve the trusted identity from an existing host SessionStart anchor.
 
@@ -303,7 +303,7 @@ def resolve_binding(
     anchor, host = _session_context(paths)
     return TrustedBinding(
         project_id=paths.project_id,
-        actor_id=_bound_actor(anchor, host, owner, manager_query=manager_query),
+        actor_id=_bound_actor(anchor, host, owner, require_named_actor=require_named_actor),
         role=anchor["role"],
         session_id=anchor["session_id"],
         host=host,
@@ -702,12 +702,11 @@ def runtime_session(
 ) -> Iterator[R5Runtime]:
     """Resolve identity/roles (zero writes on denial) then open the runtime."""
     paths = resolve_paths(args.project_dir, store_root=getattr(args, "store_root", None))
-    manager_query = (
-        getattr(args, "r5_task_action", None) == "list"
-        or getattr(args, "r5_state_action", None) == "inspect-first"
-    )
+    # First migration changes the registered principal. Ordinary operations
+    # use the host role and retain the session id for lease ownership.
+    require_named_actor = getattr(args, "r5_state_action", None) in {"prepare-first", "activate-first"}
     binding = resolve_binding(
-        paths, owner=getattr(args, "owner", None), manager_query=manager_query,
+        paths, owner=getattr(args, "owner", None), require_named_actor=require_named_actor,
     )
     action = str(
         getattr(args, "r5_task_action", "")

@@ -108,8 +108,8 @@ def test_protected_dispatch(tmp_path, monkeypatch, capsys):
     def reason():
         return _fail(capsys, cmd, rule="anchor_actor")[1]["error"]["details"]["reason"]
 
-    assert reason() == "missing_assignment"
-    _fail(capsys, _args(ws, ws.store_root, "worker", "r5", "task", "list"), rule="anchor_actor")
+    assert _ok(capsys, cmd)["session"]["actorId"] == "worker"
+    assert _ok(capsys, _args(ws, ws.store_root, "worker", "r5", "task", "list"))["tasks"] == []
     _fail(capsys, [*cmd, "--owner", "named"], rule="anchor_actor")
     folder = local_control.ROOT / sha256_hex(ws.project_id)
     folder.mkdir(parents=True)
@@ -344,3 +344,72 @@ def test_designer_chain(tmp_path, monkeypatch, capsys, anonymous):
     assert manager("show", "D")["task"] == before
     task(*review, sid="review", owner="reviewer-a")
     assert manager("resolve", "D", "--result", "accept", "--basis", "reviewed")["receipt"]["closed"]
+
+
+@pytest.mark.parametrize("host", ["CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"])
+def test_role_only_dispatch(tmp_path, monkeypatch, capsys, host):
+    from test_cli_r5_rework import Workspace
+    from test_widp import _create_accepted_dp, _env, _sp, _to_p3
+
+    from meta_flow import cli, req, roadmap, roles
+
+    root, contract = _env(tmp_path, monkeypatch, "R5", "1.5.0")
+    _to_p3(root, contract, "R5", dp_factory=lambda r, c: _create_accepted_dp(r, c, "R5", [_sp()]))
+    assert roadmap.phase_exit(root, approved_by="user")["next"] == "P4"
+    assert roadmap.phase_enter(root, "P4")["phase"] == "P4"
+
+    ws = Workspace(tmp_path, root, root / "project", contract, tmp_path / "home",
+                   tmp_path / "private", "demo")
+    _write_yaml(ws.project / ".meta-flow/install.yaml", {
+        "project_id": ws.project_id, "project_kind": "production", "role": "worker",
+        "workspace_root": str(root), "contract_dir": str(contract),
+        "install_scope": "subproject", "delivery": "demo",
+    })
+    ws.worker_anchor("sess-worker")
+    ws.use(monkeypatch, "sess-worker")
+    _ok(capsys, _args(ws, ws.store_root, "worker", "r5", "state", "init"))
+    evidence = _stage_evidence(capsys, ws, ws.store_root)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+    roots = {"manager": ws.contract, "worker": ws.project,
+             "designer": ws.root / "design", "maintainer": ws.root / ".meta-flow/maintainer"}
+    for role in ("designer", "maintainer"):
+        _write_yaml(roots[role] / ".meta-flow/install.yaml", {
+            "project_id": ws.project_id, "project_kind": "production", "role": role,
+            "workspace_root": str(ws.root), "contract_dir": str(ws.contract),
+            "install_scope": "subproject" if role == "designer" else "maintainer-standalone",
+        })
+    requirements = contract / req.REQ_PATH
+    data = yaml.safe_load(requirements.read_text())
+    data["requirements"].append({"id": "REQ-0040", "title": "permissions"})
+    _write_yaml(requirements, data)
+
+    def run(*args):
+        return _ok(capsys, ["r5", *args, "--store-root", str(ws.store_root), "--json"])
+
+    for role, root in roots.items():
+        monkeypatch.chdir(root)
+        sid = "fresh-" + role
+        monkeypatch.setenv(host, sid)
+        roles.session_start(root, session_id=sid)
+        assert run("task", "list")["tasks"] == []
+        assert run("state", "info")["session"]["actorId"] == role
+        assert run("view", "summary")["ok"]
+        assert run("task", "records")["records"] == []
+        assert _ok(capsys, ["req", "show", "REQ-0040", "--json"])["id"] == "REQ-0040"
+        if role in ("designer", "worker"):
+            assert "REQ-0040" in _ok(capsys, ["req", "trace", "REQ-0040", "--json"])
+            assert cli.main(["req", "trace"]) == 3
+            assert cli.main(["req", "update", "REQ-0040", "--title", "wrong"]) == 3
+            assert cli.main(["req", "show", "REQ-0040", "--project-dir",
+                             str(_make_workspace(tmp_path, "other", role).contract)]) == 3
+
+    monkeypatch.chdir(ws.contract)
+    monkeypatch.setenv(host, "fresh-manager")
+    run("task", "create", "--task-id", "D", "--title", "design", "--owner-role",
+        "designer", "--allowed-path", "docs/**")
+    assert run("task", "preflight", "D")["preflight"]["ready"]
+    monkeypatch.chdir(roots["designer"])
+    monkeypatch.setenv(host, "fresh-designer")
+    assert run("task", "preflight", "D")["preflight"]["actionable"]
+    run("task", "start", "D")
+    run("task", "submit", "D", "--evidence", evidence)

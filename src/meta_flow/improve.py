@@ -330,7 +330,18 @@ def _manifest_identity_binding(
             f"{project_path}",
             3,
         )
-    if project_path != workspace:
+    workspace_pid = _identity_value(data, "project_id")
+    workspace_kind = _identity_value(data, "project_kind")
+    manifest_pid = _identity_value(manifest, "project_id")
+    manifest_kind = _identity_value(manifest, "project_kind")
+    standalone = (
+        project_path == workspace / ".meta-flow" / "maintainer"
+        and declared_root == workspace
+        and manifest.get("role") == "maintainer"
+        and manifest.get("install_scope") == "maintainer-standalone"
+        and all((manifest_pid, manifest_kind, workspace_pid, workspace_kind))
+    )
+    if project_path != workspace and not standalone:
         registered = _registered_subproject_paths(workspace, data)
         if project_path not in registered:
             raise ImproveError(
@@ -338,10 +349,6 @@ def _manifest_identity_binding(
                 f"{project_path}（workspace={workspace}）",
                 3,
             )
-    workspace_pid = _identity_value(data, "project_id")
-    workspace_kind = _identity_value(data, "project_kind")
-    manifest_pid = _identity_value(manifest, "project_id")
-    manifest_kind = _identity_value(manifest, "project_kind")
     if manifest_pid and workspace_pid and manifest_pid != workspace_pid:
         raise ImproveError(
             f"安装记录 project_id={manifest_pid} 与工作区 {workspace_pid} 绑定不一致: "
@@ -601,6 +608,11 @@ def _contract_root(project: Path) -> Path:
     role = project / ".meta-flow" / "role.yaml"
     if role.is_file() and (project / "workspace").is_dir():
         return project
+    manifest = _load_install_manifest(project)
+    if manifest and manifest.get("install_scope") == "maintainer-standalone":
+        binding = _manifest_identity_binding(project, manifest)
+        if binding:
+            return resolve_contract(project)
     raise ImproveError("当前目录不是 workspace 或 contract")
 
 

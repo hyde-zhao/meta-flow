@@ -40,7 +40,13 @@ findmnt --target /etc/meta-flow -o TARGET,OPTIONS
 
 可从用户终端用 unshare --mount --propagation private 启动独立命名空间，再运行上述挂载、核对 ro、启动受管宿主。只在该命名空间内挂载。执行端不具备挂载管理能力时可维持只读。若宿主无挂载能力，可由宿主平台提供等价的只读挂载。不能隔离签发人、私钥或固定公钥时保持只读。普通文件和目录由 root 持有，组和其他用户不可写，禁止链接，每份原件不超过 4 MiB。
 
-### 每个无名会话
+### 普通会话与具名操作
+
+从 1.5.1 起，四角色的日常 R5 查询和角色派发复用本项目 SessionStart。没有具名记录时默认以角色名作为 owner，租约仍绑定具体线程。指定其他 owner 不能改变身份。已有具名身份或派发记录仍须有效，过期或冲突时先核对原记录。
+
+首次迁入的 prepare-first 和 activate-first，以及需要特定人员归属的任务，使用具名主体。只读 inspect-first 可以先检查迁入条件。
+
+### 无名会话需要具名主体时
 
 在角色根目录新启动宿主。先运行 mf role --json 核实线程和 SessionStart。已有宿主具名 actor_id 或 owner 时沿用原流程。无名时运行下列只读诊断，SAFE 取项目外私有空目录。它不开业务库，不授予身份，也不修改锚点。
 
@@ -48,7 +54,7 @@ findmnt --target /etc/meta-flow -o TARGET,OPTIONS
 mf r5 state session-request --project-dir "$PWD" --json > "$SAFE/request.json"
 ```
 
-用户独立从真实宿主界面、派发记录和原始 SessionStart 核对项目、角色、工作区、目录、宿主、线程、启动时间和锚点 SHA-256。核对实际活跃会话，不采信代理发来的请求本身。ANCHOR 取工作区 .meta-flow/anchors 下以线程 SHA-256 前 32 位命名的 yaml 原件。核对后只将已验证的 request.json 带到签发环境。ACTOR 取独立核实的稳定人员标识，同一人跨角色和轮次保持一致。同一线程禁止改派，换人必须启动新会话。独立用户检查待签全文，在自己的终端解锁私钥。
+用户独立从真实宿主界面、派发记录和原始 SessionStart 核对项目、角色、工作区、目录、宿主、线程、启动时间和锚点 SHA-256。核对实际活跃会话，不采信代理发来的请求本身。ANCHOR 取工作区 .meta-flow/session-roles 下以线程 SHA-256 前 32 位命名的 yaml 原件。核对后只将已验证的 request.json 带到签发环境。ACTOR 取独立核实的稳定人员标识，同一人跨角色和轮次保持一致。同一线程禁止改派，换人必须启动新会话。独立用户检查待签全文，在自己的终端解锁私钥。
 
 ```sh
 set -eu

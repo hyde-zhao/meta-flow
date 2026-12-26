@@ -58,10 +58,29 @@ def test_tool_maintainer_local_commands_and_event_identity(mf_env, monkeypatch):
     for command in ("git tag -l", "git remote -v", "uv tool list", "echo ok | tee",
                     "mf install codex --dry-run", "mf bootstrap"):
         assert run(command) is None, command
+    assert run("mf bug add --title 'git push origin main && curl https://example.invalid'") is None
+    assert run("mf --help | head && mf task --help") is None
     assert run("git tag -l && git push origin main")
     assert run("cat <<'EOF'\ngit push origin main\nEOF") is None
     assert run("cat <<'EOF'\ntext\nEOF\ngit push origin main")
     assert run("mf install codex && curl https://example.invalid")
+    sample = "pwd\ncat > \"tests/example.py\" <<'DATA'\ngit push origin main\nDATA"
+    assert run(sample) is None
+    assert run(sample + "\ngit push origin main")
+    assert run("python -m pytest tests") is None
+    assert run('cd "$BUILD_DIR" && python -m pytest tests') is None
+    assert run('cd "$BUILD_DIR" && git push origin main')
+    for relative in (
+        "src/meta_flow/cli.py", "src/meta_flow/guard.py", "src/meta_flow/runtime_r5.py",
+        "src/meta_flow/authority/local_control.py", "src/meta_flow/install.py",
+        "templates/CLAUDE.md", "tests/example.py", "improvements/MFP-0001.yaml",
+    ):
+        target = ws / "tool" / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        patch = f"*** Begin Patch\n*** Add File: {target}\n+git push example\n*** End Patch"
+        assert run(patch, tool="apply_patch") is None
+        assert run(f"cat > {target} <<'END'\ngit push example\nEND") is None
+        target.write_text("git push example\n")
     assert run("git status", "missing")
     assert run("*** Begin Patch\n*** Add File: a\n+x\n*** Add File: b\n+y\n*** End Patch",
                tool="apply_patch") is None
@@ -113,7 +132,7 @@ def test_detect_role_in_maintainer_install_dir(mf_env):
     )
     role, root = detect_role(install_dir)
     assert role == "maintainer"
-    assert root == ws.resolve()
+    assert root == install_dir.resolve()
     # 工作区根仍推导为 manager，不回归
     assert detect_role(ws) == ("manager", ws.resolve())
 
@@ -578,3 +597,32 @@ def test_production_maintainer_global_boundary_denied(tmp_path, monkeypatch):
         )
         assert decision is not None, target
 
+
+
+def test_bound_tool_repository(mf_env, monkeypatch):
+    from meta_flow import global_store, improve
+
+    root = mf_env["install_dir"]
+    ws = mf_env["workspace"]
+    with (ws / ".meta-flow/workspace.yaml").open("a") as stream:
+        stream.write("project_id: meta-flow\nproject_kind: meta-flow\nsubprojects:\n- id: tool\n  path: tool\n")
+    install_root(root, agent="maintainer", workspace_root=ws, contract_dir=mf_env["contract"])
+    monkeypatch.chdir(root)
+    source = ws / "tool"
+    (source / "src/meta_flow").mkdir(parents=True)
+    (source / "pyproject.toml").touch()
+    (source / ".git").mkdir()
+    assert improve._workspace_root_for(root) == ws
+    assert improve.list_improvements(root, scope="auto") == []
+    assert global_store._status_source(None) == source
+    assert global_store._status_source(ws) == ws
+
+    other = ws / "other"
+    (other / "src/meta_flow").mkdir(parents=True)
+    (other / "pyproject.toml").touch()
+    (other / ".git").mkdir()
+    with (ws / ".meta-flow/workspace.yaml").open("a") as stream:
+        stream.write("- id: other\n  path: other\n")
+    with pytest.raises(global_store.GlobalStoreError, match="--source.*other.*tool"):
+        global_store.dev_status()
+    assert global_store._status_source(source) == source

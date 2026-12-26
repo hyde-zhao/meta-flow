@@ -523,10 +523,40 @@ def dev_install(source: str | Path | None = None, yes: bool = False) -> Path:
     return path
 
 
+def _status_source(source: str | Path | None) -> Path:
+    if source is not None:
+        return _source_dir(source)
+    from .identity import install_identity
+    from .workspace import WorkspaceError, registered_subprojects, resolve_contract
+
+    root = Path.cwd()
+    identity = install_identity(root) or {}
+    if not (
+        identity.get("role") == "maintainer"
+        and identity.get("install_scope") == "maintainer-standalone"
+        and identity.get("project_kind") == "meta-flow"
+        and identity.get("project_id") == "meta-flow"
+    ):
+        return _source_dir(None)
+    try:
+        projects = registered_subprojects(resolve_contract(root))
+    except WorkspaceError as exc:
+        raise GlobalStoreError(str(exc)) from exc
+    candidates = sorted({
+        item["path"] for item in projects
+        if (item["path"] / "src/meta_flow").is_dir()
+        and (item["path"] / "pyproject.toml").is_file()
+        and (item["path"] / ".git").exists()
+    })
+    if len(candidates) > 1:
+        raise GlobalStoreError("多个源码目录，请用 --source 指定: " + ", ".join(map(str, candidates)))
+    return candidates[0] if candidates else _source_dir(None)
+
+
 def dev_status(source: str | Path | None = None) -> dict[str, Any]:
     """返回源码、全局工具与仓库信息；源码缺失/无效时显式报错（BUG-0005）。"""
     manifest = load_manifest()
-    path = _source_dir(source)
+    path = _status_source(source)
     if not path.exists():
         raise GlobalStoreError(
             f"源码目录不存在: {path}；运行 mf dev clone 或 mf dev status --source <源码目录>"

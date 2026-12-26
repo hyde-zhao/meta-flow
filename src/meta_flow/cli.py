@@ -226,7 +226,7 @@ def _enforce_role(args: argparse.Namespace) -> None:
         return
     command = str(getattr(args, "command", ""))
     action = str(getattr(args, "action", "") or "")
-    role, _ = _effective_role(args)
+    role, root = _effective_role(args)
     if command == "hook":
         return
     if command == "role":
@@ -436,6 +436,12 @@ def _enforce_role(args: argparse.Namespace) -> None:
     if command == "release" and action == "preflight":
         # MFP-0118 N1：preflight 由命令自身校验 maintainer 角色并给出修复命令；
         # manager/worker/unbound 也进入命令，看到可执行的角色修复提示。
+        return
+    if command == "req" and role in {"designer", "worker"} and (
+        action in {"show", "list"} or (action == "trace" and args.req_id and not args.archive)
+    ):
+        if root is None or resolve_contract(root) != resolve_contract(args.project_dir):
+            raise WorkspaceError("只能读取本项目需求", 3)
         return
     if command in MANAGER_PROJECT_COMMANDS:
         if role != "manager":
