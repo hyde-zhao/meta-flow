@@ -83,20 +83,25 @@ def test_non_maintainer_global_write_denied(env, monkeypatch):
     assert decision is not None
 
 
-def test_module_subprocess_denied(env, monkeypatch):
-    """N13：python -m / subprocess / list 执行外部动作 → deny/fail-closed。"""
+def test_direct_module_action_and_opaque_script(env, monkeypatch):
+    """只识别显式模块操作，脚本正文交由宿主隔离。"""
     monkeypatch.chdir(env["sub"])
     monkeypatch.setenv("MF_ROLE", "worker")
     commands = [
         "python3 -c \"import subprocess; subprocess.run(['curl','x'])\"",
-        "python3 -m pip install demo-package",
         "python3 -c \"import os; os.system('npm install left-pad')\"",
     ]
     for command in commands:
         decision = guard.pretool_decision(
             _payload("Bash", env["sub"], command=command)
         )
-        assert decision is not None, command
+        assert decision is None, command
+        assert guard.pretool_decision(
+            _payload("Bash", env["sub"], command=command + "; python3 -m pip install demo-package")
+        )
+    assert guard.pretool_decision(
+        _payload("Bash", env["sub"], command="python3 -m pip install demo-package")
+    )
 
 
 def test_production_mfp_paths(env):

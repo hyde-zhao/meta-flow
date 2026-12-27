@@ -106,13 +106,13 @@ def test_maintainer_meta_flow_denied(env, monkeypatch):
     )
 
 
-def test_meta_flow_maintainer_reads_production_but_not_writes(env, monkeypatch):
-    """ROLE-R05：meta-flow maintainer 对生产项目只读审计，不写生产业务。"""
+def test_meta_flow_maintainer_requires_grant_for_production_reads(env, monkeypatch):
+    """ROLE-R05：meta-flow maintainer 对生产项目须授权只读审计，不写生产业务。"""
     _maintainer_anchor(env, "s-mf-maint", root=env["meta_root"], path=env["meta_root"])
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s-mf-maint")
     prod_file = env["prod_contract"] / "requirements" / "REQ-0001.md"
     assert (
-        guard.pretool_decision(_payload("Read", env["meta_root"], prod_file)) is None
+        "PROJECT-00" in str(guard.pretool_decision(_payload("Read", env["meta_root"], prod_file)))
     )
     decision = guard.pretool_decision(
         _payload("Write", env["meta_root"], prod_file)

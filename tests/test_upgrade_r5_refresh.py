@@ -16,6 +16,7 @@ from test_upgrade_r5_support import (
 )
 
 from meta_flow.upgrade_r5 import errors as err
+from meta_flow.upgrade_r5.models import TARGET_VERSION
 
 ENTRY = "CLAUDE.md"
 PATHS = (
@@ -69,7 +70,7 @@ def test_refresh_before_apply(tmp_path: Path, source, form, change, path) -> Non
     )
     if source == "register":
         service.register_inventory(current)
-    target = service.registry.target_digest("1.5.0")
+    target = service.registry.target_digest()
     roots = {d.directory_id: Path(d.root) for d in [a, *peers]}
     before = {key: snapshot(root) for key, root in roots.items()}
     original = service.plan("refresh", target, actor=actor)
@@ -156,7 +157,7 @@ def test_refresh_after_interruption(tmp_path: Path, change: str) -> None:
     directory = make_directory(tmp_path, directory_id="A", conclusion="direct")
     valid = make_inventory("refresh", [directory])
     service.register_inventory(valid)
-    plan = service.plan("refresh", service.registry.target_digest("1.5.0"), actor=actor)
+    plan = service.plan("refresh", service.registry.target_digest(), actor=actor)
     with pytest.raises(PowerLoss):
         service.apply(plan.plan_id, plan.expected_manifest_digest, actor=actor)
     service.fault_hook = None
@@ -181,7 +182,7 @@ def test_refresh_after_interruption(tmp_path: Path, change: str) -> None:
     blocked = service.verify_reload(
         "run-0001",
         "reload",
-        host_session_evidence(service, "run-0001", "reload", {"A": "1.5.0"}),
+        host_session_evidence(service, "run-0001", "reload", {"A": TARGET_VERSION}),
         actor=make_actor(session_id="reload"),
     )
     assert blocked.status == "blocked" and not blocked.authority_granted
@@ -190,7 +191,7 @@ def test_refresh_after_interruption(tmp_path: Path, change: str) -> None:
     verified = service.verify_reload(
         "run-0001",
         "retry",
-        host_session_evidence(service, "run-0001", "retry", {"A": "1.5.0"}),
+        host_session_evidence(service, "run-0001", "retry", {"A": TARGET_VERSION}),
         actor=make_actor(session_id="retry"),
     )
     assert verified.status == "verified" and verified.authority_granted

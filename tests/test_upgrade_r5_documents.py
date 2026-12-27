@@ -108,7 +108,7 @@ def test_plan_same_section_conflict_stops_directory(tmp_path: Path) -> None:
     before = snapshot(root)
     service = make_service(tmp_path, registry)
     service.register_inventory(make_inventory("inv-c", [directory]))
-    plan = service.plan("inv-c", registry.target_digest("1.5.0"), actor=actor)
+    plan = service.plan("inv-c", registry.target_digest(), actor=actor)
     dp = plan.directories["worker-conflict"]
     conflict = next(c for c in dp.conflicts if c.path == "CLAUDE.md")
     assert conflict.code == err.CONFLICT_SAME_SECTION
@@ -132,7 +132,7 @@ def test_plan_rejects_symlink_escape(tmp_path: Path) -> None:
     victim.symlink_to(outside)
     service = make_service(tmp_path, registry)
     service.register_inventory(make_inventory("inv-link", [directory]))
-    plan = service.plan("inv-link", registry.target_digest("1.5.0"), actor=actor)
+    plan = service.plan("inv-link", registry.target_digest(), actor=actor)
     dp = plan.directories["worker-symlink"]
     conflict = next(c for c in dp.conflicts if c.path == ".claude/agents/worker.md")
     assert conflict.code == err.CONFLICT_UNSAFE_PATH
@@ -152,7 +152,7 @@ def test_plan_permission_diff_not_auto_merged(tmp_path: Path) -> None:
     before = snapshot(root)
     service = make_service(tmp_path, registry)
     service.register_inventory(make_inventory("inv-p", [directory]))
-    plan = service.plan("inv-p", registry.target_digest("1.5.0"), actor=actor)
+    plan = service.plan("inv-p", registry.target_digest(), actor=actor)
     dp = plan.directories["worker-perm"]
     conflict = next(c for c in dp.conflicts if c.path == ".claude/settings.json")
     assert conflict.code == err.CONFLICT_PERMISSION_DIFF

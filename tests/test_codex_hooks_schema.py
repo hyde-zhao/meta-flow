@@ -41,14 +41,14 @@ def test_upgrade_accepts_exact_old_codex_rendering(tmp_path: Path) -> None:
     path.write_text(json.dumps(old, indent=2, sort_keys=True) + "\n")
     service = make_service(tmp_path, registry)
     service.register_inventory(make_inventory("inv", [directory]))
-    plan = service.plan("inv", registry.target_digest("1.5.0"), actor=make_actor())
+    plan = service.plan("inv", registry.target_digest(), actor=make_actor())
     worker = plan.directories["worker"]
     assert not worker.conflicts
     assert any(op.path == ".codex/hooks.json" for op in worker.operations)
 
 
 @pytest.mark.parametrize("host", ["claude-code", "codex", "both"])
-def test_same_version_repair_updates_both_anchors(tmp_path: Path, host: str) -> None:
+def test_historical_upgrade_updates_both_anchors(tmp_path: Path, host: str) -> None:
     from meta_flow.upgrade_r5.baselines import historical_codex_baseline
 
     registry = builtin_registry()
@@ -63,7 +63,7 @@ def test_same_version_repair_updates_both_anchors(tmp_path: Path, host: str) -> 
         (Path(directory.root) / rel).write_bytes(content)
     service = make_service(tmp_path, registry)
     service.register_inventory(make_inventory("inv", [directory]))
-    plan = service.plan("inv", registry.target_digest("1.5.0"), actor=make_actor())
+    plan = service.plan("inv", registry.target_digest(), actor=make_actor())
     worker = plan.directories["worker"]
     assert not worker.conflicts
     expected = {".meta-flow/install.yaml", ".meta-flow/anchors/worker.json"}
@@ -71,6 +71,8 @@ def test_same_version_repair_updates_both_anchors(tmp_path: Path, host: str) -> 
         expected.add(".claude/agents/worker.md")
     if host != "claude-code":
         expected.add(".codex/hooks.json")
+    target = registry.target_manifest(registry.version, "worker", host, "meta-flow", "meta-flow")
+    expected.update(path for path, spec in target.items() if historical.get(path) != spec.content)
     assert {op.path for op in worker.operations} == expected
 
 
@@ -104,7 +106,7 @@ def test_agent_header_repair_preserves_user_section(tmp_path):
     registry = builtin_registry()
     service = make_service(tmp_path, registry)
     service.register_inventory(make_inventory("inv", [directory]))
-    plan = service.plan("inv", registry.target_digest("1.5.0"), actor=make_actor())
+    plan = service.plan("inv", registry.target_digest(), actor=make_actor())
     worker = plan.directories["worker"]
     assert not worker.conflicts
     operation = next(op for op in worker.operations if op.path == ".claude/agents/worker.md")

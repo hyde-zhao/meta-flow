@@ -356,7 +356,7 @@ def test_designer_guard_workspace_permissions(env, monkeypatch):
         decision = guard.pretool_decision(_payload("Write", contract, path))
         assert decision is not None, path
         assert (
-            "mf role --as" in decision["hookSpecificOutput"]["permissionDecisionReason"]
+            "role=designer" in decision["hookSpecificOutput"]["permissionDecisionReason"]
         ), path
     # 子项目源码只读
     assert guard.pretool_decision(_payload("Read", contract, sub / "src" / "main.py")) is None

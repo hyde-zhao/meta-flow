@@ -108,9 +108,6 @@ def test_launcher_chdir_updates_read_base(tmp_path, monkeypatch):
         'env -C "$UNKNOWN_DIR" cat secret.txt',
         "sudo -D $UNKNOWN_DIR cat secret.txt",
         "env -C",
-        # 未知 launcher 选项 → 保守拒绝。
-        "env --unknown-option cat src" + SEP + "secret" + DOT + "txt",
-        "sudo --unknown-option cat src" + SEP + "secret" + DOT + "txt",
     ]
     for command in denied:
         decision = guard.pretool_decision(_bash(command, sub))
@@ -124,6 +121,9 @@ def test_launcher_chdir_updates_read_base(tmp_path, monkeypatch):
     # 正常读不回归：scope 内 chdir、显式路径、只读控制命令仍放行；
     # launcher chdir 只作用于本命令，下一条命令恢复原 base。
     allowed = [
+        # 未登记选项沿用 Shell 默认策略。
+        "env --unknown-option cat src" + SEP + "secret" + DOT + "txt",
+        "sudo --unknown-option cat src" + SEP + "secret" + DOT + "txt",
         "env -C src cat secret.txt",
         "env --chdir src cat secret.txt",
         "sudo -D src cat secret.txt",

@@ -348,6 +348,8 @@ class AuthorityBase:
                 alternative="declare task scope paths before acquisition",
                 evidence=f"task={task.task_id}",
             )
+        if task.access_context:
+            return paths, digest_mapping({"paths": list(paths), "access": list(task.access_context)})
         return paths, compute_scope_digest(paths)
 
     @staticmethod

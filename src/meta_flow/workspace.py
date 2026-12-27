@@ -2655,8 +2655,14 @@ def _doctor_planning_data(contract: Path, errors: list[str]) -> None:
             if str(dep) not in tasks:
                 errors.append(f"任务 {task_id} 依赖不存在任务: {dep}")
 
+    from .task_links import task_links
+    try:
+        linked_tasks = {**tasks, **task_links(contract)}
+    except WorkspaceError as exc:
+        errors.append(str(exc))
+        linked_tasks = tasks
     req_task_refs: dict[str, int] = {}
-    for task in tasks.values():
+    for task in linked_tasks.values():
         refs = ((task.get("inputs") or {}).get("requirements")) or []
         for ref in refs:
             req_task_refs[str(ref)] = req_task_refs.get(str(ref), 0) + 1
@@ -2680,7 +2686,7 @@ def _doctor_planning_data(contract: Path, errors: list[str]) -> None:
                 errors.append(f"需求 {req_id} 缺少验收标准（DoR）")
             if item.get("status") in {"in_roadmap", "in_progress", "implemented"} and not req_task_refs.get(req_id):
                 errors.append(f"需求 {req_id} 没有关联任务")
-    for task_id, task in tasks.items():
+    for task_id, task in linked_tasks.items():
         for ref in ((task.get("inputs") or {}).get("requirements")) or []:
             if str(ref) not in req_ids:
                 errors.append(f"任务 {task_id} 引用不存在需求: {ref}")

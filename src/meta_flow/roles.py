@@ -23,6 +23,7 @@ import hashlib
 import os
 import sys
 import warnings
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,8 @@ ANCHOR_SCHEMA = 3
 SESSION_ENV = "CLAUDE_CODE_SESSION_ID"
 CODEX_ENV = ("CODEX_THREAD_ID", "CODEX_SESSION_ID")
 SESSION_ENVS = (SESSION_ENV, *CODEX_ENV)
+# Codex hook subprocesses need not inherit the interactive shell's thread env.
+codex_hook_session: ContextVar[str | None] = ContextVar("codex_hook_session", default=None)
 
 
 class RoleError(Exception):
@@ -91,14 +94,14 @@ def workspace_root_for(start: Path) -> Path | None:
 
 def current_session_id(explicit: str | None = None) -> str | None:
     """显式标识优先，兼容已有 Claude 宿主及 Codex 线程。"""
-    for value in (explicit, *(os.environ.get(key) for key in SESSION_ENVS)):
+    for value in (explicit, codex_hook_session.get(), *(os.environ.get(key) for key in SESSION_ENVS)):
         if value and str(value).strip():
             return str(value).strip()
     return None
 
 
 def current_host() -> str:
-    if not os.environ.get(SESSION_ENV, "").strip() and current_session_id():
+    if codex_hook_session.get() or (not os.environ.get(SESSION_ENV, "").strip() and current_session_id()):
         return "codex"
     return "claude-code"
 
@@ -170,6 +173,8 @@ def _load_anchor_file(
     if source not in ANCHOR_SOURCES:
         return None
     return {
+        **({"agent_type": "reviewer", "host": data.get("host", "claude-code")}
+           if data.get("agent_type") == "reviewer" else {}),
         **({"_record": (path, data, hashlib.sha256(content).hexdigest())} if include_record else {}),
         "role": role,
         "root": role_root,
@@ -275,6 +280,7 @@ def write_anchor(
     *,
     start: Path,
     source: str,
+    agent_type: str | None = None,
     cwd: Path | None = None,
     session_id: str | None = None,
     contract_dir: str | None = None,
@@ -339,6 +345,16 @@ def write_anchor(
         "session_id": sid if source == "session-start" else (sid or None),
         "updated_at": _now(),
     }
+    if agent_type == "reviewer" and source == "session-start" and role == "worker":
+        profile = role_root / ".claude/agents/reviewer.md"
+        if profile.is_file() and profile.resolve() == profile:
+            data["agent_type"] = "reviewer"
+            data["host"] = "claude-code"
+    elif source == "session-start" and role == "worker":
+        from .agent_dispatch import consume_review_ticket
+
+        if consume_review_ticket(workspace, role_root, sid):
+            data.update(agent_type="reviewer", host="codex")
     path.write_text(
         yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
     )
@@ -346,7 +362,8 @@ def write_anchor(
 
 
 def session_start(
-    cwd: Path, *, session_id: str | None = None, source: str = "startup"
+    cwd: Path, *, session_id: str | None = None, source: str = "startup",
+    agent_type: str | None = None,
 ) -> dict[str, Any] | None:
     """SessionStart hook：按宿主会话目录重写本会话锚点，/clear 不残留旧角色。"""
     from .workspace import detect_role
@@ -365,6 +382,7 @@ def session_start(
         cwd=Path(cwd),
         session_id=sid,
         root=detected_root,
+        agent_type=agent_type,
     )
 
 
@@ -394,6 +412,12 @@ def external_dialog_hint(action: str) -> str:
         '--reason "<实际原因>" --user-response "<用户同意原文>"，核对回执后重试原操作。'
         "拒绝、未答或范围不明时停止，不得代答。"
     )
+
+
+def dialog_approved(response: str | None) -> bool:
+    return str(response or "").strip().casefold().rstrip("。！.! ") in {
+        "同意执行", "同意", "确认执行", "允许执行", "批准执行", "yes", "approve", "approved",
+    }
 
 
 def authorize_external(
@@ -436,9 +460,7 @@ def authorize_external(
                 3,
             )
         # Do not infer approval from arbitrary text, including conditional answers.
-        if response.casefold().rstrip("。！.! ") not in {
-            "同意执行", "同意", "确认执行", "允许执行", "批准执行", "yes", "approve", "approved",
-        }:
+        if not dialog_approved(response):
             raise RoleError("未收到明确的同意选项，停止操作，不写入授权", 3)
         if not current_session_id(session_id):
             raise RoleError("会话授权缺少宿主会话 ID，请核对当前会话绑定", 3)

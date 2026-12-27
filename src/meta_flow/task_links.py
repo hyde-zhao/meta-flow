@@ -1,0 +1,56 @@
+"""Read the active project's structured TaskFlow links without creating a store."""
+
+import json
+import sqlite3
+from contextlib import closing
+
+from .workspace import WorkspaceError, find_workspace_root, resolve_contract
+
+
+def task_links(contract, roadmap=None):
+    from .runtime_r5 import R5RuntimeError, resolve_paths
+
+    root = find_workspace_root(contract)
+    if not root or resolve_contract(root).resolve() != contract.resolve():
+        return {}
+    try:
+        paths = resolve_paths(root)
+        if not paths.db_path.is_file():
+            if paths.protected_dir.exists():
+                raise WorkspaceError("已登记的 R5 任务库缺失，无法核对需求关联")
+            return {}
+        with closing(sqlite3.connect(paths.db_path.as_uri() + "?mode=ro", uri=True)) as db:
+            if db.execute("SELECT value FROM meta WHERE key='project_id'").fetchone() != (
+                paths.project_id,
+            ):
+                raise ValueError("任务库项目标识不一致")
+            rows = db.execute(
+                "SELECT id,data FROM entities WHERE project=? AND kind='task_flow_task'",
+                (paths.project_id,),
+            )
+            return index_tasks(
+                paths.project_id, ((key, json.loads(data)) for key, data in rows), roadmap
+            )
+    except (sqlite3.Error, KeyError, ValueError, TypeError, OSError, R5RuntimeError) as exc:
+        raise WorkspaceError(f"R5 需求关联读取失败: {exc}") from exc
+
+
+def index_tasks(project, rows, roadmap=None):
+    result = {}
+    for key, raw in rows:
+        ident = raw["task_id"]
+        if raw["project"] != project or key != f"{project}:{ident}":
+            raise ValueError("任务归属冲突")
+        if roadmap and not ident.startswith(roadmap + "-"):
+            continue
+        refs = raw.get("requirements", [])
+        if not isinstance(refs, list) or not all(isinstance(r, str) for r in refs):
+            raise ValueError("需求关联无效")
+        result[ident] = {
+            "id": ident,
+            "status": raw["result"],
+            "source": "r5",
+            "inputs": {"requirements": refs},
+            "waived": bool(raw.get("review_waiver")),
+        }
+    return result

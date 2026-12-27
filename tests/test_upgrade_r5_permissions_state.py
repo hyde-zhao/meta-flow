@@ -34,6 +34,7 @@ from meta_flow import cli, install, roles, templates, workspace
 from meta_flow.global_store import bootstrap
 from meta_flow.host_adapter import CURRENT_RULE_VERSION
 from meta_flow.upgrade_r5.errors import CONFLICT_PERMISSION_DIFF
+from meta_flow.upgrade_r5.models import TARGET_VERSION
 
 # ---------------------------------------------------------------------------
 # Common helpers
@@ -533,7 +534,7 @@ def _build_sync_workspace(root: Path, *, project_id: str = "sync-proj") -> Path:
             "link_mode": "symlink",
         },
         "subprojects": [],
-        "template_version": "1.5.0",
+        "template_version": TARGET_VERSION,
     }
     canonical = yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True)
     _write(contract / "workspace" / "mf.workspace.yaml", canonical)

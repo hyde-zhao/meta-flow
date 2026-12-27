@@ -6,6 +6,7 @@ There is deliberately no dependency on 1.4.0 between 1.3.7/1.3.8 and 1.5.0.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass, replace
 from typing import Any
@@ -33,10 +34,11 @@ HOSTS = ("claude-code", "codex", "both")
 PROJECT_KINDS = ("meta-flow", "production")
 
 UPGRADE_PATHS: dict[str, tuple[str, ...]] = {
-    "fresh": ("1.5.0",),
-    "1.3.7": ("1.3.7", "1.3.8", "1.5.0"),
-    "1.3.8": ("1.3.8", "1.5.0"),
-    "1.5.0": ("1.5.0",),
+    "fresh": (TARGET_VERSION,),
+    "1.3.7": ("1.3.7", "1.3.8", TARGET_VERSION),
+    "1.3.8": ("1.3.8", TARGET_VERSION),
+    "1.5.0": ("1.5.0", TARGET_VERSION),
+    TARGET_VERSION: (TARGET_VERSION,),
 }
 
 MIGRATION_ONLY_VERSIONS = {"1.2.0", "1.2.9", "1.3.0", "1.3.1"}
@@ -113,6 +115,59 @@ def _settings_json(version: str, role: str) -> bytes:
     # Legacy baselines keep the real selection-chain shape (agent + hooks)
     # without inventing permission grants; the 1.5.0 artifact supersedes it.
     return settings_document(role, version)
+
+
+def before_agent_policy(role: str, host: str, kind: str, project_id: str, *, dialog: bool):
+    """Rebuild exact 1.5.0 inputs. Never infer a baseline from local edits."""
+    from ..host_adapter.rules import ROLE_BODIES
+
+    version = "1.5.0"
+    artifact = render_install_artifact(version, role, host, kind, project_id)
+    suffix = "用 AskUserQuestion 或宿主等价工具询问，同意后由助手记录 dialog 授权再执行，拒绝或未答即停。"
+    if role == "manager":
+        suffix = "外部动作先" + suffix
+    body = ROLE_BODIES[role]
+    if not dialog:
+        body = body.replace(suffix, "")
+    source = hashlib.sha256(body.encode()).hexdigest()
+
+    def previous(item):
+        content = item.content
+        if item.kind == "settings":
+            content = content.replace(b"|^Agent$|^Task$", b"")
+        if not dialog and item.kind in {"entry_doc", "role_rule", "anchor"}:
+            content = content.replace(suffix.encode(), b"")
+            content = content.replace(artifact.source_digest.encode(), source.encode())
+        if not dialog and item.path.endswith("/release-candidate-check/SKILL.md"):
+            content = content.replace(
+                "用 AskUserQuestion 或宿主等价工具逐项询问推送、发布和部署。用户同意后由助手记录授权再执行，拒绝或未答即停。".encode(),
+                "逐项核推送、发布和部署授权，仅记录可核实回执。".encode(),
+            )
+        return replace(item, content=content)
+
+    files = [previous(item) for item in artifact.files if item.kind != "anchor"]
+    digest = install_candidate_digest(version, role, host, kind, project_id, source, files)
+    old = render_install_artifact(version, role, host, kind, project_id, candidate_digest=digest)
+    files.extend(previous(item) for item in old.files if item.kind == "anchor")
+    return {item.path: item.content for item in files}
+
+
+def preserve_entry_user_bytes(previous: bytes, current: bytes, target: bytes) -> bytes | None:
+    """Handle a user body without a trailing newline. Verify both outer regions."""
+    from ..install_r5 import USER_END, USER_START
+
+    def split(data):
+        start, end = USER_START.encode(), USER_END.encode()
+        if data.count(start) != 1 or data.count(end) != 1 or data.index(end) < data.index(start):
+            return None
+        left = data.index(start) + len(start)
+        right = data.index(end)
+        return data[:left], data[left:right], data[right:]
+
+    old, local, new = map(split, (previous, current, target))
+    if not old or not local or not new or old[::2] != local[::2]:
+        return None
+    return new[0] + local[1] + new[2]
 
 
 def historical_codex_baseline(
@@ -238,6 +293,8 @@ class ManifestRegistry:
         project_kind: str,
         project_id: str,
     ) -> dict[str, FileSpec]:
+        if version == "1.5.0":
+            return ManifestRegistry(version)._artifact_manifest(role, host, project_kind, project_id)
         if version == TARGET_VERSION:
             return self._artifact_manifest(role, host, project_kind, project_id)
         files: dict[str, FileSpec] = {}

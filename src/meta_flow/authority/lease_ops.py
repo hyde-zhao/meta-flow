@@ -116,6 +116,9 @@ class LeaseOpsMixin:
         )
         with self.registry.transaction() as conn:
             self.registry.require_fresh(conn)
+            if self._task_for(task) != task_state:
+                raise AuthorityConflict("task changed while acquiring lease", code=Code.STALE_REV,
+                                        obj=task, rule="task_revision", alternative="reload before claiming")
             meta = self.registry.meta(conn)
             state = meta.get("state", "uninitialized")
             if state == "uninitialized":

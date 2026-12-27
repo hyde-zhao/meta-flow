@@ -92,11 +92,34 @@ def _register_task(subparsers: Any) -> None:
     create_p.add_argument("--scope-path", action="append", default=None)
     create_p.add_argument("--verify-scope", action="append", default=None)
     create_p.add_argument("--verify-command", action="append", default=None)
+    create_p.add_argument("--path-base", choices=("workspace", "project", "auto"), default="auto")
+    create_p.add_argument("--read-path", action="append", default=[])
+    create_p.add_argument("--review-read-path", action="append", default=[])
+    create_p.add_argument("--requirement", action="append", default=[])
     create_p.add_argument("--obligation", action="append", default=None)
     create_p.add_argument("--review-stage", default=None, help="附加 review 阶段 ID（如 S2）")
     create_p.add_argument("--review-mode", choices=["manager", "independent"], default=None)
     create_p.add_argument("--review-required", action="store_true")
     create_p.set_defaults(func=cli_r5.command(_task_create))
+
+    from .task_flow.maintenance import IMPACTS
+    for command, help_text in [("configure", "登记未领取任务的需求和只读输入"),
+                               ("intervene", "Maintainer 流程例外，先返回 AskUser 确认信息")]:
+        parser = task_sub.add_parser(command, help=help_text)
+        _add_task_common(parser)
+        parser.add_argument("task_id")
+        parser.add_argument("--expected-rev", type=int, required=True)
+        if command == "configure":
+            parser.set_defaults(operation="configure")
+            parser.add_argument("--path-base", choices=("workspace", "project"))
+            for option in ("--read-path", "--review-read-path", "--requirement"):
+                parser.add_argument(option, action="append", default=[])
+        else:
+            parser.add_argument("--operation", required=True, choices=tuple(IMPACTS))
+            parser.add_argument("--reason", required=True)
+            parser.add_argument("--confirm")
+            parser.add_argument("--user-response")
+        parser.set_defaults(func=cli_r5.command(_task_change))
 
     start_p = task_sub.add_parser("start", help="获派 Worker 或 Designer 领取当前阶段唯一租约")
     _add_task_common(start_p)
@@ -573,10 +596,10 @@ def _parse_files(
         getattr(args, "round_registration", None)
     )
     round_no = task.current_round
+    from .task_access import submission_location
     from .workspace import find_workspace_root
+    workspace = find_workspace_root(project_root)
 
-    workspace = find_workspace_root(project_root) if runtime.binding.role == "designer" else None
-    git_worktree = _git_is_worktree(project_root)
     for raw in getattr(args, "file", None) or ():
         text = str(raw)
         change = "modified"
@@ -605,19 +628,8 @@ def _parse_files(
                 rule="submit_file_relative",
                 alternative="使用规范的相对项目路径（不得为绝对路径或包含 ..）",
             ) from exc
-        # Manager cards can name the contract from the workspace root.
-        # Keep that spelling in the receipt, but resolve Git and content locally.
-        if workspace and project_root.parent == workspace and candidate.parts[:1] == (project_root.name,):
-            candidate = candidate.relative_to(project_root.name)
-        resolved = (project_root / candidate).resolve()
-        if not resolved.is_relative_to(project_root):
-            raise R5RuntimeError(
-                "DENIED",
-                f"提交文件越出项目目录: {path_part}",
-                target=str(path_part),
-                rule="submit_file_scope",
-                alternative="只提交项目目录内的文件",
-            )
+        location = submission_location(project_root, task, norm_path, role=runtime.binding.role)
+        resolved = location.repository / location.local
         digest: str | None = None
         if change != "deleted":
             if not resolved.is_file():
@@ -629,7 +641,7 @@ def _parse_files(
                     alternative="先在项目目录内生成真实文件，再提交其路径",
                 )
             digest = "sha256:" + hashlib.sha256(resolved.read_bytes()).hexdigest()
-        tracked, git_ignored = _git_file_state(project_root, candidate.as_posix(), git_worktree)
+        tracked, git_ignored = _git_file_state(location.repository, location.local, _git_is_worktree(location.repository))
         if tracked:
             metadata: dict[str, Any] = {
                 "first_created_by_task": None,
@@ -661,6 +673,7 @@ def _parse_files(
         writes.append(
             ProposedWrite(
                 path=norm_path,
+                workspace_path=resolved.relative_to(workspace).as_posix() if workspace and resolved.is_relative_to(workspace) else None,
                 change=change,
                 tracked=tracked,
                 digest=digest,
@@ -726,8 +739,15 @@ def _prepare_card_home(runtime: R5Runtime) -> None:
         _initialize_empty(runtime)
 
 
+def _task_change(args):
+    from .task_flow.maintenance import change
+    required = ("manager", "maintainer") if args.operation == "configure" else ("maintainer",)
+    with runtime_session(args, required_roles=required) as runtime:
+        return change(runtime, args)
+
+
 def _task_create(args: argparse.Namespace) -> dict[str, Any]:
-    with runtime_session(args, required_roles=("manager",)) as runtime:
+    with runtime_session(args, required_roles=("manager", "maintainer")) as runtime:
         allowed = tuple(args.allowed_path or ())
         scope = tuple(args.scope_path or ()) or allowed
         verify_scope = tuple(args.verify_scope or ())
@@ -755,6 +775,7 @@ def _task_create(args: argparse.Namespace) -> dict[str, Any]:
                 status="ready",
                 round=args.round,
                 allowed_paths=allowed,
+                read_paths=tuple(args.read_path),
                 verify_scope=verify_scope,
                 verify_commands=verify_commands,
             )
@@ -769,6 +790,7 @@ def _task_create(args: argparse.Namespace) -> dict[str, Any]:
                     status="planned",
                     round=args.round,
                     review_scope=allowed or scope,
+                    read_paths=tuple(args.review_read_path),
                 )
             )
         task = TaskState(
@@ -791,7 +813,11 @@ def _task_create(args: argparse.Namespace) -> dict[str, Any]:
             review_required=review_required,
             review_mode=review_mode,
             obligations=obligations,
+            path_base=args.path_base,
+            requirements=tuple(args.requirement),
         )
+        from .task_flow.maintenance import configure
+        configure(task, args)
         _prepare_card_home(runtime)
         stored = runtime.flow.register(task)
         return {
@@ -885,6 +911,9 @@ def _task_submit(args: argparse.Namespace) -> dict[str, Any]:
     with runtime_session(args, required_roles=EXECUTION_ROLES) as runtime:
         task = runtime.flow.task(runtime.project_id, args.task_id)
         current = _require_current_lease(runtime, args.task_id)
+        from .task_flow.production import owns_current_lease
+        if not owns_current_lease(runtime.production, task, runtime.binding, runtime.now()):
+            raise R5RuntimeError("DENIED", "提交前需核实当前有效会话租约", rule="current_lease_match")
         if args.lease_id and args.lease_id != current.lease_id:
             raise R5RuntimeError(
                 "CONFLICT",
@@ -1025,7 +1054,7 @@ def _validate_resolve_args(
     if args.manager_override:
         if result_norm != "rework":
             raise _resolve_option_mismatch("--manager-override", result_norm)
-        if binding.role != "manager":
+        if binding.role not in ("manager", "maintainer"):
             raise R5RuntimeError(
                 "DENIED",
                 "仅 Manager 可在第 3 次返工升级后开启新一轮",
@@ -1194,9 +1223,9 @@ def _validate_resolve_args(
 def _task_resolve(args: argparse.Namespace) -> dict[str, Any]:
     result_norm = _normalize_resolve_result(args.result)
     required = (
-        ("manager",)
+        ("manager", "maintainer")
         if result_norm in _MANAGER_RESULTS or result_norm == "rework"
-        else ("worker", "manager")
+        else ("worker", "manager", "reviewer", "maintainer")
     )
     extra_bindings: tuple[Any, ...] = ()
     if result_norm == "rework":
@@ -1228,6 +1257,9 @@ def _task_resolve(args: argparse.Namespace) -> dict[str, Any]:
     with runtime_session(args, required_roles=required, extra_bindings=extra_bindings) as runtime:
         task = runtime.flow.task(runtime.project_id, args.task_id)
         _validate_resolve_args(args, task, runtime.binding, result_norm)
+        if result_norm == "review_pass":
+            from .task_access import verify_review
+            verify_review(runtime, task)
         revision = args.revision if args.revision is not None else task.rev
         confirmed_at = None
         if args.confirmed_at:
@@ -1338,7 +1370,7 @@ def _task_resolve(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _task_confirm_close(args: argparse.Namespace) -> dict[str, Any]:
-    with runtime_session(args, required_roles=("manager",)) as runtime:
+    with runtime_session(args, required_roles=("manager", "maintainer")) as runtime:
         now = runtime.now()
         credential_valid = not args.credential_invalid
         if args.decision == "pending":
@@ -1474,6 +1506,8 @@ def dispatch_prompt(card: dict[str, Any]) -> str:
         f'阶段 {card["stage"]} · {stage.get("status", card["result"])} · '
         f'next_owner={card["owner_role"]} · {card["next_action"]}',
         f'范围 {json.dumps(stage.get("allowed_paths", []), ensure_ascii=False)}',
+        f'只读输入 {json.dumps(stage.get("read_paths", []), ensure_ascii=False)}',
+        f'路径基准 {card.get("path_base", "auto")} · 需求 {", ".join(card.get("requirements", []))}',
         f'验证命令 {json.dumps(stage.get("verify_commands", []), ensure_ascii=False)}',
         f'复核范围 {json.dumps(stage.get("review_scope", []), ensure_ascii=False)}',
         f'核对 mf r5 task show {task_id}',

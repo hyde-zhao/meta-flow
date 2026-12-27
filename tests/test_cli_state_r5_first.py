@@ -478,6 +478,7 @@ def test_independent_evidence(legacy, fault):
     if fault in ("absent", "lost"):
         path.unlink()
     elif fault == "writable":
+        # The signer resets permissions to 0600. Change mode after signing.
         path.chmod(0o666)
     elif fault == "stale":
         audit["expires"] = audit["issued"]
@@ -505,7 +506,7 @@ def test_independent_evidence(legacy, fault):
     if fault == "lost":
         run("sess-manager", "state", "activate-first", "--proof", proof, deny=True)
     else:
-        if path.exists():
+        if path.exists() and fault != "writable":
             run.issue(path)
         run("sess-manager", "state", "prepare-first", deny=True)
     with sqlite3.connect(_registry(ws)) as db:

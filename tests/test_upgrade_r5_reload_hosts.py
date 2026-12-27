@@ -145,7 +145,7 @@ def _both_fresh_run(
     service.register_inventory(make_inventory(inventory_id, [directory]))
     actor = make_actor()
     plan = service.plan(
-        inventory_id, service.registry.target_digest("1.5.0"), actor=actor
+        inventory_id, service.registry.target_digest(), actor=actor
     )
     applied = service.apply(plan.plan_id, plan.expected_manifest_digest, actor=actor)
     assert applied.status == "applied_pending_reload"

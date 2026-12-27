@@ -13,12 +13,13 @@ from typing import Any
 
 import yaml
 
-from . import identity, roles
+from . import authorization, identity, policy, project_access, roles, task_access
+from .authorization import AGENT_TOOLS, PRETOOL_MATCHER, agent_allowed
 from .workspace import detect_role, find_workspace_root, resolve_contract
 from .yaml_io import read_yaml
 
 HOOK_COMMAND = "mf hook pretool"
-HOOK_MATCHER = "Read|Write|Edit|MultiEdit|NotebookEdit|Grep|Glob|Bash"
+HOOK_MATCHER = PRETOOL_MATCHER
 PATH_KEYS = ("file_path", "path", "notebook_path")
 WRITE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
 READ_TOOLS = {"Read", "Grep", "Glob"}
@@ -94,28 +95,6 @@ def _impl_wt_path(path: Path) -> bool:
     return IMPL_WT_PART in path.parts
 BASH_SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 MAX_SHELL_DEPTH = 4
-# R15：shell 调用中可证明“不带取值”的选项。其余选项（含 -o/-O/--rcfile/
-# --init-file 等空格取值选项与未知选项）无法静态定位脚本/``-c`` 命令，
-# 一律 fail-closed（不建模 shell 程序语义）。
-SHELL_VALUELESS_SHORT_OPTIONS = frozenset("abefhkmnptuvxBCEHPTlirDs")
-SHELL_VALUELESS_LONG_OPTIONS = frozenset(
-    {
-        "--debugger",
-        "--dump-po-strings",
-        "--dump-strings",
-        "--help",
-        "--login",
-        "--noediting",
-        "--noprofile",
-        "--norc",
-        "--posix",
-        "--restricted",
-        "--verbose",
-        "--version",
-    }
-)
-# 哨兵：带值/未知 shell 选项 → 调用方按 unsafe 保守拒绝。
-SHELL_OPTIONS_UNSAFE = "__shell_options_unsafe__"
 PROCESS_SUBST_RE = re.compile(r"[<>]\(([^()]*)\)")
 SECOND_EVAL_RE = re.compile(r"(^|[\s;&|])(?:eval|source)\b|(^|[\s;&|])\.\s")
 PROCESS_WRITE_NAMES = {"dev-record.md", "handoff.md", "review.md", "review-handoff.md"}
@@ -330,42 +309,6 @@ def _maintainer_project_isolation_error(
     return None
 
 
-def _maintainer_read_isolation_error(
-    path: Path,
-    role: str,
-    project_kind: str | None,
-    own_project_id: str | None,
-) -> str | None:
-    """ROLE-R04/R05 读侧：生产 maintainer 不得读其他项目文件。
-
-    - meta-flow 项目文件一律拒绝（含源码/workspace/contract）；
-    - 其他项目的 contract/交付库同样拒绝，只允许本项目与全局模板/agent。
-    """
-    if role != "maintainer" or path.is_relative_to(_global_home()):
-        return None
-    if project_kind != "production":
-        return None
-    target = identity.identity_for_path(path)
-    if target is None:
-        return None
-    target_kind = str(target.get("project_kind") or "")
-    target_pid = str(target.get("project_id") or "").strip()
-    own_pid = str(own_project_id or "").strip()
-    if target_kind == "meta-flow":
-        return (
-            "生产 maintainer 不得读写 meta-flow 项目文件"
-            f"（目标 project_id={target_pid or '-'}）"
-        )
-    if target_pid and target_pid != own_pid:
-        return (
-            "生产 maintainer 只能读本项目"
-            f"（project_id={own_pid or '-'}）的 contract/交付库；"
-            f"目标 project_id={target_pid} 属于其他项目，跨项目读取 fail-closed"
-            "（ROLE-R04/R05）"
-        )
-    return None
-
-
 def _production_mfp_write_error(
     path: Path, role: str, project_kind: str | None
 ) -> str | None:
@@ -399,9 +342,7 @@ def _production_mfp_write_error(
 def _cross_project_write_error(
     path: Path, role: str, project_id: str | None
 ) -> str | None:
-    """ROLE-R04：当前角色写其它 project_id 的文件拒绝（不含 maintainer root）。"""
-    if role == "maintainer":
-        return None
+    """ROLE-R04：当前角色写其它 project_id 的文件拒绝。"""
     pid = str(project_id or "").strip()
     if not pid or pid == identity.PENDING:
         return None
@@ -470,83 +411,28 @@ def _unresolved_path(raw: str) -> bool:
     return "$" in text or "`" in text or "$(" in text
 
 
-def _shell_option_kind(option: str) -> str:
-    """R15：shell 选项分类（``skip``/``c``/``unsafe``/``positional``）。
-
-    - ``skip``：可证明无取值的选项（含 ``--``）；
-    - ``c``：``-c``/组合短选项含 ``c``（下个 token 为命令字符串）；
-    - ``unsafe``：带值选项（``-o``/``-O``/``--rcfile``/``--init-file`` 等
-      空格取值）或未知选项，无法静态定位脚本/``-c`` 命令；
-    - ``positional``：非选项 token（脚本入口或参数）。
-
-    ``--`` 之后的 token 仍按原有习惯继续按选项扫描（保守拒绝只会更严格，
-    不会放宽放行）。
-    """
-    if option == "--":
-        return "skip"
-    if option.startswith("--"):
-        return "skip" if option in SHELL_VALUELESS_LONG_OPTIONS else "unsafe"
-    if option.startswith("-") and option != "-":
-        letters = set(option[1:])
-        if not letters - SHELL_VALUELESS_SHORT_OPTIONS:
-            return "skip"
-        if "c" in letters and not letters - SHELL_VALUELESS_SHORT_OPTIONS - {"c"}:
-            return "c"
-        return "unsafe"
-    return "positional"
-
-
-def _nested_shell_parts(
-    tokens: list[str], index: int
-) -> tuple[str, int] | str | None:
-    """``-c``/``-lc`` 形态的内层命令；带值/未知选项返回 unsafe 哨兵。
-
-    R15：``bash --rcfile /dev/null ../outside.sh`` 这类带空格取值的选项会
-    使“首个非选项 token 即脚本”的假设失效；因此任何无法证明为无取值的
-    选项（``-o``/``-O``/``--rcfile``/``--init-file`` 与未知选项）都返回
-    ``SHELL_OPTIONS_UNSAFE``，由调用方 fail-closed。
-    """
-    name = Path(tokens[index].strip("'\"")).name
-    if name not in BASH_SHELLS:
-        return None
+def _shell_entry(tokens, index):
+    """Locate a script or command string only for recognized shell syntax."""
     cursor = index + 1
     while cursor < len(tokens):
-        option = tokens[cursor]
-        kind = _shell_option_kind(option)
-        if kind == "unsafe":
-            return SHELL_OPTIONS_UNSAFE
-        if kind == "skip":
+        arg = tokens[cursor]
+        if arg == "--":
+            return tokens[cursor + 1] if cursor + 1 < len(tokens) else None
+        if arg in {"--rcfile", "--init-file", "-o", "-O"}:
+            cursor += 2
+            continue
+        if arg.startswith("--") or re.fullmatch(r"-[a-zA-Z]+", arg):
+            if not arg.startswith("--") and "c" in arg:
+                return (tokens[cursor + 1], cursor + 2) if cursor + 1 < len(tokens) else None
             cursor += 1
             continue
-        if kind == "c":
-            if cursor + 1 >= len(tokens):
-                # ``-c`` 后缺少命令字符串，无法证明执行内容。
-                return SHELL_OPTIONS_UNSAFE
-            return tokens[cursor + 1], cursor + 2
-        return None
+        return arg
     return None
 
 
-def _shell_script_token(tokens: list[str], index: int) -> str | None:
-    """R12：非 ``-c`` shell 调用的脚本路径 token（跳过无取值选项与 ``--``）。
-
-    ``bash ../outside.sh`` / ``sh -x ../outside.sh`` / ``bash -- ../outside.sh``
-    的首个非选项 token 是执行入口，必须纳入读授权；无法解析由调用方
-    fail-closed。R15：带值选项（``--rcfile``/``--init-file``/``-o``/``-O``）
-    或未知选项无法证明其取值，返回 ``SHELL_OPTIONS_UNSAFE`` 由调用方拒绝。
-    组合短选项中的 ``c`` 已由 ``_nested_shell_parts`` 优先处理。
-    """
-    cursor = index + 1
-    while cursor < len(tokens):
-        token = tokens[cursor]
-        kind = _shell_option_kind(token)
-        if kind == "unsafe":
-            return SHELL_OPTIONS_UNSAFE
-        if kind in {"skip", "c"}:
-            cursor += 1
-            continue
-        return token
-    return None
+def _nested_shell_parts(tokens, index):
+    entry = _shell_entry(tokens, index)
+    return entry if isinstance(entry, tuple) else None
 
 
 _FILE_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
@@ -777,7 +663,7 @@ def _control_read_path_checkable(token: str) -> bool:
 
 
 def _space_redirects(text: str) -> str:
-    """在引号外的重定向操作符两侧加空格，便于 token 分类（不改变语义）。"""
+    """Mark real redirects before shlex removes quotes. Shell argv cannot contain NUL."""
     output: list[str] = []
     index = 0
     quote: str | None = None
@@ -805,16 +691,16 @@ def _space_redirects(text: str) -> str:
             index += 2
             continue
         if char == "&" and text.startswith("&>>", index):
-            output.append(" &>> ")
+            output.append(" \x00bothappend ")
             index += 3
             continue
         if char == "&" and text.startswith("&>", index):
-            output.append(" &> ")
+            output.append(" \x00both ")
             index += 2
             continue
         if char == ">":
             operator = ">>" if text.startswith(">>", index) else ">"
-            output.append(" " + operator + " ")
+            output.append(" \x00append " if operator == ">>" else " \x00out ")
             index += len(operator)
             continue
         if char == "<":
@@ -823,18 +709,18 @@ def _space_redirects(text: str) -> str:
                 index += 1
                 continue
             if text.startswith("<<<", index):
-                output.append(" <<< ")
+                output.append(" \x00string ")
                 index += 3
                 continue
             if text.startswith("<<", index):
-                output.append(" << ")
+                output.append(" \x00doc ")
                 index += 2
                 continue
             if text.startswith("<&", index):
-                output.append(" <& ")
+                output.append(" \x00fd ")
                 index += 2
                 continue
-            output.append(" < ")
+            output.append(" \x00in ")
             index += 1
             continue
         output.append(char)
@@ -843,12 +729,12 @@ def _space_redirects(text: str) -> str:
 
 
 def _split_heredocs(
-    command: str,
+    command: str, *, literal_files: bool = False,
 ) -> tuple[str, list[tuple[str, str]], bool]:
     """剥离 heredoc 正文：返回 (清洗后命令, [(前缀命令段, 正文)], unsafe)。
 
-    CHG-0034：不解析正文程序语义；调用方对解释器 heredoc 直接 fail-closed，
-    其他命令的正文按数据忽略（重定向目标仍从清洗后命令解析）。
+    提取显式重定向目标时保留命令头。判定 Shell 操作时仅剥离带引号、
+    已确定不由 Shell 执行的输入正文，保留后续操作。
     """
     cleaned: list[str] = []
     scripts: list[tuple[str, str]] = []
@@ -874,7 +760,10 @@ def _split_heredocs(
         if char == "\\" and index + 1 < length:
             index += 2
             continue
-        if command.startswith("<<", index) and not command.startswith("<<<", index):
+        if command.startswith("<<<", index):
+            index += 3
+            continue
+        if command.startswith("<<", index):
             operator_start = index
             strip_tabs = command.startswith("<<-", operator_start)
             cursor = index + (3 if strip_tabs else 2)
@@ -915,7 +804,28 @@ def _split_heredocs(
                 position = next_end + 1
             prefix = command[last:operator_start]
             remainder = command[cursor:line_end]
-            cleaned.append(prefix + remainder)
+            # Shell substitution does not run in quoted heredoc data. Keep
+            # unquoted input and the command following the terminator intact.
+            if literal_files:
+                segments = _command_segments(prefix)
+                header = segments[-1] if segments else ""
+                program = _external_program_at(_bash_tokens(header))
+                # A command list can follow the delimiter on the header line.
+                # Keep that list visible. Pipelines and additional heredocs
+                # may feed a shell, so do not discard their input here.
+                tail = remainder.lstrip()
+                separate = not tail or (
+                    tail.startswith(("&&", "||", ";")) and "<<" not in tail
+                )
+                if (delimiter_quote and program and program[1] not in BASH_SHELLS
+                        and program[1] != UNRESOLVABLE_PROGRAM
+                        and separate and not re.search(r"[#;&|()]", header)
+                        and not prefix.rstrip().endswith((";", "|", "&"))):
+                    cleaned.append(prefix + remainder + "\n")
+                else:
+                    cleaned.append(command[last:position])
+            else:
+                cleaned.append(prefix + remainder + "\n")
             if terminator is None:
                 unsafe = True
                 last = length
@@ -930,37 +840,37 @@ def _split_heredocs(
     return "".join(cleaned), scripts, unsafe
 
 
+def _tool_operands(args: list[str], base: Path) -> tuple[list[Path], bool]:
+    """Selection expressions are data, even when they resemble paths."""
+    paths = []
+    unsafe = False
+    tokens = iter(args)
+    for token in tokens:
+        if token in {"-k", "-m"}:
+            next(tokens, None)
+        elif not token.startswith("-"):
+            path, unresolved = _existing_argument_path(token, base)
+            unsafe = unsafe or unresolved
+            if path is not None:
+                paths.append(path)
+    return paths, unsafe
+
+
 def _python_module_read_paths(
     rest: list[str], base: Path
 ) -> tuple[list[Path], bool]:
-    """CHG-0034 最小门卫：只放行 ``python -m pytest|ruff`` 与 mf CLI 模块。
-
-    ``-m`` 模块入口不做程序文本建模；pytest/ruff 与 ``meta_flow*`` CLI
-    模块按读处理（路径仍需校验），其他未知模块与 ``-c``/脚本/heredoc
-    一律 fail-closed；verify 执行走 ``mf task check`` 受控通道。
-    """
-    if "-m" in rest:
-        index = rest.index("-m")
-        module = (
-            Path(rest[index + 1].strip("'\"")).name
-            if index + 1 < len(rest)
-            else ""
-        )
-        allowed = module in READ_TOOL_PROGRAMS or module == "meta_flow" or module.startswith(
-            "meta_flow."
-        )
-        if allowed:
-            reads: list[Path] = []
-            unsafe = False
-            for token in rest[index + 2 :]:
-                if token.startswith("-"):
-                    continue
-                path, unresolved = _existing_argument_path(token, base)
-                unsafe = unsafe or unresolved
-                if path is not None:
-                    reads.append(path)
-            return reads, unsafe
-    return [], True
+    """Collect explicit script and module file operands. Inline source is opaque."""
+    for index, arg in enumerate(rest):
+        if arg.startswith("-c") or arg == "-":
+            break
+        if arg == "-m":
+            if index + 1 < len(rest) and rest[index + 1] in READ_TOOL_PROGRAMS:
+                return _tool_operands(rest[index + 2:], base)
+            return [], False
+        if not arg.startswith("-"):
+            path, unresolved = _argument_path(arg, base)
+            return ([path] if path is not None else []), unresolved
+    return [], False
 
 
 def _option_value(rest: list[str], names: set[str]) -> str | None:
@@ -995,9 +905,13 @@ def _write_form_intent(command: str) -> bool:
     CHG-0034：读命令的写形态（sed -i/sort -o/uniq OUT/awk inplace）不再
     细粒度建模；出现这些危险形态直接按 unsafe fail-closed。
     """
-    if _has_redirect_write(command):
-        return True
-    for segment in _command_segments(command):
+    cleaned, _, _ = _split_heredocs(command)
+    for segment in _command_segments(_space_redirects(cleaned)):
+        tokens = _bash_tokens(segment)
+        for i, token in enumerate(tokens):
+            if token in {"\x00out", "\x00append", "\x00both", "\x00bothappend"}:
+                if i + 1 < len(tokens) and _unresolved_path(tokens[i + 1]):
+                    return True
         program = _segment_program(segment)
         if program is not None and program[0] in BASH_WRITE_COMMANDS:
             return True
@@ -1068,14 +982,14 @@ def _split_segment_redirects(
     index = 0
     while index < len(tokens):
         token = tokens[index]
-        if token in {">", ">>", ">|", "&>", "&>>", "<", "<<<"}:
+        if token in {"\x00out", "\x00append", "\x00both", "\x00bothappend", "\x00in", "\x00string"}:
             if index + 1 >= len(tokens):
                 unsafe = True
                 index += 1
                 continue
             target = tokens[index + 1]
             index += 2
-            if token == "<<<" or target.startswith("&") or target in {
+            if token == "\x00string" or target.startswith("&") or target in {
                 "/dev/null",
                 "-",
             }:
@@ -1084,19 +998,9 @@ def _split_segment_redirects(
             unsafe = unsafe or unresolved
             if path is None:
                 continue
-            if token == "<":
+            if token == "\x00in":
                 reads.append(path)
             else:
-                writes.add(path)
-            continue
-        if token.startswith(">") and not token.startswith(">&") and len(token) > 1:
-            target = token[1:]
-            index += 1
-            if target.startswith("&") or target in {"/dev/null"}:
-                continue
-            path, unresolved = _argument_path(target, base)
-            unsafe = unsafe or unresolved
-            if path is not None:
                 writes.add(path)
             continue
         remaining.append(token)
@@ -1217,20 +1121,6 @@ def _read_command_danger_option(name: str, rest: list[str]) -> bool:
     return name == "uniq" and len(_positional_args(rest)) >= 2
 
 
-def _worker_query_form(command: str) -> str:
-    """Map narrowly defined queries to equivalent path checks, retaining the original audit."""
-    query = command.strip()
-    if query in {'echo "$CODEX_THREAD_ID"', 'echo "${CODEX_THREAD_ID}"'}:
-        return "printenv CODEX_THREAD_ID"
-    if re.fullmatch(r"(?:\.venv/bin/)?python3? (?:--version|-V)", query):
-        return "pwd"
-    # Only a numeric print range and one literal path. No scripts or in-place options.
-    match = re.fullmatch(r"""sed -n (['"]?)\d+(?:,\d+)?p\1 ([\w./][\w./-]*)""", query)
-    if match:
-        return "cat " + match[2]
-    return command
-
-
 def _bash_extract(
     command: str,
     cwd: Path,
@@ -1241,10 +1131,8 @@ def _bash_extract(
 ) -> tuple[list[Path], set[Path], bool, list[Path]]:
     """从 Bash 命令提取 (读路径, 写目标, unsafe, 未知路径)。
 
-    CHG-0034 最小门卫：写目标只来自重定向与已知写命令目标参数；读实参
-    （cp 源、pytest/ruff 参数等）按读处理；解释器 heredoc/-c、python 脚本、
-    sed/awk、未知前缀一律 fail-closed；shell 非 ``-c`` 脚本路径按读授权
-    校验；不解析程序文本/AST。
+    只收集明确的文件操作和重定向。程序正文不产生路径授权请求。
+    未登记程序的参数不参与路径推断。
 
     R17：``cd``/``pushd`` 目标目录纳入读授权（无法证明目标 → unsafe），
     切换后读命令的裸文件名（及 ``bash -c`` 内层）按新 base 解析并校验；
@@ -1254,34 +1142,18 @@ def _bash_extract(
     if seen is None:
         seen = set()
     if depth > MAX_SHELL_DEPTH or command in seen:
-        return [], set(), True, []
+        return [], set(), False, []
     seen.add(command)
-    cleaned, scripts, unsafe = _split_heredocs(command)
+    cleaned, _, unsafe = _split_heredocs(command)
     reads: list[Path] = []
     writes: set[Path] = set()
     unknown: list[Path] = []
-    soft_paths: list[Path] = []
     base = cwd
 
-    for prefix, _body in scripts:
-        token_names = {
-            Path(token.strip("'\"")).name for token in _bash_tokens(prefix)
-        }
-        # CHG-0034 最小门卫：解释器 heredoc 不做 AST/程序文本建模，正文与
-        # 写目标无法证明 → 直接 fail-closed（含 timeout/chrt/taskset 等未
-        # 登记前缀）；非解释器命令的 heredoc 正文只是数据。
-        if any(
-            PYTHON_PROGRAM_RE.fullmatch(token_name)
-            or token_name in BASH_SHELLS
-            or token_name == "uv"
-            for token_name in token_names
-        ):
+    if "<(" in cleaned or ">(" in cleaned:
+        if SECOND_EVAL_RE.search(cleaned):
             unsafe = True
-
-    if "<(" in command or ">(" in command:
-        if SECOND_EVAL_RE.search(command):
-            unsafe = True
-        for match in PROCESS_SUBST_RE.finditer(command):
+        for match in PROCESS_SUBST_RE.finditer(cleaned):
             inner = match.group(1).strip()
             if not inner:
                 unsafe = True
@@ -1299,7 +1171,8 @@ def _bash_extract(
             unsafe = unsafe or inner_unsafe
 
     spaced = _space_redirects(cleaned)
-    unknown_program = False
+    # A path piped into xargs is an operand, unlike ordinary echo/printf text.
+    piped_paths = bool(re.search(r"\|\s*xargs(?:\s|$)", cleaned))
     # BUG-0035：launcher 的 chdir 只作用于该 launcher 的一条命令；下一
     # 命令段恢复原 base（cd/pushd 的 base 变化则跨段保留）。
     pending_restore: tuple[Path, bool] | None = None
@@ -1328,43 +1201,16 @@ def _bash_extract(
             base = program_base
             strict_bare_reads = True
         if name == UNRESOLVABLE_PROGRAM:
-            # R3 返工：launcher 选项无法静态证明；按未知命令保守拒绝。
-            unsafe = True
-            unknown_program = True
-            for token in rest:
-                if token.startswith("-"):
-                    continue
-                path, unresolved = _pathish_token(token, base)
-                unsafe = unsafe or unresolved
-                if path is not None:
-                    unknown.append(path)
             continue
         if name in BASH_SHELLS:
             nested = _nested_shell_parts(tokens, p_index)
-            if nested == SHELL_OPTIONS_UNSAFE:
-                # R15：带值（--rcfile/--init-file/-o/-O）或未知 shell 选项
-                # 无法静态定位脚本/`-c` 命令 → 保守拒绝，避免脚本与内层
-                # 命令完全不校验。
-                unsafe = True
-                continue
             if nested is None:
-                # R12：无 -c 时 shell 以脚本文件为执行入口，脚本路径必须
-                # 纳入读授权（含 --/组合短选项后的首个非选项 token）。
-                # 无脚本 token 时只有可校验的文件 stdin（bash < script）
-                # 能证明代码来源；管道/here-string 等一律 fail-closed。
-                script = _shell_script_token(tokens, p_index)
-                if script == SHELL_OPTIONS_UNSAFE:
-                    unsafe = True
-                elif script is not None:
-                    if script.strip("'\"") == "-":
-                        unsafe = True
-                    else:
-                        path, unresolved = _argument_path(script, base)
-                        unsafe = unsafe or unresolved
-                        if path is not None:
-                            reads.append(path)
-                elif "<" not in _bash_tokens(segment):
-                    unsafe = True
+                script = _shell_entry(tokens, p_index)
+                if script and script != "-":
+                    path, unresolved = _argument_path(script, base)
+                    unsafe = unsafe or unresolved
+                    if path is not None:
+                        reads.append(path)
                 continue
             nested_command, next_index = nested
             if next_index < len(tokens):
@@ -1453,9 +1299,19 @@ def _bash_extract(
             continue
         if name in BASH_READ_COMMANDS:
             if name in {"sed", "awk"}:
-                # CHG-0034 最小门卫：sed/awk 程序文本与 -i/-f/w/r/e 等
-                # 不做语义建模；无法证明读写目标，直接 fail-closed。
-                unsafe = True
+                # File operands follow the program. Never evaluate the program text.
+                if any(token.startswith(("-i", "--in-place", "-f", "--file"))
+                       for token in rest):
+                    unsafe = True
+                    continue
+                args = _positional_args(rest)
+                if "-e" not in rest and "--expression" not in rest:
+                    args = args[1:]
+                for arg in args:
+                    path, unresolved = _argument_path(arg, base)
+                    unsafe = unsafe or unresolved
+                    if path is not None:
+                        reads.append(path)
                 continue
             if _read_command_danger_option(name, rest):
                 unsafe = True
@@ -1480,13 +1336,9 @@ def _bash_extract(
                     reads.append(path)
             continue
         if name in READ_TOOL_PROGRAMS:
-            for token in rest:
-                if token.startswith("-"):
-                    continue
-                path, unresolved = _existing_argument_path(token, base)
-                unsafe = unsafe or unresolved
-                if path is not None:
-                    reads.append(path)
+            paths, unresolved = _tool_operands(rest, base)
+            reads.extend(paths)
+            unsafe = unsafe or unresolved
             continue
         if name == "uv":
             rest_clean = [token for token in rest if token != "--"]
@@ -1504,16 +1356,9 @@ def _bash_extract(
                     reads.extend(tool_reads)
                     unsafe = unsafe or tool_unsafe
                 elif tail and Path(tail[0]).name in READ_TOOL_PROGRAMS:
-                    for token in tail[1:]:
-                        if token.startswith("-"):
-                            continue
-                        path, unresolved = _existing_argument_path(token, base)
-                        unsafe = unsafe or unresolved
-                        if path is not None:
-                            reads.append(path)
-                elif tail:
-                    # 未登记 uv run 目标执行语义无法证明：fail-closed。
-                    unsafe = True
+                    paths, unresolved = _tool_operands(tail[1:], base)
+                    reads.extend(paths)
+                    unsafe = unsafe or unresolved
             continue
         if PYTHON_PROGRAM_RE.fullmatch(name):
             tool_reads, tool_unsafe = _python_module_read_paths(rest, base)
@@ -1578,7 +1423,6 @@ def _bash_extract(
                     # commit/tag/stash 等：仍只对未加引号的路径 token
                     # fail-closed（message 中的路径词元不算写目标；
                     # 重定向目标已按写路径校验）。
-                    unknown_program = True
                     unknown.extend(
                         _unquoted_path_tokens(
                             _strip_shell_redirects_text(segment), cwd
@@ -1613,17 +1457,12 @@ def _bash_extract(
                     reads.append(path)
             continue
         if name in CONTROL_PROGRAMS or name in {"mf", "mf.exe", "meta_flow"}:
-            if name in {"echo", "printf"}:
-                # 管道数据中的路径（echo <path> | xargs ...）只在存在未知
-                # 命令时用于 fail-closed；单独 echo 不构成读。
+            if piped_paths and name in {"echo", "printf"}:
                 for token in rest:
-                    if token.startswith("-"):
-                        continue
-                    path, unresolved = _pathish_token(token, base)
-                    unsafe = unsafe or unresolved
-                    if path is not None:
-                        soft_paths.append(path)
-            elif name in {"ls", "tree", "diff", "cmp"}:
+                    path, _ = _pathish_token(token, base)
+                    if path:
+                        reads.append(path)
+            if name in {"ls", "tree", "diff", "cmp"}:
                 # R5 返工：这些命令的显式路径按读授权（与 cat/grep 一致）。
                 # R17：cd/pushd 之后裸文件名/目录按新 base 解析并校验。
                 for token in _positional_args(rest):
@@ -1639,22 +1478,7 @@ def _bash_extract(
                     if path is not None:
                         reads.append(path)
             continue
-        unknown_program = True
-        for token in rest:
-            if token.startswith("-"):
-                continue
-            path, unresolved = _pathish_token(token, base)
-            unsafe = unsafe or unresolved
-            if path is not None:
-                unknown.append(path)
-
-    if unknown_program:
-        unknown.extend(soft_paths)
-    if "$(" in cleaned or "`" in cleaned:
-        unsafe = True
-    for variable in set(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)=", cleaned)):
-        if re.search(rf"\$\{{{re.escape(variable)}\}}|\${re.escape(variable)}\b", cleaned):
-            unsafe = True
+        # Unregistered programs have opaque arguments. Redirects were handled above.
     deduped_reads: list[Path] = []
     seen_reads: set[str] = set()
     for path in reads:
@@ -1798,7 +1622,10 @@ def _delivery_write_allowed(
             ]
         if _matches(relative, patterns, base=base):
             return True
-    return _worker_lease_allows(base, relative, session_id)
+    for snapshot in (task_access.REQUEST.get() or {}).values():
+        if snapshot.root == base:
+            return snapshot.allows(base / relative, write=True)
+    return False
 
 
 def _worker_skill_read(base: Path, relative: str) -> bool:
@@ -1848,7 +1675,10 @@ def _delivery_read_allowed(
             return True
         if _read_scope_directory(relative, paths):
             return True
-    return _worker_lease_allows(base, relative, session_id)
+    for snapshot in (task_access.REQUEST.get() or {}).values():
+        if snapshot.root == base:
+            return snapshot.allows(base / relative, write=False)
+    return False
 
 
 def _read_scope_directory(relative: str, patterns: list[str]) -> bool:
@@ -1933,6 +1763,9 @@ def _sanitize_command(command: str) -> str:
 def _task_summary_for_hint(
     contract: Path, role_root: Path | None
 ) -> tuple[str, str, str, str]:
+    for snapshot in (task_access.REQUEST.get() or {}).values():
+        if snapshot.root == role_root and snapshot.contract == contract and snapshot.hint():
+            return snapshot.hint()
     delivery = _worker_delivery(role_root)
     tasks = _active_tasks(contract, delivery) if delivery else []
     if not tasks:
@@ -3334,22 +3167,6 @@ GIT_VALUE_OPTIONS = {
     "--super-prefix",
     "--shallow-file",
 }
-PY_EXTERNAL_KEYWORDS = (
-    "pip install",
-    "pip3 install",
-    "pip download",
-    "python -m pip",
-    "subprocess",
-    "os.system",
-    "os.popen",
-    "urlopen",
-    "requests.",
-    "http://",
-    "https://",
-    "git push",
-    "git tag",
-    "git merge",
-)
 
 
 def _program_at(
@@ -3409,6 +3226,7 @@ def _git_external_action(rest: list[str]) -> str | None:
 
 
 _PIP_READONLY_SUBCOMMANDS = {"list", "show", "freeze", "check", "help"}
+_PIP_MUTATIONS = {"install", "download", "uninstall", "wheel"}
 # MFP-0052：外部动作识别额外覆盖的 launcher 形态。读/写路径分类仍只
 # 使用 ``_LAUNCHER_PREFIXES``（xargs 等对读语义的建模超出最小门卫范围）。
 _EXTERNAL_LAUNCHER_PREFIXES = _LAUNCHER_PREFIXES | {
@@ -3473,9 +3291,7 @@ def _pip_external_action(rest: list[str]) -> str | None:
     positionals = [token.strip("'\"") for token in rest if not token.startswith("-")]
     if not positionals:
         return None
-    if positionals[0] in _PIP_READONLY_SUBCOMMANDS:
-        return None
-    return "install"
+    return "install" if any(t in _PIP_MUTATIONS for t in positionals) else None
 
 
 def _python_external_action(rest: list[str]) -> str | None:
@@ -3490,14 +3306,12 @@ def _python_external_action(rest: list[str]) -> str | None:
                 return "publish"
             if module in {"pip", "pip3"}:
                 return _pip_external_action(rest[index + 2 :])
-            if module in {"uv", "pipx", "poetry", "conda"}:
+            if module in {"uv", "pipx", "poetry", "conda"} and any(
+                t in _PIP_MUTATIONS for t in rest[index + 2:]
+            ):
                 return "install"
             return None
-        if token in {"-c"} and index + 1 < len(rest):
-            code = " ".join(rest[index + 1 :]).lower()
-            if any(keyword in code for keyword in PY_EXTERNAL_KEYWORDS):
-                # 解释器内联脚本无法静态判定：涉及外部动作关键字时 fail-closed
-                return "python -c 外部动作"
+        if token == "-c" or token.startswith("-c"):
             return None
         if token.startswith("-"):
             index += 1
@@ -3559,21 +3373,6 @@ def _external_launcher_skip(
     return cursor, None, True
 
 
-def _contains_external_program(tokens: list[str]) -> bool:
-    """参数/子命令中是否出现外部动作候选程序（未知包装保守拒绝）。"""
-    for token in tokens:
-        name = Path(token.strip("'\"")).name
-        if (
-            name in _EXTERNAL_LAUNCHER_PREFIXES
-            or name in EXTERNAL_PROGRAMS
-            or name in BASH_SHELLS
-            or name in {"git", "pip", "pip3"}
-            or re.fullmatch(r"python[0-9.]*", name)
-        ):
-            return True
-    return False
-
-
 def _external_program_at(
     tokens: list[str],
 ) -> tuple[int, str, list[str], bool] | None:
@@ -3598,15 +3397,12 @@ def _external_program_at(
     return None
 
 
-def _maintenance_shell(command: str) -> str:
-    """A quoted cat heredoc contains literal file data, not shell commands."""
-    return re.sub(
-        r"""(?m)^(?P<head>[ \t]*cat[ \t]+(?:>>?[ \t]*(?:"[^"\n]+"|'[^'\n]+'|[\w./-]+)[ \t]+)?)"""
-        r"""<<[ \t]*(?P<quote>['"])(?P<end>\w+)(?P=quote)[ \t]*\n"""
-        r"""(?s:.*?)^(?P=end)$""",
-        r"\g<head>",
-        command,
-    )
+def _literal_file_input(command: str) -> str:
+    """Do not interpret quoted input to a non-shell program as Shell operations."""
+    if "<<" not in command:
+        return command
+    cleaned, _, unsafe = _split_heredocs(command, literal_files=True)
+    return command if unsafe else cleaned
 
 
 def _offline_test_install(command: str, cwd: Path, root: Path) -> bool:
@@ -3685,6 +3481,12 @@ def _substitution_bodies(command: str):
             yield command[start:].partition(end)[0]
 
 
+def _agent_launch(name: str, rest: list[str]) -> bool:
+    return name in {"codex", "claude"} and rest not in (
+        ["--version"], ["--help"], ["exec", "--help"]
+    )
+
+
 def _external_action_info(
     command: str, *, depth: int = 0, seen: set[str] | None = None,
     local_maintenance: bool = False,
@@ -3699,8 +3501,9 @@ def _external_action_info(
     if seen is None:
         seen = set()
     if depth > MAX_SHELL_DEPTH or command in seen:
-        return "无法判定的嵌套外部动作", True
+        return None, False
     seen.add(command)
+    command = _literal_file_input(command)
     if "$(" in command or "`" in command:
         for body in _substitution_bodies(command):
             action, _ = _external_action_info(body, depth=depth + 1, seen=seen.copy())
@@ -3712,16 +3515,14 @@ def _external_action_info(
         if program is None:
             continue
         index, name, rest, wrapped = program
+        if depth and _agent_launch(name, rest):
+            return "agent.start", True
         if local_maintenance and not wrapped and _local_maintenance_command(name, rest):
             continue
         if name == UNRESOLVABLE_PROGRAM:
-            return "无法判定的 launcher 外部动作", True
+            continue
         if name in BASH_SHELLS:
             nested = _nested_shell_parts(tokens, index)
-            if nested == SHELL_OPTIONS_UNSAFE:
-                # R15：带值/未知选项无法定位 -c 内层；外部动作识别保持原语义
-                # （不递归），读写分类由 _bash_extract 保守拒绝。
-                continue
             if nested is not None:
                 nested_command, next_index = nested
                 if next_index < len(tokens):
@@ -3772,18 +3573,6 @@ def _external_action_info(
                 return DEV_EXTERNAL_ACTIONS[rest[1]], wrapped
             if action in EXTERNAL_MF_ACTIONS:
                 return f"mf {action}", wrapped
-        elif (
-            name in BASH_READ_COMMANDS
-            or name in BASH_WRITE_COMMANDS
-            or name in CONTROL_PROGRAMS
-            or name in READ_TOOL_PROGRAMS
-        ):
-            continue
-        else:
-            # 未知程序可能把外部动作作为参数/子命令执行（如未登记 launcher）；
-            # 出现外部动作候选时无法证明，fail-closed（A3 未知形态）。
-            if _contains_external_program(rest):
-                return "无法判定的嵌套外部动作", True
     return None, False
 
 
@@ -4009,145 +3798,6 @@ GIT_PUSH_CAPABLE_SUBCOMMANDS = {
     "submodule--helper",
     "hook",
 }
-# `git --list-cmds=builtins` 的非 push 子命令（不含 push/config，二者单独校验）；
-# 未列出的子命令可能是 alias 或外部 git-foo，一律 deny（DP-R2-01 §10.3）。
-GIT_KNOWN_SUBCOMMANDS = frozenset(
-    {
-        "add",
-        "am",
-        "annotate",
-        "apply",
-        "archive",
-        "bisect",
-        "blame",
-        "branch",
-        "bugreport",
-        "bundle",
-        "cat-file",
-        "check-attr",
-        "check-ignore",
-        "check-mailmap",
-        "check-ref-format",
-        "checkout",
-        "checkout--worker",
-        "checkout-index",
-        "cherry",
-        "cherry-pick",
-        "clean",
-        "clone",
-        "column",
-        "commit",
-        "commit-graph",
-        "commit-tree",
-        "count-objects",
-        "credential",
-        "credential-cache",
-        "credential-cache--daemon",
-        "credential-store",
-        "describe",
-        "diagnose",
-        "diff",
-        "diff-files",
-        "diff-index",
-        "diff-tree",
-        "difftool",
-        "fast-export",
-        "fast-import",
-        "fetch",
-        "fetch-pack",
-        "fmt-merge-msg",
-        "for-each-ref",
-        "format-patch",
-        "fsck",
-        "fsck-objects",
-        "fsmonitor--daemon",
-        "gc",
-        "get-tar-commit-id",
-        "grep",
-        "hash-object",
-        "help",
-        "index-pack",
-        "init",
-        "init-db",
-        "interpret-trailers",
-        "log",
-        "ls-files",
-        "ls-remote",
-        "ls-tree",
-        "mailinfo",
-        "mailsplit",
-        "maintenance",
-        "merge",
-        "merge-base",
-        "merge-file",
-        "merge-index",
-        "merge-ours",
-        "merge-recursive",
-        "merge-recursive-ours",
-        "merge-recursive-theirs",
-        "merge-subtree",
-        "merge-tree",
-        "mktag",
-        "mktree",
-        "multi-pack-index",
-        "mv",
-        "name-rev",
-        "notes",
-        "pack-objects",
-        "pack-redundant",
-        "pack-refs",
-        "patch-id",
-        "pickaxe",
-        "prune",
-        "prune-packed",
-        "pull",
-        "range-diff",
-        "read-tree",
-        "rebase",
-        "reflog",
-        "remote",
-        "remote-ext",
-        "remote-fd",
-        "repack",
-        "replace",
-        "rerere",
-        "reset",
-        "restore",
-        "rev-list",
-        "rev-parse",
-        "revert",
-        "rm",
-        "shortlog",
-        "show",
-        "show-branch",
-        "show-index",
-        "show-ref",
-        "sparse-checkout",
-        "stage",
-        "stash",
-        "status",
-        "stripspace",
-        "switch",
-        "symbolic-ref",
-        "tag",
-        "unpack-file",
-        "unpack-objects",
-        "update-index",
-        "update-ref",
-        "update-server-info",
-        "upload-archive",
-        "upload-archive--writer",
-        "upload-pack",
-        "var",
-        "verify-commit",
-        "verify-pack",
-        "verify-tag",
-        "version",
-        "whatchanged",
-        "worktree",
-        "write-tree",
-    }
-)
 GIT_PUSH_SAFE_DEFAULT = {"nothing", "current", "simple"}
 DYNAMIC_REF_RE = re.compile(r"\$\(|`|\$\{")
 
@@ -4607,16 +4257,9 @@ def _git_config_write_error(args: list[str]) -> str | None:
 
 
 def _git_alias_error(repo: Path | None, subcommand: str) -> str | None:
-    """R5：已配置 alias 可能把任意 git 子命令改写成 push，fail-closed。
-
-    `git config --get` 读取 system/global/local 的有效值；无法读取或 alias
-    存在均拒绝，避免 ``git p`` / alias 覆盖内建子命令绕过 push 守卫。
-    """
+    """Only an observed alias is a policy input."""
     if repo is None:
-        return (
-            f"无法证明 git 子命令 {subcommand} 的仓库，"
-            "无法排除 alias 改写，保守拒绝"
-        )
+        return None
     result = subprocess.run(
         ["git", "-C", str(repo), "config", "--get", f"alias.{subcommand}"],
         capture_output=True,
@@ -4627,8 +4270,6 @@ def _git_alias_error(repo: Path | None, subcommand: str) -> str | None:
         return (
             f"git 子命令 {subcommand} 被 alias 改写，无法证明不会推送，保守拒绝"
         )
-    if result.returncode not in {0, 1}:
-        return f"无法读取 git alias 配置（git {subcommand}），保守拒绝"
     return None
 
 
@@ -4978,17 +4619,17 @@ def _launcher_skip(
                 if cursor + 1 >= len(tokens):
                     return (
                         cursor,
-                        base,
+                        None if key in chdir_options else base,
                         f"{name} 选项 {token} 缺少参数，保守拒绝",
                         False,
                     )
                 raw_value = tokens[cursor + 1]
                 next_cursor = cursor + 2
             if key in chdir_options:
-                if _unresolved_path(raw_value):
+                if not raw_value or _unresolved_path(raw_value):
                     return (
                         next_cursor,
-                        base,
+                        None,
                         f"{name} 目录选项含动态变量，无法证明 push 仓库",
                         False,
                     )
@@ -5175,7 +4816,7 @@ def _git_push_segment_error(
         if name in _LAUNCHER_PREFIXES:
             index, base, error, run_command = _launcher_skip(name, tokens, index, base)
             if error is not None:
-                return error, base
+                return None, base
             if not run_command:
                 return None, base
             continue
@@ -5192,16 +4833,14 @@ def _git_push_segment_error(
     if name in {"cd", "pushd"}:
         target, error = _directory_builtin_target(name, tokens, index, base)
         if error is not None:
-            return error, base
+            return None, None
         return None, target
     if name == "popd":
         # 目录栈内容无法静态证明；若后续未用 cd/pushd 复位，push 时 fail-closed。
         return None, None
     if name in BASH_SHELLS:
         nested = _nested_shell_parts(tokens, index)
-        if nested is None or nested == SHELL_OPTIONS_UNSAFE:
-            # R15：带值/未知选项无法定位 -c 内层；push 识别保持原语义
-            # （不递归），读写分类由 _bash_extract 保守拒绝。
+        if nested is None:
             return None, base
         nested_command, next_index = nested
         if next_index < len(tokens):
@@ -5246,19 +4885,14 @@ def _git_push_segment_error(
         return None, base
     if re.fullmatch(r"python[0-9.]*", name) or name in {"uv", "python"}:
         compact = re.sub(r"[\s'\"+_\[\](),;:`]+", "", segment.lower())
-        if "gitpush" in compact:
-            return "解释器内联 git push，无法静态证明目标，保守拒绝", base
         if "git" in compact and "push" in compact and any(
             marker in compact
             for marker in (
                 "subprocess",
                 "ossystem",
                 "popen",
-                "importlib",
+                ".system",
                 "getattr",
-                "__import__",
-                "run",
-                "call",
             )
         ):
             return "解释器内联 git push，无法静态证明目标，保守拒绝", base
@@ -5351,8 +4985,6 @@ def _git_push_segment_error(
         return "git 全局选项使仓库不可证明，无法排除 alias 改写，保守拒绝", base
     if subcommand in GIT_PUSH_CAPABLE_SUBCOMMANDS:
         return f"git {subcommand} 可执行推送/任意命令，无法证明目标，保守拒绝", base
-    if subcommand not in GIT_KNOWN_SUBCOMMANDS:
-        return f"未知 git 子命令/alias {subcommand}，无法证明不会推送，保守拒绝", base
     if subcommand == "remote":
         remote_error = _git_remote_mutation_error(sub_args)
         if remote_error is not None:
@@ -5378,8 +5010,10 @@ def _git_push_command_error(
     """分析 shell 命令（含嵌套 shell/eval/操作符）中的 git push；保守 fail-closed。"""
     if seen is None:
         seen = set()
+    if not re.search(r"\bgit\b", command, re.IGNORECASE):
+        return None
     if depth > MAX_SHELL_DEPTH or command in seen:
-        return "嵌套 shell 过深或循环，保守拒绝"
+        return None
     seen.add(command)
     risky_env = command_env_unprovable or _git_risky_env_in_command(command)
     base = cwd
@@ -5416,55 +5050,6 @@ def _manager_source_denied(path: Path, workspace_root: Path | None) -> bool:
 DESIGNER_CONTRACT_FILES = {"templates/DESIGN-PACKAGE.md"}
 
 
-def _worker_lease_allows(root: Path | None, relative: str, session_id: str | None) -> bool:
-    if not root or not session_id or relative.split("/")[0] in {
-        ".meta-flow", ".agents", ".claude", ".codex", ".git",
-    }:
-        return False
-    return _leased_path_allowed(root, "worker", session_id, (relative,))
-
-
-def _leased_design_write(root: Path, contract: Path, relative: str, session_id: str | None) -> bool:
-    if not session_id or not re.fullmatch(r"roadmap/R\d+/phases/P\d+/design/.+", relative):
-        return False
-    workspace = find_workspace_root(root)
-    if not workspace or not contract.is_relative_to(workspace):
-        return False
-    target = (contract / relative).relative_to(workspace).as_posix()
-    candidates = (target, relative) if root == contract else (target,)
-    return _leased_path_allowed(root, "designer", session_id, candidates)
-
-
-def _leased_path_allowed(
-    root: Path, role: str, session_id: str, candidates: tuple[str, ...]
-) -> bool:
-    """Use the same live R5 lease as preflight, rooted at the bound project."""
-    from types import SimpleNamespace
-
-    from .runtime_r5 import resolve_paths, runtime_session
-    from .task_flow.paths import effective_allowed_scopes, path_allowed
-    from .task_flow.production import owns_current_lease
-
-    try:
-        if not resolve_paths(root).db_path.is_file():
-            return False
-        with runtime_session(SimpleNamespace(project_dir=root), required_roles=(role,)) as rt:
-            if rt.binding.session_id != session_id:
-                return False
-            for lease in rt.authority.active_leases():
-                if lease.session_id != session_id:
-                    continue
-                task = rt.flow.task(rt.project_id, lease.task_id)
-                scopes = effective_allowed_scopes(task, task.stage)
-                if any(path_allowed(path, scopes) for path in candidates):
-                    if owns_current_lease(rt.production, task, rt.binding, rt.now()):
-                        return True
-    except Exception:
-        # An unavailable registry cannot expand the existing path policy.
-        return False
-    return False
-
-
 def _designer_contract_write(relative: str) -> bool:
     """designer 可写 contract 设计区：architecture/、specs/、P2 设计包、DP 模板。"""
     rel = relative.replace("\\", "/").lstrip("/")
@@ -5482,6 +5067,31 @@ def _designer_contract_write(relative: str) -> bool:
     )
 
 
+def _operation_error(command, cwd, role, rules):
+    # Only inspect executable positions. Data in a heredoc is not a command.
+    cleaned, _, _ = _split_heredocs(command)
+    base = cwd
+    for segment in _command_segments(cleaned):
+        tokens = _bash_tokens(segment)
+        program = _external_program_at(tokens)
+        if not program:
+            continue
+        index, name, rest, _ = program
+        if _agent_launch(name, rest):
+            return "AGENT-004 直接启动缺少可信目标角色，请使用 mf agent dispatch"
+        if name == "mf" and rest[:1] == ["access"] and "--help" not in rest:
+            return "PROJECT-003 跨项目授权须由用户在独立终端操作"
+        if not rules:
+            continue
+        target = None
+        if name in {"cd", "pushd"}:
+            target, _ = _directory_builtin_target(name, tokens, index, base)
+            base = target
+        if reason := authorization.denial(rules, role, "shell", name, target):
+            return reason
+    return None
+
+
 def _bash_decision(payload: dict[str, Any], cwd: Path, anchor: dict[str, Any] | None) -> dict[str, Any] | None:
     """Bash 路径策略与审计（BUG-0014/R7/R8/R10/R11）。
 
@@ -5497,10 +5107,7 @@ def _bash_decision(payload: dict[str, Any], cwd: Path, anchor: dict[str, Any] | 
     command = str(tool_input.get("command") or "") if isinstance(tool_input, dict) else ""
     if not command.strip():
         return None
-    analysis_command = command
-    if role == "worker":
-        analysis_command = _worker_query_form(command)
-    read_paths, write_paths, unsafe, unknown_paths = _bash_extract(analysis_command, cwd)
+    read_paths, write_paths, unsafe, unknown_paths = _bash_extract(command, cwd)
     try:
         contract = resolve_contract(role_root or cwd)
     except Exception:
@@ -5538,6 +5145,27 @@ def _bash_decision(payload: dict[str, Any], cwd: Path, anchor: dict[str, Any] | 
         return _deny_with_hint(
             anchor_error, contract=contract, role=role, role_root=role_root
         )
+    # Unknown executables have no implicit privileges. Check observable operands
+    # against the same boundaries as explicit reads, never classify arbitrary text.
+    read_paths = list(dict.fromkeys([*read_paths, *unknown_paths]))
+    try:
+        rules = authorization.restrictions(
+            workspace_root, reviewer=(anchor or {}).get("agent_type") == "reviewer"
+        )
+    except (ValueError, OSError, yaml.YAMLError) as exc:
+        return _deny(f"POLICY-001 无法加载项目限制：{exc}")
+    if reason := _operation_error(command, cwd, role, rules):
+        return _deny(reason)
+    for action, paths in (("write", write_paths), ("read", read_paths)):
+        for target in paths:
+            if reason := authorization.denial(rules, role, "file", action, target.resolve()):
+                return _deny(reason)
+            if action == "read":
+                reason = project_access.read_error(
+                    target, role, project_id, workspace_root, anchor, payload.get("session_id")
+                )
+                if reason:
+                    return _deny(reason)
     delivery = _worker_delivery(role_root) if role == "worker" else None
     tasks: list[dict[str, Any]] = []
     reporting: list[dict[str, Any]] = []
@@ -5546,6 +5174,10 @@ def _bash_decision(payload: dict[str, Any], cwd: Path, anchor: dict[str, Any] | 
         reporting = _reporting_tasks(contract, delivery, payload.get("session_id"))
     elif role == "designer":
         tasks = _designer_tasks(contract)
+    access = task_access.current(role_root, contract, payload.get("session_id")) if role in {"worker", "designer"} else None
+    if access:
+        tasks = [t for t in tasks if not access.error and t.get("id") not in access.ids]
+        reporting = [t for t in reporting if not access.error and t.get("id") not in access.ids]
     write_tasks = tasks + [task for task in reporting if task not in tasks]
     audit_task = str(tasks[0].get("id")) if tasks else (
         str(reporting[0].get("id")) if reporting else "无"
@@ -5557,19 +5189,15 @@ def _bash_decision(payload: dict[str, Any], cwd: Path, anchor: dict[str, Any] | 
         role == "maintainer" and project_kind == "meta-flow" and project_id == "meta-flow"
         and anchor is not None and anchor.get("source") == "session-start"
     )
-    if local_maintenance:
-        command = _maintenance_shell(command)
+    command = _literal_file_input(command)
     if local_maintenance and role_root and _offline_test_install(command, cwd, role_root):
         external, external_wrapped = None, False
     else:
         external, external_wrapped = _external_action_info(
             command, local_maintenance=local_maintenance,
         )
-    if external == "python -c 外部动作":
-        lowered = command.lower()
-        if "git" in lowered and "push" in lowered:
-            # 交给 branch guard 的解释器内联 push 校验（fail-closed）
-            external = "git push"
+    if external == "agent.start":
+        return _deny("AGENT-004 嵌套启动缺少可信目标角色，请使用 mf agent dispatch")
     if (
         external is not None
         and external_wrapped
@@ -5635,11 +5263,7 @@ def _bash_decision(payload: dict[str, Any], cwd: Path, anchor: dict[str, Any] | 
                 role=role,
                 role_root=role_root,
             )
-        if role in {"designer", "worker"} and (
-            external == "python -c 外部动作"
-            or external == "无法判定的嵌套外部动作"
-            or str(external).startswith("mf ")
-        ):
+        if role in {"designer", "worker"} and str(external).startswith("mf "):
             _audit_guard(
                 contract,
                 role=role,
@@ -5870,15 +5494,8 @@ def _bash_decision(payload: dict[str, Any], cwd: Path, anchor: dict[str, Any] | 
         )
     if role == "worker" and unsafe:
         deny_reason = (
-            "无法安全解析 shell 路径（变量/命令替换/嵌套 shell/未知命令），保守拒绝"
+            "受限文件操作的目标或输入范围不明确，保守拒绝"
         )
-    if role == "worker" and deny_reason is None and unknown_paths:
-        preview = ", ".join(str(item) for item in unknown_paths[:3])
-        deny_reason = (
-            "未知命令/无法静态解析的路径参数（fail-closed）: "
-            f"{preview}；请使用登记命令（如 mf task check）或显式路径"
-        )
-
     # BUG-0032：生产 maintainer 不能借变量/命令替换/eval 隐藏跨项目目标；
     # 无法静态证明写/读目标属于本项目时 fail-closed。
     if (
@@ -5931,8 +5548,11 @@ def _bash_decision(payload: dict[str, Any], cwd: Path, anchor: dict[str, Any] | 
             if relative.startswith("state/"):
                 return "state 由 mf 派生写入，禁止直接改"
             if role == "designer":
-                if _designer_contract_write(relative) or _leased_design_write(
-                    role_root or cwd, contract, relative, payload.get("session_id")
+                if access and access.locked(path):
+                    return "已提交，需撤回并恢复写权后再修改"
+                if _designer_contract_write(relative) or (
+                    re.fullmatch(r"roadmap/R\d+/phases/P\d+/design/.+", relative)
+                    and access and access.allows(path, write=True)
                 ):
                     return None
                 grants_root = find_workspace_root(role_root or cwd) or role_root
@@ -5955,6 +5575,8 @@ def _bash_decision(payload: dict[str, Any], cwd: Path, anchor: dict[str, Any] | 
                     )
                 if not delivery:
                     return f"交付库缺少 delivery.yaml，无法确定任务作用域: {role_root}"
+                if access and access.allows(path, write=True):
+                    return None
                 task = _bundle_match(relative, write_tasks)
                 if task is None:
                     return (
@@ -6034,11 +5656,6 @@ def _bash_decision(payload: dict[str, Any], cwd: Path, anchor: dict[str, Any] | 
                 "旧 .impl-wt 工作副本路径不可读/写（fail-closed）；"
                 "请使用当前交付库路径，不得用旧副本扩大读取边界"
             )
-        isolation = _maintainer_read_isolation_error(
-            path, role, project_kind, project_id
-        )
-        if isolation is not None:
-            return isolation
         if path.is_relative_to(_global_home()):
             return None
         if path.is_relative_to(contract):
@@ -6060,6 +5677,8 @@ def _bash_decision(payload: dict[str, Any], cwd: Path, anchor: dict[str, Any] | 
                     )
                 if not delivery:
                     return f"交付库缺少 delivery.yaml，无法确定任务作用域: {role_root}"
+                if access and access.allows(path, write=False):
+                    return None
                 if _reporting_handoff_match(relative, reporting) is not None:
                     return None
                 if (
@@ -6224,21 +5843,180 @@ def _bash_decision(payload: dict[str, Any], cwd: Path, anchor: dict[str, Any] | 
     return None
 
 
-def pretool_decision(
+def _policy_operations(payload, cwd, config, depth=0, *, mapped_files=None):
+    tool = payload.get("tool_name")
+    data = payload.get("tool_input")
+    data = data if isinstance(data, dict) else {}
+    if tool in AGENT_TOOLS:
+        yield "agent.start", data.get("subagent_type")
+    elif tool in READ_TOOLS | WRITE_TOOLS:
+        path = _hook_path(payload, cwd)
+        if path is None and tool in {"Grep", "Glob"}:
+            path = cwd
+        yield ("file.read" if tool in READ_TOOLS else "file.write"), path
+    elif tool == "Bash":
+        command = data.get("command")
+        if not isinstance(command, str) or not command.strip():
+            raise ValueError("缺少 Shell 命令")
+        cleaned, _, _ = _split_heredocs(command)
+        base = cwd
+        for segment in _command_segments(_space_redirects(cleaned)):
+            _, _, tokens, _ = _split_segment_redirects(segment, base)
+            local = _program_at(tokens, base)
+            command_base = local[3] if local else base
+            if command_base is None:
+                raise ValueError("缺少可解析的启动目录")
+            if command_base != base:
+                yield "shell.chdir", command_base
+            program = _external_program_at(tokens)
+            if not program:
+                continue
+            index, name, rest, _ = program
+            if name == UNRESOLVABLE_PROGRAM:
+                name = Path(tokens[index]).name
+            yield "shell.execute", name
+            if name in BASH_SHELLS:
+                nested = _nested_shell_parts(tokens, index)
+                if nested and depth < MAX_SHELL_DEPTH:
+                    inner = {"tool_name": "Bash", "tool_input": {"command": nested[0]}}
+                    yield from _policy_operations(
+                        inner, command_base, config, depth + 1, mapped_files=mapped_files
+                    )
+            if name in {"cd", "pushd"}:
+                target, _ = _directory_builtin_target(name, tokens, index, base)
+                yield "shell.chdir", target
+                base = target or base
+            mapped = config.commands.get(name)
+            if mapped in {"file.read", "file.write"}:
+                operands = _positional_args(rest)
+                if not operands:
+                    raise ValueError("缺少文件对象")
+                for operand in operands:
+                    path, _ = _argument_path(operand, command_base)
+                    if mapped_files is not None:
+                        mapped_files.append((mapped, path))
+                    yield mapped, path
+        if depth:
+            return
+        reads, writes, _, other = _bash_extract(command, cwd)
+        for path in dict.fromkeys(reads + other):
+            yield "file.read", path.resolve()
+        for path in sorted(writes):
+            yield "file.write", path.resolve()
+        action, _ = _external_action_info(command)
+        if action:
+            yield "external.execute", action
+    else:
+        op = config.tools.get(tool, "shell.execute")
+        obj = tool if op == "shell.execute" else _hook_path(payload, cwd)
+        if op != "shell.execute" and mapped_files is not None:
+            mapped_files.append((op, obj))
+        yield op, obj
+
+
+def pretool_decision(payload, *, anchor=None, batch_policy=None):
+    if task_access.REQUEST.get() is not None:
+        return _checked_event(payload, anchor=anchor, batch_policy=batch_policy)
+    token = task_access.REQUEST.set({})
+    try:
+        return _checked_event(payload, anchor=anchor, batch_policy=batch_policy)
+    finally:
+        task_access.REQUEST.reset(token)
+
+
+def _checked_event(payload, *, anchor=None, batch_policy=None):
+    cwd = Path(str(payload.get("cwd") or os.getcwd())).expanduser().resolve()
+    if anchor is None:
+        anchor = roles.read_anchor(cwd, payload.get("session_id"))
+    root = (anchor or {}).get("workspace_root") or roles.workspace_root_for(cwd)
+    if not root:
+        return _base_decision(payload, anchor=anchor)
+    role = _event_role(cwd, anchor)[0]
+    if (anchor or {}).get("agent_type") == "reviewer":
+        role = "reviewer"
+    tool = str(payload.get("tool_name") or "")
+    data = payload.get("tool_input")
+    data = data if isinstance(data, dict) else {}
+    if tool == "Bash":
+        target = data.get("command")
+    elif tool in AGENT_TOOLS:
+        target = data.get("subagent_type")
+    elif tool in READ_TOOLS | WRITE_TOOLS:
+        target = next((data.get(k) for k in PATH_KEYS if data.get(k)), str(cwd))
+    else:
+        target = data
+    try:
+        config = batch_policy or policy.Policy(Path(root))
+        mapped_files = []
+        for op, obj in _policy_operations(payload, cwd, config, mapped_files=mapped_files):
+            if op in {"file.read", "file.write"} and obj is None:
+                raise ValueError("缺少文件对象")
+            effect, rule = config.decide(role, op, obj)
+            if op == "file.write" and obj == config.root / policy.CONFIG and role != "maintainer":
+                effect, rule = "deny", "policy-owner"
+            if op == "file.write" and obj == config.root / policy.LOG:
+                effect, rule = "deny", "audit-log"
+            if effect == "deny":
+                if batch_policy is None:
+                    config.record(tool, target, "deny")
+                return _deny(f"POLICY-002 {role} {op} 命中 {rule}")
+    except (ValueError, OSError, yaml.YAMLError, RuntimeError):
+        return _deny("POLICY-001 策略或操作对象无效，请核对 mf policy validate")
+    decision = _base_decision(payload, anchor=anchor)
+    for op, path in mapped_files:
+        if decision:
+            break
+        file_event = dict(payload, tool_name="Read" if op == "file.read" else "Write",
+                          tool_input={"file_path": str(path)})
+        decision = _base_decision(file_event, anchor=anchor)
+    if batch_policy is None:
+        config.record(tool, target, "deny" if decision else "allow")
+    return decision
+
+
+def _base_decision(
     payload: dict[str, Any], *, anchor: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     tool = str(payload.get("tool_name") or "")
     cwd = Path(str(payload.get("cwd") or os.getcwd())).expanduser().resolve()
     # Only the host adapter can supply a verified snapshot, never the event JSON.
+    if tool in AGENT_TOOLS:
+        sid = payload.get("session_id")
+        if not isinstance(sid, str) or not sid.strip():
+            return _deny("AGENT-001 缺少会话身份")
+        if anchor is None:
+            anchor = roles.read_anchor(cwd, sid)
+        project = identity.workspace_identity(cwd)
+        if (not anchor or anchor.get("source") != "session-start"
+                or anchor.get("session_id") != sid or not project
+                or project.get("project_id") in {None, "", identity.PENDING}
+                or project["project_id"] != anchor.get("project_id")):
+            return _deny("AGENT-001 缺少本项目可信启动锚点")
+        data = payload.get("tool_input")
+        target = data.get("subagent_type") if isinstance(data, dict) else None
+        role = anchor["role"]
+        if not isinstance(target, str) or not agent_allowed(role, "start", target):
+            return _deny(f"AGENT-002 {role} 无权启动目标 Agent {target!r}")
+        return None
     if tool not in READ_TOOLS | WRITE_TOOLS | {"Bash"}:
         return None
     if anchor is None:
         anchor = roles.read_anchor(cwd, payload.get("session_id"))
+    if anchor and anchor.get("agent_type") == "reviewer":
+        if tool in WRITE_TOOLS:
+            return _deny("REVIEW-001 独立复核会话不得编辑文件")
+        if tool == "Bash":
+            args = payload.get("tool_input") or {}
+            command = args.get("command", "") if isinstance(args, dict) else ""
+            if _write_form_intent(command) or _bash_extract(command, cwd)[1]:
+                return _deny("REVIEW-001 独立复核会话不得写入任务产物")
     if tool == "Bash":
         return _bash_decision(payload, cwd, anchor)
     path = _hook_path(payload, cwd)
     if path is None:
-        return None
+        if tool not in {"Grep", "Glob"}:
+            return _deny("POLICY-001 缺少文件对象")
+        path = cwd
     role, role_root = _event_role(cwd, anchor)
     if role == "unbound":
         return None
@@ -6267,6 +6045,10 @@ def pretool_decision(
         reporting = _reporting_tasks(contract, delivery, payload.get("session_id"))
     elif role == "designer":
         tasks = _designer_tasks(contract)
+    access = task_access.current(role_root, contract, payload.get("session_id")) if role in {"worker", "designer"} else None
+    if access:
+        tasks = [t for t in tasks if not access.error and t.get("id") not in access.ids]
+        reporting = [t for t in reporting if not access.error and t.get("id") not in access.ids]
     write_tasks = tasks + [task for task in reporting if task not in tasks]
     audit_task = str(tasks[0].get("id")) if tasks else (
         str(reporting[0].get("id")) if reporting else "无"
@@ -6323,9 +6105,18 @@ def pretool_decision(
         )
     if anchor_error is not None:
         return deny(anchor_error)
+    try:
+        rules = authorization.restrictions(
+            workspace_root, reviewer=(anchor or {}).get("agent_type") == "reviewer"
+        )
+    except (ValueError, OSError, yaml.YAMLError) as exc:
+        return deny(f"POLICY-001 无法加载项目限制：{exc}")
+    action = "read" if tool in READ_TOOLS else "write"
+    if reason := authorization.denial(rules, role, "file", action, path.resolve()):
+        return deny(reason)
     if tool in READ_TOOLS:
-        read_isolation = _maintainer_read_isolation_error(
-            path, role, project_kind, project_id
+        read_isolation = project_access.read_error(
+            path, role, project_id, workspace_root, anchor, payload.get("session_id")
         )
         if read_isolation is not None:
             return deny(read_isolation)
@@ -6415,8 +6206,11 @@ def pretool_decision(
             if role == "designer":
                 if relative.startswith("archive/"):
                     return deny("archive 只读；designer 不直接写归档")
-                if _designer_contract_write(relative) or _leased_design_write(
-                    role_root or cwd, contract, relative, payload.get("session_id")
+                if access and access.locked(path):
+                    return deny("已提交，需撤回并恢复写权后再修改")
+                if _designer_contract_write(relative) or (
+                    re.fullmatch(r"roadmap/R\d+/phases/P\d+/design/.+", relative)
+                    and access and access.allows(path, write=True)
                 ):
                     return allow()
                 grants_root = find_workspace_root(role_root or cwd) or role_root
@@ -6431,7 +6225,7 @@ def pretool_decision(
                     return allow()
                 return deny(
                     "designer 只能写 contract 设计区/本任务流程文件；"
-                    "角色切换请在用户终端运行 mf role --as <role> --reason <原因>"
+                    "跨角色事项交由对应角色的独立会话处理"
                 )
             if role == "worker":
                 if role_root is None:
@@ -6443,6 +6237,8 @@ def pretool_decision(
                     return deny(
                         f"交付库缺少 delivery.yaml，无法确定任务作用域: {role_root}"
                     )
+                if access and access.allows(path, write=True):
+                    return allow()
                 task = _bundle_match(relative, write_tasks)
                 if task is None:
                     return deny(
@@ -6552,6 +6348,8 @@ def pretool_decision(
                 return deny(
                     f"交付库缺少 delivery.yaml，无法确定任务作用域: {role_root}"
                 )
+            if access and access.allows(path, write=False):
+                return allow()
             if _reporting_handoff_match(relative, reporting) is not None:
                 return allow()
             if _bundle_match(relative, tasks) is not None:

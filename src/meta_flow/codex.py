@@ -8,7 +8,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import guard, install_r5, roles
+import yaml
+
+from . import guard, install_r5, policy, roles
 from .host_adapter.rules import ROLE_RULE_IDS, ROLE_RULES
 from .install import InstallError, _write_manifest, load_install_manifest
 from .workspace import registered_subprojects, resolve_contract
@@ -309,23 +311,44 @@ def pretool(payload: dict[str, Any]) -> dict[str, Any] | None:
     anchor = roles.read_anchor(Path(cwd), sid)
     if not anchor or anchor.get("source") != "session-start" or anchor.get("session_id") != sid:
         return guard._deny("请检查 Codex SessionStart 信任与角色锚点，重新启动会话")
+    # Only the host event matched against this project's SessionStart may
+    # supply a missing runtime session. Never persist it in process env.
+    snapshot = guard.task_access.REQUEST.set({})
+    token = roles.codex_hook_session.set(sid)
+    try:
+        return _bound_pretool(payload, anchor)
+    finally:
+        roles.codex_hook_session.reset(token)
+        guard.task_access.REQUEST.reset(snapshot)
+
+
+def _bound_pretool(payload: dict[str, Any], anchor: dict[str, Any]) -> dict[str, Any] | None:
+    tool = payload.get("tool_name")
+    if not isinstance(tool, str) or not tool.strip():
+        return guard._deny("缺少 Codex 工具名")
+    if tool != "apply_patch":
+        return guard.pretool_decision(payload, anchor=anchor)
     tool_input = payload.get("tool_input")
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
     if not isinstance(command, str) or not command.strip():
         return guard._deny("缺少 Codex 工具命令")
-    if payload.get("tool_name") == "Bash":
-        return guard.pretool_decision(payload, anchor=anchor)
-    paths = _patch_paths(command) if payload.get("tool_name") == "apply_patch" else []
-    if not paths:
-        return guard._deny("无法确定 Codex 补丁写入路径")
+    try:
+        config = policy.Policy(Path(anchor["workspace_root"])) if anchor.get("workspace_root") else None
+    except (ValueError, OSError, yaml.YAMLError, RuntimeError):
+        return guard._deny("POLICY-001 策略无效，请核对 mf policy validate")
+    # Check every path against one snapshot. Audit paths, never patch contents.
+    paths = _patch_paths(command)
+    decision = None if paths else guard._deny("无法确定 Codex 补丁写入路径")
     for path in paths:
         decision = guard.pretool_decision(
             {**payload, "tool_name": "Edit", "tool_input": {"file_path": path}},
-            anchor=anchor,
+            anchor=anchor, **({"batch_policy": config} if config else {}),
         )
+        if config:
+            config.record(tool, path, "deny" if decision else "allow")
         if decision:
-            return decision
-    return None
+            break
+    return decision
 
 
 def run_hook() -> int:

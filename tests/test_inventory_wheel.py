@@ -4,7 +4,7 @@ All scenarios use temporary isolated HOME/META_FLOW_HOME plus virtualenv
 directories created from the real wheels:
 
 * ``dist/meta_flow-1.3.8-py3-none-any.whl`` (old real wheel), and
-* a candidate 1.5.0 wheel built offline from a clean copy of the current tree
+* a candidate wheel built offline from a clean copy of the current tree
   with the T024 packaging helpers (local uv cache, no network, not touching
   the working tree, current install or release metadata).
 
@@ -37,10 +37,12 @@ from typing import Any
 
 import pytest
 
+from meta_flow import __version__
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 OLD_WHEEL = REPO_ROOT / "dist" / "meta_flow-1.3.8-py3-none-any.whl"
 OLD_VERSION = "1.3.8"
-CANDIDATE_VERSION = "1.5.0"
+CANDIDATE_VERSION = __version__
 ROLES = ("manager", "designer", "worker", "maintainer")
 CLEAN_ENV_KEYS = (
     "CLAUDE_CODE_SESSION_ID",
@@ -819,7 +821,7 @@ def test_evidence(
     assert report["command"]["running_version"] == CANDIDATE_VERSION
     assert report["command"]["running_version_source"] == "install_artifacts"
     assert report["command"]["matches_package"] is True
-    assert report["package"]["dist_info"] == "dist/meta_flow-1.5.0.dist-info"
+    assert report["package"]["dist_info"] == f"dist/meta_flow-{CANDIDATE_VERSION}.dist-info"
     assert report["capabilities"]["capability_source"] == "install_artifacts"
     assert report["capabilities"]["session_start_hook"] is True
     assert report["capabilities"]["skills"] is True

@@ -16,7 +16,9 @@ import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-CURRENT_RULE_VERSION = "1.5.0"
+from .. import __version__
+
+CURRENT_RULE_VERSION = __version__
 
 ROLE_IDS = ("manager", "designer", "worker", "maintainer")
 HOST_IDS = ("claude-code", "codex")

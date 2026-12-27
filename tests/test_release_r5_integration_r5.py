@@ -387,7 +387,7 @@ def test_drift(tmp_path):
     # 4) Old version header: Codex maintainer claims 1.4.0 (not unknown).
     maintainer_codex = _entry(manifest, "codex", "maintainer")
     original = (root / maintainer_codex.file).read_text(encoding="utf-8")
-    stale = original.replace("rule_version=1.5.0", "rule_version=1.4.0", 1)
+    stale = original.replace(f"rule_version={VERSION}", "rule_version=1.4.0", 1)
     assert stale != original
     _, _, stale_report = _check_with_content(manifest, root, {maintainer_codex.file: stale})
     assert stale_report.status == "deny"

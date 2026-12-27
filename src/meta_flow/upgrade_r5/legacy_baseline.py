@@ -181,9 +181,29 @@ def _legacy_managed_block(text: str, role: str, *, allow_import: bool) -> bool:
 def _matches_agent(
     text: str, role: str, project_kind: str, project_id: str | None = None
 ) -> bool:
-    return _matches_template(
-        text, _legacy_agent_text(role, project_kind), project_id
-    )
+    current = _legacy_agent_text(role, project_kind)
+    if _matches_template(text, current, project_id):
+        return True
+    # The bundled 1.3.8 wheel predates the dialog authorization wording.
+    # Reconstruct the complete shipped text, then compare including all other lines.
+    if current is None:
+        return False
+    original = current
+    if role == "manager":
+        original = original.replace(
+            '外部动作（ROLE-R18）仅限 manager/maintainer。助手用 AskUserQuestion 或宿主等价工具说明动作与影响，\n用户同意后由助手通过 CLI 记录 dialog 授权并核对回执再执行。拒绝或未答时停止，不得伪造确认。\n',
+            '外部动作（ROLE-R18）：仅 manager/maintainer 可经用户显式确认后执行，会话内确认\n+ CLI 记录 + ledger；无确认 fail-closed，AI 不得自授权或伪造确认。\n',
+        )
+    if role == "maintainer" and project_kind == "meta-flow":
+        original = original.replace(
+            '外部动作授权仅限 manager/maintainer。由助手用 AskUserQuestion 或宿主等价工具询问。\n',
+            '外部动作授权：仅 manager/maintainer；`mf maintainer authorize-external`（用户终端）\n或会话内用户确认后 CLI 记录 + ledger；无授权 fail-closed，AI 不得静默自授权。\n',
+        )
+        original = original.replace(
+            '- 推送、发布、部署、网络、全局安装、卸载和凭据变更前说明项目、目标、候选和影响。\n- 用户明确同意后，助手用 `mf maintainer authorize-external --source dialog` 记录动作、原因和用户原话，\n  核对本会话短时授权回执后执行获准操作。拒绝、未答、范围不明时停止，不得自行授权。\n- 授权文件只能经 CLI 写入，禁止直接改写或伪造确认。\n',
+            "- `git push/merge/tag/fetch/pull`、发布/部署、网络、真实安装/卸载、凭据变更\n  仍需用户显式授权：用户在终端运行\n  `mf maintainer authorize-external --action '<动作>' --reason '<原因>'`（短时有效），\n  guard 才放行；无授权 BLOCKED，不得静默执行。\n- 授权文件只能由用户终端写入；AI/工具层伪造会被拒绝。\n",
+        )
+    return _matches_template(text, original, project_id)
 
 
 def _matches_claude(

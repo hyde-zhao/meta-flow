@@ -126,6 +126,7 @@ def _register_evidence(subparsers: Any) -> None:
     stage_p = ev_sub.add_parser("stage", help="按真实文件字节暂存证据对象")
     cli_r5.add_common_arguments(stage_p)
     stage_p.add_argument("file", help="项目目录内的证据文件路径（越界/外部符号链接拒绝）")
+    stage_p.add_argument("--task-id", help="按当前领取的任务范围解析产出，使用任务卡相对路径")
     stage_p.add_argument("--candidate", required=True, help="候选/任务绑定标识")
     stage_p.add_argument("--media", required=True, help="媒体类型")
     stage_p.add_argument("--summary", default=None, help="证据摘要")
@@ -500,7 +501,18 @@ def _resolve_fetch_output(runtime: R5Runtime, raw: str) -> tuple[Path, Path]:
 
 def _evidence_stage(args: argparse.Namespace) -> dict[str, Any]:
     with runtime_session(args) as runtime:
-        source = _resolve_stage_input(runtime, args.file)
+        if getattr(args, "task_id", None):
+            from .task_access import check_policy, submission_location
+            from .task_flow.production import owns_current_lease
+
+            task = runtime.flow.task(runtime.project_id, args.task_id)
+            if not owns_current_lease(runtime.production, task, runtime.binding, runtime.now()):
+                raise R5RuntimeError("DENIED", "需本会话有效租约", rule="evidence_task_lease")
+            location = submission_location(runtime.paths.project_dir, task, args.file, role=runtime.binding.role)
+            source = location.repository / location.local
+            check_policy(runtime.paths.project_dir, runtime.binding.role, source, write=False)
+        else:
+            source = _resolve_stage_input(runtime, args.file)
         if not source.is_file():
             raise R5RuntimeError(
                 "INPUT_GAP",

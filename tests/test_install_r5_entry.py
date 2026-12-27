@@ -607,12 +607,16 @@ def test_upgrade(isolated_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         json.dumps(settings_payload, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    # Modified managed entry without force -> fail-closed, no overwrite.
+    # A user-section edit is supported. Exercise a real managed edit separately.
+    customized = agents_path.read_text(encoding="utf-8")
+    managed_edit = customized.replace("<!-- mf:user:start", "managed drift\n<!-- mf:user:start", 1)
+    agents_path.write_text(managed_edit, encoding="utf-8")
     with pytest.raises(InstallError):
         upgrade_project(worker)
-    assert custom_marker in agents_path.read_text(encoding="utf-8")
-    result = upgrade_project(worker, force=True)
-    assert "my" not in json.dumps(result["plan"]["conflicts"])
+    assert agents_path.read_text(encoding="utf-8") == managed_edit
+    agents_path.write_text(customized, encoding="utf-8")
+    result = upgrade_project(worker)
+    assert not result["plan"]["conflicts"]
     merged_agents = agents_path.read_text(encoding="utf-8")
     assert custom_marker in merged_agents
     assert ROLE_RULES["worker"]["W4"] in merged_agents
@@ -1773,7 +1777,7 @@ def test_fresh_install_init_contract_writes_canonical_rules(
         for rule_id in ROLE_RULE_IDS["manager"]:
             assert ROLE_RULES["manager"][rule_id] in manager_text
             assert ROLE_RULES["manager"][rule_id] in claude_text
-        assert "rule-version: 1.5.0" in manager_text
+        assert f"rule-version: {CURRENT_RULE_VERSION}" in manager_text
         assert "<!-- mf:user:start id=custom -->" in claude_text
         workspace = yaml.safe_load(
             (root / ".meta-flow" / "workspace.yaml").read_text(encoding="utf-8")

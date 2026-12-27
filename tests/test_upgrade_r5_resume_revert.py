@@ -19,6 +19,7 @@ from test_upgrade_r5_support import (
 )
 
 from meta_flow.upgrade_r5 import RevertCompatibility, builtin_registry
+from meta_flow.upgrade_r5.models import TARGET_VERSION
 
 
 def _prepare(tmp_path: Path, registry, *, installed_version="1.3.8", directory_id="worker-1",
@@ -33,7 +34,7 @@ def _prepare(tmp_path: Path, registry, *, installed_version="1.3.8", directory_i
     actor = make_actor()
     service = make_service(tmp_path, registry)
     service.register_inventory(make_inventory("inv-1", [directory]))
-    plan = service.plan("inv-1", registry.target_digest("1.5.0"), actor=actor)
+    plan = service.plan("inv-1", registry.target_digest(), actor=actor)
     return directory, actor, service, plan
 
 
@@ -75,7 +76,7 @@ def test_resume_after_power_loss_at_each_step(tmp_path: Path, crash_step: str) -
         "run-0001",
         "session-reload-3",
         host_session_evidence(
-            resume_service, "run-0001", "session-reload-3", {"worker-1": "1.5.0"}
+            resume_service, "run-0001", "session-reload-3", {"worker-1": TARGET_VERSION}
         ),
         actor=make_actor(session_id="session-reload-3"),
     )
@@ -177,7 +178,7 @@ def test_revert_restores_original_and_created_files(tmp_path: Path) -> None:
     # Re-plan after customisation so original manifest matches current disk.
     service2 = make_service(tmp_path, registry, state_name="state2")
     service2.register_inventory(make_inventory("inv-1", [directory]))
-    plan2 = service2.plan("inv-1", registry.target_digest("1.5.0"), actor=actor)
+    plan2 = service2.plan("inv-1", registry.target_digest(), actor=actor)
     applied = service2.apply(plan2.plan_id, plan2.expected_manifest_digest, actor=actor)
     assert applied.status == "applied_pending_reload"
     assert snapshot(root) != before
@@ -210,7 +211,7 @@ def test_revert_restores_original_and_created_files(tmp_path: Path) -> None:
     write_file(fresh_root / "README.md", "# 用户自述\n")
     service3 = make_service(tmp_path, registry, state_name="state3")
     service3.register_inventory(make_inventory("inv-fresh", [fresh]))
-    plan3 = service3.plan("inv-fresh", registry.target_digest("1.5.0"), actor=actor)
+    plan3 = service3.plan("inv-fresh", registry.target_digest(), actor=actor)
     applied3 = service3.apply(plan3.plan_id, plan3.expected_manifest_digest, actor=actor)
     assert applied3.status == "applied_pending_reload"
     assert (fresh_root / ".meta-flow/install.yaml").is_file()
@@ -335,7 +336,7 @@ def test_verify_reload_requires_different_session_and_version(tmp_path: Path) ->
     denied = service.verify_reload(
         "run-0001",
         actor.session_id,
-        {"worker-1": "1.5.0"},
+        {"worker-1": TARGET_VERSION},
         actor=make_actor(session_id="new-session"),
     )
     assert denied.status == "denied"
@@ -349,7 +350,7 @@ def test_verify_reload_requires_different_session_and_version(tmp_path: Path) ->
     ok = service.verify_reload(
         "run-0001",
         "new-session",
-        host_session_evidence(service, "run-0001", "new-session", {"worker-1": "1.5.0"}),
+        host_session_evidence(service, "run-0001", "new-session", {"worker-1": TARGET_VERSION}),
         actor=make_actor(session_id="new-session"),
     )
     assert ok.status == "verified" and ok.authority_granted is True
@@ -357,7 +358,7 @@ def test_verify_reload_requires_different_session_and_version(tmp_path: Path) ->
         "run-0001",
         "another-session",
         host_session_evidence(
-            service, "run-0001", "another-session", {"worker-1": "1.5.0"}
+            service, "run-0001", "another-session", {"worker-1": TARGET_VERSION}
         ),
         actor=make_actor(session_id="another-session"),
     )

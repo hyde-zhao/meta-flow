@@ -24,6 +24,7 @@ from meta_flow.upgrade_r5 import builtin_registry, normalize_observation
 from meta_flow.upgrade_r5.baselines import HOSTS, ROLES
 from meta_flow.upgrade_r5.digest import digest_bytes
 from meta_flow.upgrade_r5.models import (
+    TARGET_VERSION,
     AssetRoot,
     BusinessAssetRecord,
     InventoryEntryRecord,
@@ -32,7 +33,7 @@ from meta_flow.upgrade_r5.models import (
 )
 
 
-def reobserve(directory, registry, version: str = "1.5.0"):
+def reobserve(directory, registry, version: str = TARGET_VERSION):
     manifest = registry.target_manifest(
         version, directory.role, directory.host, directory.project_kind, directory.project_id
     )
@@ -77,14 +78,14 @@ def test_24_blank_plans_matrix_no_out_of_plan_write_and_clean_reruns(tmp_path: P
                 inventory_id = f"inv-{directory_id}"
                 service.register_inventory(make_inventory(inventory_id, [directory]))
                 plan = service.plan(
-                    inventory_id, registry.target_digest("1.5.0"), actor=actor
+                    inventory_id, registry.target_digest(), actor=actor
                 )
                 plans += 1
                 # Plan is pure read: target tree and local state are untouched.
                 assert snapshot(root) == before, directory_id
                 assert (snapshot(state_dir) if state_dir.exists() else None) == state_before
                 manifest = registry.target_manifest(
-                    "1.5.0", role, host, "meta-flow", "meta-flow"
+                    TARGET_VERSION, role, host, "meta-flow", "meta-flow"
                 )
                 dp = plan.directories[directory_id]
                 expected_paths = {str(root / path) for path in manifest}
@@ -115,7 +116,7 @@ def test_24_blank_plans_matrix_no_out_of_plan_write_and_clean_reruns(tmp_path: P
                         service,
                         result.run_id,
                         f"reload-{directory_id}",
-                        {directory_id: "1.5.0"},
+                        {directory_id: TARGET_VERSION},
                     ),
                     actor=make_actor(session_id=f"reload-{directory_id}"),
                 )
@@ -126,8 +127,8 @@ def test_24_blank_plans_matrix_no_out_of_plan_write_and_clean_reruns(tmp_path: P
                 inv2 = f"inv-{directory_id}-post"
                 service.register_inventory(make_inventory(inv2, [updated]))
                 settled = snapshot(root)
-                plan_a = service.plan(inv2, registry.target_digest("1.5.0"), actor=actor)
-                plan_b = service.plan(inv2, registry.target_digest("1.5.0"), actor=actor)
+                plan_a = service.plan(inv2, registry.target_digest(), actor=actor)
+                plan_b = service.plan(inv2, registry.target_digest(), actor=actor)
                 assert plan_a.is_empty and plan_b.is_empty
                 assert plan_a.write_set == [] and plan_b.write_set == []
                 assert plan_a.plan_id == plan_b.plan_id
@@ -143,7 +144,7 @@ def test_s02_long_term_docs_links_and_no_write_right(tmp_path: Path) -> None:
     docs_before = snapshot(root / "docs")
     service = make_service(tmp_path, registry)
     service.register_inventory(make_inventory("inv-s02", [directory]))
-    plan = service.plan("inv-s02", registry.target_digest("1.5.0"), actor=actor)
+    plan = service.plan("inv-s02", registry.target_digest(), actor=actor)
     assets = {asset.path: asset for asset in plan.directories["worker-s02"].business_assets}
     expected_kinds = {
         "docs/architecture/ARCH-001.md": "architecture",
@@ -177,7 +178,7 @@ def test_s02_long_term_docs_links_and_no_write_right(tmp_path: Path) -> None:
     )
     service2 = make_service(tmp_path, registry, state_name="state2")
     service2.register_inventory(make_inventory("inv-broken", [broken]))
-    plan2 = service2.plan("inv-broken", registry.target_digest("1.5.0"), actor=actor)
+    plan2 = service2.plan("inv-broken", registry.target_digest(), actor=actor)
     dp2 = plan2.directories["worker-broken"]
     assert dp2.operations == [] and plan2.write_set == []
     codes = {b.code for b in dp2.blockers}
@@ -202,7 +203,7 @@ def test_s02_long_term_docs_links_and_no_write_right(tmp_path: Path) -> None:
     }
     service3 = make_service(tmp_path, registry, state_name="state3")
     service3.register_inventory(make_inventory("inv-collide", [collide]))
-    plan3 = service3.plan("inv-collide", registry.target_digest("1.5.0"), actor=actor)
+    plan3 = service3.plan("inv-collide", registry.target_digest(), actor=actor)
     dp3 = plan3.directories["worker-collide"]
     assert any(b.code == "BUSINESS_ASSET_CONFLICT" for b in dp3.blockers)
     assert plan3.write_set == []
@@ -250,7 +251,7 @@ def test_s04_missing_history_does_not_gate_and_input_gap_is_reported(tmp_path: P
     before_root = snapshot(root)
     service = make_service(tmp_path, registry)
     service.register_inventory(make_inventory("inv-s04", [directory]))
-    plan = service.plan("inv-s04", registry.target_digest("1.5.0"), actor=actor)
+    plan = service.plan("inv-s04", registry.target_digest(), actor=actor)
     dp = plan.directories["worker-s04"]
     assert not dp.blockers and not dp.conflicts
     assert plan.ignored_history and plan.ignored_history[0]["gate"] is False
@@ -285,7 +286,7 @@ def test_s09_new_business_and_long_docs_edit_interrupt_retry_revert(tmp_path: Pa
     pre_bytes = snapshot(root)
     service = make_service(tmp_path, registry)
     service.register_inventory(make_inventory("inv-s09", [directory]))
-    plan = service.plan("inv-s09", registry.target_digest("1.5.0"), actor=actor)
+    plan = service.plan("inv-s09", registry.target_digest(), actor=actor)
     asset_paths = {a.path for a in plan.directories["worker-s09"].business_assets}
     assert "docs/business/RECORD-001.md" in asset_paths
     assert "docs/architecture/ARCH-PRE.md" in asset_paths
@@ -319,7 +320,7 @@ def test_s09_new_business_and_long_docs_edit_interrupt_retry_revert(tmp_path: Pa
     reload_ok = resume_service.verify_reload(
         "run-0001",
         "reload-s09",
-        host_session_evidence(resume_service, "run-0001", "reload-s09", {"worker-s09": "1.5.0"}),
+        host_session_evidence(resume_service, "run-0001", "reload-s09", {"worker-s09": TARGET_VERSION}),
         actor=make_actor(session_id="reload-s09"),
     )
     assert reload_ok.status == "verified"
@@ -345,7 +346,7 @@ def test_c_r1_custom_interrupt_recover_and_two_clean_plans(tmp_path: Path) -> No
     docs_before = snapshot(root / "docs")
     service = make_service(tmp_path, registry)
     service.register_inventory(make_inventory("inv-r1", [directory]))
-    plan = service.plan("inv-r1", registry.target_digest("1.5.0"), actor=actor)
+    plan = service.plan("inv-r1", registry.target_digest(), actor=actor)
     recorder = FaultRecorder(crash_after_replace_count=2)
     service.fault_hook = recorder
     with pytest.raises(PowerLoss):
@@ -362,7 +363,7 @@ def test_c_r1_custom_interrupt_recover_and_two_clean_plans(tmp_path: Path) -> No
         "run-0001",
         "reload-r1",
         host_session_evidence(
-            service, "run-0001", "reload-r1", {directory.directory_id: "1.5.0"}
+            service, "run-0001", "reload-r1", {directory.directory_id: TARGET_VERSION}
         ),
         actor=make_actor(session_id="reload-r1"),
     )
@@ -372,8 +373,8 @@ def test_c_r1_custom_interrupt_recover_and_two_clean_plans(tmp_path: Path) -> No
     stable = snapshot(root)
     service2 = make_service(tmp_path, registry, state_name="state-post")
     service2.register_inventory(make_inventory("inv-r1-post", [updated]))
-    plan1 = service2.plan("inv-r1-post", registry.target_digest("1.5.0"), actor=actor)
-    plan2 = service2.plan("inv-r1-post", registry.target_digest("1.5.0"), actor=actor)
+    plan1 = service2.plan("inv-r1-post", registry.target_digest(), actor=actor)
+    plan2 = service2.plan("inv-r1-post", registry.target_digest(), actor=actor)
     assert plan1.is_empty and plan2.is_empty
     assert plan1.plan_id == plan2.plan_id
     assert snapshot(root) == stable
@@ -404,7 +405,7 @@ def test_a_b_isolation_plan_and_upgrade_only_project_a(tmp_path: Path) -> None:
     service = make_service(tmp_path, registry)
     service.register_inventory(inventory)
     plan = service.plan(
-        "inv-ab", registry.target_digest("1.5.0"), dirs=["a-worker"], actor=actor_a
+        "inv-ab", registry.target_digest(), dirs=["a-worker"], actor=actor_a
     )
     assert set(plan.directories) == {"a-worker"}
     result = service.apply(plan.plan_id, plan.expected_manifest_digest, actor=actor_a)
@@ -416,7 +417,7 @@ def test_a_b_isolation_plan_and_upgrade_only_project_a(tmp_path: Path) -> None:
     )
     service_b = make_service(tmp_path, registry, state_name="state-b")
     service_b.register_inventory(make_inventory("inv-b", [dir_b]))
-    plan_b = service_b.plan("inv-b", registry.target_digest("1.5.0"), actor=actor_b)
+    plan_b = service_b.plan("inv-b", registry.target_digest(), actor=actor_b)
     assert "b-worker" in plan_b.directories
     assert not plan_b.directories["b-worker"].blockers
     assert snapshot(Path(dir_b.root)) == before_b
@@ -500,7 +501,7 @@ def test_upstream_adapter_conventions_and_root_resolver(tmp_path: Path) -> None:
     assert inventory.source_confidence["entries"] == "observed"
     service = make_service(tmp_path, registry)
     service.register_inventory(observation, root_resolver=lambda info: directory.root)
-    plan = service.plan("sp07-report-001", registry.target_digest("1.5.0"), actor=actor)
+    plan = service.plan("sp07-report-001", registry.target_digest(), actor=actor)
     assert plan.directories["worker-adapter"].operations
     assert plan.input_gaps[0].input_id == "in-1"
 
@@ -510,7 +511,7 @@ def test_four_roles_two_hosts_manifests_and_role_files_protected() -> None:
     for role in ROLES:
         for host in HOSTS:
             manifest = registry.target_manifest(
-                "1.5.0", role, host, "meta-flow", "meta-flow"
+                TARGET_VERSION, role, host, "meta-flow", "meta-flow"
             )
             host_set = ("claude-code", "codex") if host == "both" else (host,)
             if "claude-code" in host_set:

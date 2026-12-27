@@ -6,6 +6,7 @@ import base64
 from dataclasses import dataclass, field
 from typing import Any
 
+from .. import __version__
 from .digest import digest_bytes, object_digest
 
 # File policies.
@@ -25,7 +26,7 @@ LONG_TERM_KINDS = {
     "ops",
 }
 
-TARGET_VERSION = "1.5.0"
+TARGET_VERSION = __version__
 
 # Result status strings.
 STATUS_EMPTY = "empty"
@@ -94,7 +95,7 @@ class SharedConsumer:
             return False
         if self.installed_version == target_version:
             return True
-        return self.installed_version in {"1.3.7", "1.3.8", "1.5.0"}
+        return self.installed_version in {"1.3.7", "1.3.8", "1.5.0", TARGET_VERSION}
 
     def to_dict(self) -> dict[str, Any]:
         return {

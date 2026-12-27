@@ -92,6 +92,8 @@ def to_authority_task(task: TaskState) -> Any:
         dispatchable=bool(dispatchable),
         owner=owner,
         executor_role=executor if assigned else "",
+        access_context=((task.path_base, *(stage_state.read_paths if stage_state else ()))
+                        if task.path_base != "auto" or (stage_state and stage_state.read_paths) else ()),
         title=task.title,
     )
 

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from . import documents, errors, legacy_baseline
-from .baselines import MIGRATION_ONLY_VERSIONS, historical_codex_baseline
+from .baselines import MIGRATION_ONLY_VERSIONS, before_agent_policy, historical_codex_baseline
 from .digest import digest_bytes, object_digest
 from .errors import (
     UnsafePathError,
@@ -595,7 +595,23 @@ class PlanningMixin:
             dir_obs.project_id,
         )
         historical_files = {}
+        previous_policy = {}
         if from_version == "1.5.0":
+            # Use one coherent rendering selected by the installed receipt.
+            # Leave user sections and third values to the normal merge logic.
+            for dialog in (False, True):
+                previous = before_agent_policy(
+                    dir_obs.role, dir_obs.host, dir_obs.project_kind, dir_obs.project_id,
+                    dialog=dialog,
+                )
+                marker = ".meta-flow/install.yaml"
+                try:
+                    installed = read_state(safe_join(dir_obs.root, marker))
+                except UnsafePathError:
+                    break  # regular file scan reports the unsafe path
+                if marker in previous and installed.digest == digest_bytes(previous[marker]):
+                    previous_policy = previous
+                    break
             historical_files = historical_codex_baseline(
                 dir_obs.role, dir_obs.host, dir_obs.project_kind, dir_obs.project_id,
             )
@@ -656,21 +672,30 @@ class PlanningMixin:
                 )
                 continue
             baseline_spec = baseline_manifest.get(rel)
+            if baseline_spec and rel in previous_policy:
+                baseline_spec = replace(baseline_spec, content=previous_policy[rel])
+                if (candidate.kind in {"entry_doc", "role_rule"} and current.exists
+                        and current.digest != baseline_spec.digest):
+                    from .baselines import preserve_entry_user_bytes
+
+                    original = read_bytes(path)
+                    updated = preserve_entry_user_bytes(baseline_spec.content, original, candidate.content)
+                    if updated is not None:
+                        baseline_spec = replace(baseline_spec, content=original)
+                        candidate = replace(candidate, content=updated)
             # Accept only the exact historical mf rendering as an alternate baseline.
             if baseline_spec and rel in historical_files:
                 historical = historical_files[rel]
                 if current.digest == digest_bytes(historical):
                     baseline_spec = replace(baseline_spec, content=historical)
                 elif current.exists and candidate.kind == "role_rule":
-                    from ..install_r5 import _only_user_changes
+                    from .baselines import preserve_entry_user_bytes
 
                     original = read_bytes(path)
-                    if candidate.content.endswith(historical) and _only_user_changes(
-                        original.decode(errors="replace"), historical.decode(),
-                    ):
-                        header = candidate.content.removesuffix(historical)
+                    updated = preserve_entry_user_bytes(historical, original, candidate.content)
+                    if updated is not None:
                         baseline_spec = replace(baseline_spec, content=original)
-                        candidate = replace(candidate, content=header + original)
+                        candidate = replace(candidate, content=updated)
             if legacy_mode:
                 current_bytes: bytes | None = None
                 if current.exists and not current.is_dir:
@@ -983,7 +1008,7 @@ class PlanningMixin:
         base_version: str | None = None
         if len(versions) == 1:
             candidate_version = next(iter(versions))
-            if candidate_version in ("1.3.7", "1.3.8", "1.5.0"):
+            if candidate_version and self.registry.upgrade_path(candidate_version):
                 base_version = candidate_version
         baseline_specs: dict[str, FileSpec] = {}
         if base_version is not None:
@@ -991,12 +1016,7 @@ class PlanningMixin:
                 spec.path: spec
                 for spec in self.registry.shared_manifest(base_version).get(shared_id, [])
             }
-        path_versions = (base_version,) + tuple(
-            v for v in (("1.3.7", "1.3.8", "1.5.0") if base_version == "1.3.7" else
-                        ("1.3.8", "1.5.0") if base_version == "1.3.8" else
-                        ("1.5.0",) if base_version == "1.5.0" else (version,))
-        ) if base_version else (version,)
-        upgrade_path = list(dict.fromkeys(path_versions))
+        upgrade_path = list(self.registry.upgrade_path(base_version) or (version,))
 
         dp = DirectoryPlan(
             directory_id=dir_id,
@@ -1152,7 +1172,7 @@ class PlanningMixin:
     ) -> tuple[dict[str, Any], ...]:
         if base_version is None:
             return ()
-        chain = ("1.3.7", "1.3.8", "1.5.0")
+        chain = self.registry.upgrade_path(base_version) or ()
         if base_version not in chain or version not in chain:
             return ()
         start = chain.index(base_version)

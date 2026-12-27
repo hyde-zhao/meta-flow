@@ -11,7 +11,7 @@ from test_install_r5_entry import (
 )
 
 from meta_flow import cli
-from meta_flow.host_adapter import render_install_artifact
+from meta_flow.host_adapter import CURRENT_RULE_VERSION, render_install_artifact
 from meta_flow.host_adapter.artifacts import extract_skill_references
 
 NAMES = {
@@ -29,7 +29,7 @@ def command(root, *args):
 @pytest.mark.parametrize("host", HOSTS)
 def test_single_host_and_damaged_trigger(isolated_env, capsys, host):  # noqa: F811
     root = isolated_env / "single"
-    artifact = render_install_artifact("1.5.0", "worker", host, "production", project_id="demo")
+    artifact = render_install_artifact(CURRENT_RULE_VERSION, "worker", host, "production", project_id="demo")
     for item in artifact.files:
         target = root / item.path
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -57,7 +57,7 @@ def test_single_host_and_damaged_trigger(isolated_env, capsys, host):  # noqa: F
             assert command(root, *args, "--json") != 0
             output = capsys.readouterr().out
             assert "task-execution" in output and str(entry.relative_to(root)) in output
-            assert "1.5.0" in output and "worker" in output
+            assert CURRENT_RULE_VERSION in output and "worker" in output
 
 
 def install(paths):
@@ -89,8 +89,8 @@ def test_broken_skills(isolated_env, capsys, host):  # noqa: F811
         root / HOSTS[host] / "skills" / name / "SKILL.md" for name in NAMES["worker"]
     ]
     missing.unlink()
-    old.write_text(old.read_text().replace("1.5.0", "1.3.8"))
-    broken.write_text("---\nname: [\nversion: 1.5.0\n---\n")
+    old.write_text(old.read_text().replace(CURRENT_RULE_VERSION, "1.3.8"))
+    broken.write_text(f"---\nname: [\nversion: {CURRENT_RULE_VERSION}\n---\n")
     for args in (
         ["host", "status", "--host", host],
         ["host", "bind", "--host", host, "--session", "check"],
@@ -102,7 +102,7 @@ def test_broken_skills(isolated_env, capsys, host):  # noqa: F811
         assert not json.loads(output)["ok"]
         for path in (missing, old, broken):
             assert str(path.relative_to(root)) in output
-        assert "1.3.8" in output and "1.5.0" in output and "worker" in output
+        assert "1.3.8" in output and CURRENT_RULE_VERSION in output and "worker" in output
     assert command(root, "skill", "show", "self-verification") != 0
 
 
@@ -151,9 +151,9 @@ def test_both_hosts_check_each_copy(isolated_env, capsys, damaged, name, code): 
     if code == "SKILL_MISSING":
         path.unlink()
     elif code == "SKILL_VERSION_MISMATCH":
-        path.write_bytes(original.replace(b"1.5.0", b"1.3.8"))
+        path.write_bytes(original.replace(CURRENT_RULE_VERSION.encode(), b"1.3.8"))
     else:
-        path.write_text("---\nname: [\nversion: 1.5.0\n---\n")
+        path.write_text(f"---\nname: [\nversion: {CURRENT_RULE_VERSION}\n---\n")
     for args in commands:
         result = run(args, 3 if args[0] == "host" else 1)
         if args[0] == "skill":
@@ -170,7 +170,7 @@ def test_both_hosts_check_each_copy(isolated_env, capsys, damaged, name, code): 
             (finding,) = findings
             assert finding["code"] == code and finding["host"] == damaged
             message = finding["message"]
-        for part in (damaged, "worker", name, "1.5.0", str(path.relative_to(root)), "恢复"):
+        for part in (damaged, "worker", name, CURRENT_RULE_VERSION, str(path.relative_to(root)), "恢复"):
             assert part in message
         if code == "SKILL_VERSION_MISMATCH":
             assert "1.3.8" in message
@@ -229,5 +229,5 @@ def test_distribute_and_repair(isolated_env, capsys, legacy, monkeypatch):  # no
             assert command(root, "skill", "show", name, "--json") == 0
             skill = json.loads(capsys.readouterr().out)
             assert skill["meta"]["roles"] == [role]
-            assert skill["meta"]["version"] == "1.5.0"
+            assert skill["meta"]["version"] == CURRENT_RULE_VERSION
             assert "## 步骤" in skill["body"]

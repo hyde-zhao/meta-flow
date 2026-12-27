@@ -1,4 +1,4 @@
-<!-- template_version: 1.5.0 -->
+<!-- template_version: 1.5.1 -->
 # BUG 标准（全局）
 
 适用于所有项目的缺陷登记、分诊、修复、独立验证与关闭。BUG 记录由 `mf bug`

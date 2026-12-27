@@ -593,6 +593,7 @@ def classify_proposed_writes(
             continue
         change_record = FileChange(
             path=norm,
+            workspace_path=write.workspace_path,
             change=change,
             origin_round=origin_round,
             current_round=round_no,

@@ -929,7 +929,7 @@ def _project_journal_path(project: Mapping[str, Any]) -> Path:
 
 def _load_task_records(
     project: Mapping[str, Any],
-    task_ids: Sequence[str],
+    requirements: Sequence[PrerequisiteRequirement],
 ) -> tuple[tuple[Any, ...], Path]:
     project_id = str(project["project_id"])
     db_path = _project_db_path(project)
@@ -951,7 +951,22 @@ def _load_task_records(
             create=False,
         )
         records: list[Any] = []
-        for task_id in sorted(set(task_ids)):
+        from .task_links import index_tasks
+        rows = store.list_entities(project_id, kinds=["task_flow_task"])
+        links = index_tasks(project_id, ((row["id"],row["data"]) for row in rows))
+        for requirement in requirements:
+            link = links.get(requirement.task_id)
+            if not link:
+                continue  # PrecheckRelease reports the missing receipt.
+            ref = requirement.requirement_id
+            if (link["waived"] or (ref.startswith("REQ-")
+                                   and ref not in link["inputs"]["requirements"])):
+                raise ReleaseCliError(
+                    "INPUT_GAP", "任务未正式关联该需求或含人工免审，不能作为独立复核依据",
+                    obj=requirement.task_id, rule="structured_requirement_and_review",
+                    alternative="核实任务需求关联和本轮独立复核证据", evidence=ref,
+                )
+        for task_id in sorted({item.task_id for item in requirements}):
             records.extend(read_task_submit_records(store, project_id, task_id=task_id))
         return tuple(records), db_path
     except (StateStoreError, TaskFlowError) as exc:
@@ -1090,7 +1105,7 @@ def run_preflight(
     if requirements:
         records, db_path = _load_task_records(
             built.project,
-            [requirement.task_id for requirement in requirements],
+            requirements,
         )
     precheck = PrecheckRelease(
         candidate=built.candidate,

@@ -204,6 +204,8 @@ def check_close_conflicts(
 def review_satisfied(task: TaskState) -> tuple[bool, str]:
     review_stages = [s for s in task.stages if s.kind == "review"]
     sub = task.current_submission()
+    if sub and task.review_waiver == sub.submission_id and not sub.withdrawn:
+        return True, "explicit user waiver (no independent verdict)"
     if sub and sub.owner_role == "designer":
         if (not review_stages or task.review_mode != "independent"
                 or not sub.review_claimed_by or not sub.review_claimed_session
@@ -252,7 +254,7 @@ def validate_reviewer_independence(
             rule="actor_authorized",
         )
     if task.review_mode == "manager" and submission.owner_role != "designer":
-        if actor.role != "manager":
+        if actor.role not in ("manager", "maintainer"):
             raise TaskFlowError(
                 "DENIED",
                 "manager review mode requires the manager as reviewer",
@@ -261,7 +263,7 @@ def validate_reviewer_independence(
                 alternative="route the review to Manager",
             )
         return
-    if actor.role not in ("reviewer", "worker"):
+    if actor.role not in ("reviewer", "worker", "maintainer"):
         raise TaskFlowError(
             "DENIED",
             f"role {actor.role!r} cannot perform independent review",

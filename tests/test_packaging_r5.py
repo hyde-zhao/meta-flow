@@ -9,7 +9,7 @@
 - pytest：``.venv/bin/pytest -q tests/test_packaging_r5*.py``；
   ``--basetemp=<dir>`` 在该目录 ``r5-retained/`` 保留 JSON 报告与构建/安装全量日志；
   设置 ``MF_R5_KEEP_WHEEL_DIR=<dir>`` 同时保留该目录下的候选 wheel。
-- 直接构建：``.venv/bin/python tests/test_packaging_r5.py --version 1.5.0
+- 直接构建：``.venv/bin/python tests/test_packaging_r5.py --version 1.5.1
   --out-dir <dir> --keep-wheel``。
 
 构建只在工作区外的干净临时副本进行（含未跟踪项目源文件，排除临时与敏感文件），
@@ -42,7 +42,7 @@ from typing import Any
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-CANDIDATE_VERSION = "1.5.0"
+CANDIDATE_VERSION = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["version"]
 OLD_WHEEL_VERSION = "1.3.8"
 OLD_WHEEL = REPO_ROOT / "dist" / "meta_flow-1.3.8-py3-none-any.whl"
 PYPROJECT_VERSION_RE = re.compile(r'(?m)^version = "([^"]+)"\s*$')
@@ -1583,7 +1583,7 @@ def test_version(candidate_env: CandidateEnv) -> None:
             assert any("候选版本不匹配" in err for err in exc.errors), exc.errors
             old_errors = exc.errors
         else:  # pragma: no cover - 失败即缺陷
-            raise AssertionError("旧 1.3.8 轮子不应通过 1.5.0 候选校验")
+            raise AssertionError("旧 1.3.8 轮子不应通过 1.5.1 候选校验")
         try:
             verify_wheel(OLD_WHEEL, OLD_WHEEL_VERSION, repo=candidate_env.copy)
         except WheelVerificationError as exc:

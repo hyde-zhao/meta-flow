@@ -46,7 +46,8 @@ def jsonable(value: Any) -> Any:
     if isinstance(value, Enum):
         return value.value
     if is_dataclass(value) and not isinstance(value, type):
-        return {f.name: jsonable(getattr(value, f.name)) for f in fields(value)}
+        return {f.name: jsonable(getattr(value, f.name)) for f in fields(value)
+                if not (f.metadata.get("omit_default") and getattr(value, f.name) == f.default)}
     if isinstance(value, Mapping):
         return {str(k): jsonable(v) for k, v in value.items()}
     if isinstance(value, (list, tuple, set, frozenset)):
@@ -318,6 +319,8 @@ class ProposedWrite:
     ambiguous_owners: tuple[str, ...] = ()
     note: str = ""
 
+    workspace_path: str | None = field(default=None, metadata={"omit_default":True})
+
     def to_dict(self) -> dict[str, Any]:
         return jsonable(self)
 
@@ -334,6 +337,8 @@ class FileChange:
     scope: tuple[str, ...] = ()
     first_created_scope: tuple[str, ...] = ()
     registered_round: int | None = None
+
+    workspace_path: str | None = field(default=None, metadata={"omit_default":True})
 
     def to_dict(self) -> dict[str, Any]:
         return jsonable(self)
@@ -407,6 +412,8 @@ class SubmittedFile:
     scope: tuple[str, ...] = ()
     first_created_scope: tuple[str, ...] = ()
 
+    workspace_path: str | None = field(default=None, metadata={"omit_default":True})
+
     def to_dict(self) -> dict[str, Any]:
         return jsonable(self)
 
@@ -463,6 +470,7 @@ class StageState:
     gate_evidence: tuple[str, ...] = ()
     started_at: datetime | None = None
     completed_at: datetime | None = None
+    read_paths: tuple[str, ...] = field(default=(), metadata={"omit_default":True})
 
     def to_dict(self) -> dict[str, Any]:
         return jsonable(self)
@@ -758,6 +766,10 @@ class TaskState:
     evidence_version: str = "v1"
     superseded_by: str | None = None
 
+    review_waiver: str | None = field(default=None, metadata={"omit_default":True})
+    path_base: str = field(default="auto", metadata={"omit_default":True})
+    requirements: tuple[str, ...] = field(default=(), metadata={"omit_default":True})
+
     def __post_init__(self) -> None:
         if self.stage_id is None:
             self.stage_id = self.stage
@@ -816,6 +828,11 @@ class TaskState:
             "round": self.current_round,
             "obligations": list(self.obligations),
             "scope_paths": list(self.scope_paths),
+            **({"review_waiver": self.review_waiver} if self.review_waiver else {}),
+            **({"path_base": self.path_base} if self.path_base != "auto" else {}),
+            **({"requirements": list(self.requirements)} if self.requirements else {}),
+            **({"read_paths": [list(s.read_paths) for s in self.stages]}
+               if any(s.read_paths for s in self.stages) else {}),
             "evidence_refs": list(self.evidence_refs),
             "evidence_version": self.evidence_version,
             "in_flight": [e.to_dict() for e in self.in_flight],

@@ -30,7 +30,7 @@ from typing import Any
 import pytest
 import yaml
 
-from meta_flow import install
+from meta_flow import __version__, install
 from meta_flow.host_adapter import (
     CURRENT_RULE_VERSION,
     ROLE_RULE_IDS,
@@ -44,7 +44,7 @@ from meta_flow.upgrade_r5.models import FileSpec
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 OLD_WHEEL = REPO_ROOT / "dist" / "meta_flow-1.3.8-py3-none-any.whl"
-CANDIDATE_VERSION = "1.5.0"
+CANDIDATE_VERSION = __version__
 OLD_VERSION = "1.3.8"
 PROJECT_KINDS = ("meta-flow", "production")
 FOUR_ROLES = ("manager", "designer", "worker", "maintainer")
@@ -333,7 +333,7 @@ def old_env(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
 
 @pytest.fixture(scope="session")
 def candidate_env(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    work = tmp_path_factory.mktemp("candidate-1.5.0")
+    work = tmp_path_factory.mktemp(f"candidate-{CANDIDATE_VERSION}")
     return _build_candidate(work)
 
 

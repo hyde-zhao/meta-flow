@@ -46,7 +46,7 @@ R5_TASK_FLOW_DB = "task_flow.sqlite"
 R5_PROTECTED_DIR = "protected"
 R5_ARTIFACTS_DIR = "artifacts"
 DEFAULT_TTL_SECONDS = 300.0
-EXECUTION_ROLES: tuple[str, ...] = ("worker", "designer")
+EXECUTION_ROLES: tuple[str, ...] = ("worker", "designer", "maintainer")
 
 
 class R5RuntimeError(Exception):
@@ -250,6 +250,14 @@ def _original_anchor(anchor: dict, host: str) -> tuple[dict, str]:
     return raw, digest
 
 
+def _session_role(anchor: dict, host: str) -> str:
+    """Only a host-selected reviewer profile may narrow a worker binding."""
+    if (host == anchor.get("host", "claude-code") and anchor["role"] == "worker"
+            and anchor.get("agent_type") == "reviewer"):
+        return "reviewer"
+    return anchor["role"]
+
+
 def _bound_actor(
     anchor: dict, host: str, owner: str | None, *, require_named_actor: bool = False,
 ) -> str:
@@ -259,7 +267,7 @@ def _bound_actor(
         actor = session_actor(original, host, datetime.now(UTC), digest)
     except MissingAssignment as exc:
         if not require_named_actor and digest:
-            actor = anchor["role"]
+            actor = _session_role(anchor, host)
         else:
             raise R5RuntimeError(
                 "DENIED", "宿主锚点缺少 actor_id/owner，未找到本会话的签名派发记录",
@@ -304,7 +312,7 @@ def resolve_binding(
     return TrustedBinding(
         project_id=paths.project_id,
         actor_id=_bound_actor(anchor, host, owner, require_named_actor=require_named_actor),
-        role=anchor["role"],
+        role=_session_role(anchor, host),
         session_id=anchor["session_id"],
         host=host,
         machine_id=local_machine_id(),

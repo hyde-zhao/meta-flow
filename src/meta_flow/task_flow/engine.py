@@ -1525,7 +1525,7 @@ class TaskFlow:
                 alternative="wait for per-item user confirmation or issue a new disposition request",
             )
         if task.result == "escalated":
-            if actor.role != "manager":
+            if actor.role not in ("manager", "maintainer"):
                 raise TaskFlowError(
                     "DENIED",
                     "third rework escalated; only Manager may decide",
@@ -1662,7 +1662,7 @@ class TaskFlow:
 
         # ---------------- rework --------------------------------------
         if result_norm == "rework":
-            if actor.role not in ("reviewer", "manager"):
+            if actor.role not in ("reviewer", "manager", "maintainer"):
                 raise TaskFlowError(
                     "DENIED",
                     f"role {actor.role!r} cannot require rework",
@@ -1735,7 +1735,7 @@ class TaskFlow:
             new_sub.rejected_reason = str(basis)
             new_task.rejection_reason = str(basis)
             new_task.obligations = remaining_after
-            override = task.result == "escalated" and manager_override and actor.role == "manager"
+            override = task.result == "escalated" and manager_override and actor.role in ("manager", "maintainer")
             if escalation_required(task) and not override:
                 new_task.result = ResultKind.ESCALATED.value
                 new_task.owner = "manager"
@@ -1963,7 +1963,7 @@ class TaskFlow:
 
         # ---------------- accept --------------------------------------
         if result_norm == "accept":
-            if actor.role != "manager":
+            if actor.role not in ("manager", "maintainer"):
                 raise TaskFlowError(
                     "DENIED",
                     "only Manager may accept a task",
@@ -2181,7 +2181,7 @@ class TaskFlow:
 
         # ---------------- final reject --------------------------------
         if result_norm == "final_reject":
-            if actor.role != "manager":
+            if actor.role not in ("manager", "maintainer"):
                 raise TaskFlowError(
                     "DENIED",
                     "only Manager may issue a final rejection",
@@ -2403,7 +2403,7 @@ class TaskFlow:
         request_digest: str,
         now: datetime,
     ) -> Receipt:
-        if actor.role != "manager":
+        if actor.role not in ("manager", "maintainer"):
             raise TaskFlowError(
                 "DENIED",
                 "only Manager may transfer a task",
@@ -2654,7 +2654,7 @@ class TaskFlow:
         request_digest: str,
         now: datetime,
     ) -> Receipt:
-        if actor.role != "manager":
+        if actor.role not in ("manager", "maintainer"):
             raise TaskFlowError(
                 "DENIED",
                 "only Manager may record a verified replacement",
@@ -2888,7 +2888,7 @@ class TaskFlow:
         request_digest: str,
         now: datetime,
     ) -> Receipt:
-        if actor.role != "manager":
+        if actor.role not in ("manager", "maintainer"):
             raise TaskFlowError(
                 "DENIED",
                 "only Manager may request cancellation or abnormal disposition",

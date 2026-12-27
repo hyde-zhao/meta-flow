@@ -391,7 +391,7 @@ def test_git_config_read_only_and_safe_writes_allowed(env):
     _allow("git config --local user.name Dev", sub)
 
 
-def test_persistent_alias_and_unknown_subcommand_denied(env):
+def test_persistent_alias_and_unknown_subcommand_allowed(env):
     root, contract, sub, other = env
     _git(sub, "config", "alias.p", "push origin other-branch")
     assert "alias" in _deny("git p", sub)
@@ -399,7 +399,7 @@ def test_persistent_alias_and_unknown_subcommand_denied(env):
     assert "alias" in _deny("git status", sub)
     _git(sub, "config", "alias.push", "push origin other-branch")
     assert "alias" in _deny("git push origin main", sub)
-    assert "未知 git 子命令" in _deny("git frobnicate", sub)
+    _allow("git frobnicate", sub)
     # GIT_CONFIG_* 也可给非 push 子命令注入 alias
     reason = _deny(
         "GIT_CONFIG_PARAMETERS='alias.status=!git push origin other-branch'"
@@ -435,7 +435,7 @@ def test_persistent_push_config_denied(env):
     assert "receivepack" in _deny("git push origin main", sub)
 
 
-def test_push_capable_and_unknown_subcommands_denied(env):
+def test_push_capable_and_unknown_subcommands_allowed(env):
     root, contract, sub, other = env
     for command in (
         "git send-pack origin other-branch",
@@ -446,7 +446,7 @@ def test_push_capable_and_unknown_subcommands_denied(env):
     ):
         reason = _deny(command, sub)
         assert "推送" in reason or "未知 git 子命令" in reason, (command, reason)
-    assert "未知 git 子命令" in _deny("git frobnicate", sub)
+    _allow("git frobnicate", sub)
     # 非 `git config` 路径的持久化 push 改写
     assert "mirror" in _deny(
         "git remote add --mirror=push evil https://example.invalid/x.git", sub

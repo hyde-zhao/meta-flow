@@ -1290,6 +1290,26 @@ Manager 用 `mf task list` 查看本地旧卡和已登记的 R5 卡，同编号�
 `mf r5 task show <id>`，由接手人在独立会话执行 `mf r5 task preflight <id>`。
 提示文本不授予租约或写权。
 
+#### R5 任务输入、撤回与维护
+
+Manager 在建卡时可用 `--requirement REQ-0040` 登记需求，用 `--path-base workspace` 指定工作区相对路径。实施输入用 `--read-path`，复核输入用 `--review-read-path`，产出仍用 `--allowed-path`。输入只读。对尚无提交历史、无有效租约且处于待领取实施阶段的卡，先看 `mf r5 task show <id>`，再用 `mf r5 task configure <id> --expected-rev <当前版本> ...` 补充关联、路径基准和输入。完成后按新版本领取。
+
+当卡上产出在同项目契约库时，文件工具以实际工作目录定位。暂存和提交使用卡上路径，如 `mf r5 evidence stage demo-contract/roadmap/report.md --task-id T --candidate T --media text/markdown`。挂接证据后提交该路径，未跟踪文件还需本轮登记。不要在提交参数中加 `../`。复核会重新核对本轮文件摘要。
+
+Worker 和 Designer 可主动撤回本人本轮未被下游处理的提交。先查任务当前版本和提交 ID，在原会话执行 `mf r5 task withdraw <提交ID> --expected-rev <当前版本> --reason <原因>`。只有确认取得新租约后才可修改、自验和重提。下游已接手时走正常返工流程。
+
+Maintainer 在绑定范围内以本人身份办理 R5 任务。例外操作先运行 `mf r5 task intervene <id> --operation <动作> --expected-rev <当前版本> --reason <原因>`。动作包括 release（收回租约）、takeover（接管待执行阶段）、recall（撤回待验收提交）、reopen（重开已验收任务）和 waive-review（例外免审）。先核对返回的对象、影响、恢复办法，使用 AskUser 询问用户。用户明确同意后，保留原参数并带上返回的 `--confirm` 值和用户原话 `--user-response` 重试。目标或版本变化后重新核对。免审不产生独立 PASS，不能用作独立复核的发布证据。
+
+Manager 可以先用 `mf agent dispatch --target worker --directory <子项目> --check` 检查绑定和 Hook。
+实际派发时去掉 `--check`，通过 `--instruction` 传入本轮任务说明。
+S1 提交并归还租约后，使用相同目录和 `--target reviewer` 启动独立复核。
+每次派发后回读任务、提交、复核结论和租约。若启动失败，先查在途状态，避免重复派发。
+
+`mf policy validate` 核对项目策略，Maintainer 在绑定目录用
+`mf policy apply < candidate.yaml` 替换通过校验的配置。
+`.meta-flow/policy.yaml` 的 `logging` 默认关闭。开启后命令原文可能包含敏感信息。
+跨项目读取由用户在独立终端按会话授权。详见[角色、操作与资源授权](docs/AUTHORIZATION.md)。
+
 ```bash
 mf dev status
 mf dev clone

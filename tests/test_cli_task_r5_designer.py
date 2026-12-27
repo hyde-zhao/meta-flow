@@ -485,6 +485,16 @@ def test_contract_design_lease(tmp_path, monkeypatch, capsys):
                     "--round-registration", file)
     assert submitted["task"]["stage"] == "S2"
     assert check(path, "Write")
+    record = submitted["task"]["submissions"][-1]
+    res = _ok(capsys, ["r5", "task", "withdraw", record["submission_id"],
+                      "--expected-rev", str(submitted["task"]["rev"]), "--json"])
+    assert res["receipt"]["lease"]["fence"] > record["lease_fence"]
+    assert check(path, "Write") is None
+    path.write_text("Revised design")
+    second = run("submit", "--evidence", evidence, "--file", file + ":added",
+                 "--round-registration", file)
+    assert second["task"]["submissions"][-1]["submission_id"] != record["submission_id"]
+    assert check(path, "Write")
 
 
 def test_worker_hook_follows_r5_lease(tmp_path, monkeypatch, capsys):

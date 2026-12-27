@@ -24,12 +24,12 @@ from test_upgrade_r5_support import (
 
 from meta_flow.upgrade_r5 import RevertCompatibility, UpgradeError, builtin_registry
 from meta_flow.upgrade_r5 import errors as err
-from meta_flow.upgrade_r5.models import SharedConsumer
+from meta_flow.upgrade_r5.models import TARGET_VERSION, SharedConsumer
 
 
 def _plan_and_apply(tmp_path, service, inventory, actor, *, scope=None):
     service.register_inventory(inventory)
-    plan = service.plan(inventory.inventory_id, service.registry.target_digest("1.5.0"), actor=actor)
+    plan = service.plan(inventory.inventory_id, service.registry.target_digest(), actor=actor)
     result = service.apply(
         plan.plan_id,
         plan.expected_manifest_digest,
@@ -70,19 +70,19 @@ def test_apply_direct_replace_merge_and_reload(tmp_path: Path) -> None:
     # Merged file keeps user section and adopts target managed body.
     merged_text = (root / "CLAUDE.md").read_text(encoding="utf-8")
     assert "保留我的入口说明" in merged_text
-    assert "1.5.0" in merged_text
+    assert TARGET_VERSION in merged_text
     assert (root / "CLAUDE.md.new").read_text(encoding="utf-8") == "old new file\n"
     assert (root / "CLAUDE.md.bak").read_text(encoding="utf-8") == "old bak file\n"
     assert snapshot(root / "docs") == docs_before
     # Plain managed files now equal targets.
-    target = registry.target_manifest("1.5.0", "worker", "claude-code", "meta-flow", "meta-flow")
+    target = registry.target_manifest(TARGET_VERSION, "worker", "claude-code", "meta-flow", "meta-flow")
     for rel in (".claude/settings.json", ".claude/agents/worker.md", ".meta-flow/install.yaml"):
         assert digest_bytes_match(root / rel, target[rel].content), rel
     # Reload requires a new session, external evidence and correct effective version.
     same_session = service.verify_reload(
         "run-0001",
         actor.session_id,
-        {"worker-138": "1.5.0"},
+        {"worker-138": TARGET_VERSION},
         actor=make_actor(session_id="session-reload-2"),
     )
     assert same_session.status == "denied"
@@ -99,7 +99,7 @@ def test_apply_direct_replace_merge_and_reload(tmp_path: Path) -> None:
         "run-0001",
         "session-reload-2",
         host_session_evidence(
-            service, "run-0001", "session-reload-2", {"worker-138": "1.5.0"}
+            service, "run-0001", "session-reload-2", {"worker-138": TARGET_VERSION}
         ),
         actor=make_actor(session_id="session-reload-2"),
     )
@@ -109,7 +109,7 @@ def test_apply_direct_replace_merge_and_reload(tmp_path: Path) -> None:
     updated = make_directory(
         tmp_path,
         directory_id="worker-138",
-        installed_version="1.5.0",
+        installed_version=TARGET_VERSION,
         with_business_docs=False,
         install_baseline=False,
     )
@@ -117,8 +117,8 @@ def test_apply_direct_replace_merge_and_reload(tmp_path: Path) -> None:
     before = snapshot(root)
     service2 = make_service(tmp_path, registry)
     service2.register_inventory(make_inventory("inv-150", [updated]))
-    plan2 = service2.plan("inv-150", registry.target_digest("1.5.0"), actor=actor)
-    plan3 = service2.plan("inv-150", registry.target_digest("1.5.0"), actor=actor)
+    plan2 = service2.plan("inv-150", registry.target_digest(), actor=actor)
+    plan3 = service2.plan("inv-150", registry.target_digest(), actor=actor)
     assert plan2.plan_id == plan3.plan_id
     assert snapshot(root) == before
 
@@ -204,7 +204,7 @@ def test_apply_drift_rejects_directory_and_dependency_group_partial(tmp_path: Pa
     )
     service = make_service(tmp_path, registry)
     service.register_inventory(inventory)
-    plan = service.plan("inv-drift", registry.target_digest("1.5.0"), actor=actor)
+    plan = service.plan("inv-drift", registry.target_digest(), actor=actor)
     assert plan.directories["a-dir"].shared_mode == "local_copy"
     assert plan.directories["b-dir"].shared_mode == "local_copy"
     assert any("a-dir" in members and "b-dir" in members
@@ -227,7 +227,7 @@ def test_apply_drift_rejects_directory_and_dependency_group_partial(tmp_path: Pa
     reload_result = service.verify_reload(
         "run-0001",
         "session-reload",
-        host_session_evidence(service, "run-0001", "session-reload", {"c-dir": "1.5.0"}),
+        host_session_evidence(service, "run-0001", "session-reload", {"c-dir": TARGET_VERSION}),
         actor=make_actor(session_id="session-reload"),
     )
     assert reload_result.status == "partial_not_authorized"
@@ -266,7 +266,7 @@ def test_apply_readonly_rejects_directory_and_group(tmp_path: Path) -> None:
         write_probe=make_readonly_probe([Path(dir_a.root)]),
     )
     service.register_inventory(inventory)
-    plan = service.plan("inv-ro", registry.target_digest("1.5.0"), actor=actor)
+    plan = service.plan("inv-ro", registry.target_digest(), actor=actor)
     before = snapshot(Path(dir_a.root))
     before_b = snapshot(Path(dir_b.root))
     result = service.apply(plan.plan_id, plan.expected_manifest_digest, actor=actor)
@@ -300,7 +300,7 @@ def test_apply_stale_manifest_scope_and_cross_project_isolation(tmp_path: Path) 
     inventory = make_inventory("inv-ab", [dir_a, dir_b])
     service = make_service(tmp_path, registry)
     service.register_inventory(inventory)
-    plan = service.plan("inv-ab", registry.target_digest("1.5.0"), actor=actor)
+    plan = service.plan("inv-ab", registry.target_digest(), actor=actor)
     # Cross-project isolation is enforced at Plan: B is never read or planned
     # for an actor of project A and is recorded as filtered.
     assert "a-worker" in plan.directories
@@ -314,7 +314,7 @@ def test_apply_stale_manifest_scope_and_cross_project_isolation(tmp_path: Path) 
     with pytest.raises(UpgradeError) as excinfo:
         service.plan(
             "inv-ab",
-            registry.target_digest("1.5.0"),
+            registry.target_digest(),
             dirs=["b-worker"],
             actor=actor,
         )
@@ -341,7 +341,7 @@ def test_apply_scope_limits_write_set(tmp_path: Path) -> None:
     inventory = make_inventory("inv-scope", [dir_a, dir_b])
     service = make_service(tmp_path, registry)
     service.register_inventory(inventory)
-    plan = service.plan("inv-scope", registry.target_digest("1.5.0"), actor=actor)
+    plan = service.plan("inv-scope", registry.target_digest(), actor=actor)
     before_b = snapshot(Path(dir_b.root))
     result = service.apply(
         plan.plan_id,
@@ -374,7 +374,7 @@ def test_apply_business_assets_edited_after_plan_preserved(tmp_path: Path) -> No
     service = make_service(tmp_path, registry)
     inventory = make_inventory("inv-assets", [directory])
     service.register_inventory(inventory)
-    plan = service.plan("inv-assets", registry.target_digest("1.5.0"), actor=actor)
+    plan = service.plan("inv-assets", registry.target_digest(), actor=actor)
     # Post-plan business edits and new long-term/business documents.
     design = root / "docs/design/DESIGN-001.md"
     design.write_text(design.read_text(encoding="utf-8") + "\n用户新编辑\n", encoding="utf-8")
@@ -408,7 +408,7 @@ def test_apply_binding_rebound_and_space_failure(tmp_path: Path) -> None:
         return live_inventory["value"]
 
     service = make_service(tmp_path, registry, inventory_provider=provider)
-    plan = service.plan("inv-live", registry.target_digest("1.5.0"), actor=actor)
+    plan = service.plan("inv-live", registry.target_digest(), actor=actor)
     live_inventory["value"].directories["worker-live"].binding_ok = False
     before = snapshot(Path(directory.root))
     result = service.apply(plan.plan_id, plan.expected_manifest_digest, actor=actor)
@@ -439,7 +439,7 @@ def test_registered_rebinding_before_apply(tmp_path: Path, independent: bool) ->
     peer = make_directory(tmp_path, directory_id="peer", dependency_group="pair")
     others = [make_directory(tmp_path, directory_id="other")] if independent else []
     service.register_inventory(make_inventory("binding", [bound, peer, *others]))
-    plan = service.plan("binding", service.registry.target_digest("1.5.0"), actor=actor)
+    plan = service.plan("binding", service.registry.target_digest(), actor=actor)
     before = [snapshot(Path(d.root)) for d in (bound, peer)]
     rebound = replace(bound, binding_target="B")
     assert rebound.binding_ok
@@ -485,7 +485,7 @@ def test_shared_impact_before_apply(tmp_path: Path, change, initial, current) ->
 
     live = make_inventory("impact", [directory], shared_root=root, shared_consumers=consumers(initial))
     service = make_service(tmp_path, inventory_provider=lambda _id: live)
-    plan = service.plan("impact", service.registry.target_digest("1.5.0"), actor=actor)
+    plan = service.plan("impact", service.registry.target_digest(), actor=actor)
     shared = "shared:core-skill"
     assert plan.directories[shared].operations and plan.directories["worker"].operations
     live.shared_consumers = consumers(current)
@@ -525,7 +525,7 @@ def test_registered_shared_impact_after_interruption(tmp_path: Path) -> None:
         shared_consumers={"core-skill": consumers},
     )
     service.register_inventory(inventory)
-    plan = service.plan("impact", service.registry.target_digest("1.5.0"), actor=actor)
+    plan = service.plan("impact", service.registry.target_digest(), actor=actor)
     service.fault_hook = FaultRecorder(crash_after_replace_count=1)
     with pytest.raises(PowerLoss):
         service.apply(plan.plan_id, plan.expected_manifest_digest, actor=actor)
@@ -542,7 +542,7 @@ def test_registered_shared_impact_after_interruption(tmp_path: Path) -> None:
     check = service.verify_reload(
         "run-0001",
         "reload",
-        host_session_evidence(service, "run-0001", "reload", {"worker": "1.5.0"}),
+        host_session_evidence(service, "run-0001", "reload", {"worker": TARGET_VERSION}),
         actor=make_actor(session_id="reload"),
     )
     assert check.status == "blocked" and not check.authority_granted
@@ -568,7 +568,7 @@ def test_shared_template_global_update_and_production_forbidden(tmp_path: Path) 
         "inv-global", [directory], shared_root=shared_root, shared_consumers=consumers
     )
     service.register_inventory(inventory)
-    plan = service.plan("inv-global", registry.target_digest("1.5.0"), actor=meta_actor)
+    plan = service.plan("inv-global", registry.target_digest(), actor=meta_actor)
     decision = plan.shared_decisions[0]
     assert decision.mode == "global"
     pseudo = plan.directories["shared:core-skill"]
@@ -576,13 +576,13 @@ def test_shared_template_global_update_and_production_forbidden(tmp_path: Path) 
     result = service.apply(plan.plan_id, plan.expected_manifest_digest, actor=meta_actor)
     assert result.status == "applied_pending_reload"
     assert "shared:core-skill" in result.applied_directories
-    target_shared = registry.shared_manifest("1.5.0")["core-skill"][0]
+    target_shared = registry.shared_manifest(TARGET_VERSION)["core-skill"][0]
     assert (shared_root / target_shared.path).read_bytes() == target_shared.content
     reload_result = service.verify_reload(
         "run-0001",
         "new-session",
         host_session_evidence(
-            service, "run-0001", "new-session", {"meta-worker": "1.5.0"}
+            service, "run-0001", "new-session", {"meta-worker": TARGET_VERSION}
         ),
         actor=make_actor(session_id="new-session"),
     )
@@ -615,7 +615,7 @@ def test_shared_template_global_update_and_production_forbidden(tmp_path: Path) 
     )
     service2.register_inventory(inventory2)
     before_shared = snapshot(shared_root)
-    plan2 = service2.plan("inv-prod", registry.target_digest("1.5.0"), actor=prod_actor)
+    plan2 = service2.plan("inv-prod", registry.target_digest(), actor=prod_actor)
     decision2 = plan2.shared_decisions[0]
     assert decision2.mode == "blocked"
     assert plan2.directories["prod-worker"].blockers[0].code == (
@@ -666,7 +666,7 @@ def test_shared_left_old_uses_project_local_copy_and_preserves_b(tmp_path: Path)
     service = make_service(tmp_path, registry)
     service.register_inventory(inventory)
     plan = service.plan(
-        "inv-local", registry.target_digest("1.5.0"), dirs=["a-worker"], actor=actor
+        "inv-local", registry.target_digest(), dirs=["a-worker"], actor=actor
     )
     decisions = {d.shared_id: d for d in plan.shared_decisions}
     assert decisions["core-skill"].mode == "local_copy"
@@ -675,8 +675,8 @@ def test_shared_left_old_uses_project_local_copy_and_preserves_b(tmp_path: Path)
     local_paths = {
         op.path for op in dp.operations if op.action == "shared_copy"
     }
-    assert ".meta-flow/versions/1.5.0/templates/skills/core/SKILL.md" in local_paths
-    assert ".meta-flow/versions/1.5.0/templates/templates/common-rules.md" in local_paths
+    assert f".meta-flow/versions/{TARGET_VERSION}/templates/skills/core/SKILL.md" in local_paths
+    assert f".meta-flow/versions/{TARGET_VERSION}/templates/templates/common-rules.md" in local_paths
     result = service.apply(plan.plan_id, plan.expected_manifest_digest, actor=actor)
     assert result.status == "applied_pending_reload", (
         result.rejected_directories,
@@ -685,10 +685,10 @@ def test_shared_left_old_uses_project_local_copy_and_preserves_b(tmp_path: Path)
     )
     assert snapshot(shared_root) == before_shared
     assert snapshot(Path(dir_b.root)) == before_b
-    local_copy = root_a / ".meta-flow/versions/1.5.0/templates/skills/core/SKILL.md"
+    local_copy = root_a / f".meta-flow/versions/{TARGET_VERSION}/templates/skills/core/SKILL.md"
     assert local_copy.is_file()
     assert local_copy.read_bytes() == (
-        registry.shared_manifest("1.5.0")["core-skill"][0].content
+        registry.shared_manifest(TARGET_VERSION)["core-skill"][0].content
     )
     bindings = json.loads(
         (root_a / ".meta-flow/template-bindings.json").read_text(encoding="utf-8")
@@ -696,7 +696,7 @@ def test_shared_left_old_uses_project_local_copy_and_preserves_b(tmp_path: Path)
     assert bindings["userKey"] == 1
     assert bindings["bindings"]["custom"] == {"mode": "custom"}
     assert bindings["bindings"]["core-skill"]["mode"] == "local"
-    assert bindings["bindings"]["core-skill"]["version"] == "1.5.0"
+    assert bindings["bindings"]["core-skill"]["version"] == TARGET_VERSION
 
 
 def test_apply_does_not_touch_user_added_docs_when_planning_creates_install(tmp_path: Path) -> None:
@@ -741,13 +741,13 @@ def test_apply_reload_mismatch_and_store_adapter_unused(tmp_path: Path) -> None:
         actor=make_actor(session_id="wrong-version"),
     )
     assert mismatch.status == "blocked"
-    assert mismatch.mismatches[0]["expected"] == "1.5.0"
+    assert mismatch.mismatches[0]["expected"] == TARGET_VERSION
     assert mismatch.authority_granted is False
     ok = service.verify_reload(
         "run-0001",
         "new-session",
         host_session_evidence(
-            service, "run-0001", "new-session", {"worker-reload": "1.5.0"}
+            service, "run-0001", "new-session", {"worker-reload": TARGET_VERSION}
         ),
         actor=make_actor(session_id="new-session"),
     )

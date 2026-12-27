@@ -11,6 +11,7 @@ from meta_flow.upgrade_r5 import Actor, ManifestRegistry, RevertCompatibility, b
 from meta_flow.upgrade_r5.digest import digest_bytes
 from meta_flow.upgrade_r5.fsops import default_write_probe
 from meta_flow.upgrade_r5.models import (
+    TARGET_VERSION,
     AssetRoot,
     BusinessAssetRecord,
     Inventory,
@@ -317,7 +318,7 @@ def expected_target_manifest(
     host: str,
     project_kind: str,
     project_id: str,
-    version: str = "1.5.0",
+    version: str = TARGET_VERSION,
 ) -> dict[str, Any]:
     return registry.target_manifest(version, role, host, project_kind, project_id)
 

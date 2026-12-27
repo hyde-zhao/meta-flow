@@ -365,7 +365,10 @@ def trace_requirement(
         task_paths.extend((contract / "roadmap").glob("*/phases/*/tasks/T*/TASK.yaml"))
     if include_archive:
         task_paths.extend((contract / "archive").glob("*/phases/*/tasks/T*/TASK.yaml"))
-    tasks = []
+    from .task_links import task_links
+    linked = task_links(contract, roadmap)
+    tasks = [{"id": key, "status": task["status"], "risk": None, "source": "r5"}
+             for key, task in sorted(linked.items()) if req_id in task["inputs"]["requirements"]]
     evidence: list[str] = []
     for path in sorted(task_paths):
         try:
@@ -375,7 +378,7 @@ def trace_requirement(
         if not isinstance(data, dict):
             continue
         refs = ((data.get("inputs") or {}).get("requirements")) or []
-        if req_id in refs:
+        if req_id in refs and data.get("id") not in linked:
             task_id = str(data.get("id") or "")
             tasks.append(
                 {
@@ -562,6 +565,8 @@ def orphans(contract: Path, *, roadmap: str | None = None) -> list[str]:
         if isinstance(data, dict) and data.get("id"):
             tasks[str(data["id"])] = data
 
+    from .task_links import task_links
+    tasks.update(task_links(contract, roadmap))
     bugs: dict[str, dict[str, Any]] = {}
     for path in sorted((contract / "bugs").glob("BUG-*.yaml")):
         try:

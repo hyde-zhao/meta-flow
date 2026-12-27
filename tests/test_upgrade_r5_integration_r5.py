@@ -41,6 +41,7 @@ from meta_flow.upgrade_r5 import (
     is_inventory_report,
     normalize_observation,
 )
+from meta_flow.upgrade_r5.models import TARGET_VERSION
 
 NOW = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
 ROLE_DIRS = {
@@ -195,7 +196,7 @@ def _inspect_and_compare(
     *,
     project_id: str = "meta-flow",
     machine_alias: str = "machine-a",
-    candidate_version: str = "1.5.0",
+    candidate_version: str = TARGET_VERSION,
     now: datetime = NOW,
     scope: str = "role:worker",
 ):
@@ -423,7 +424,7 @@ def test_identity(tmp_path: Path) -> None:
     service = _make_service(tmp_path)
     registered_id = service.register_inventory(report, compare=compare_report, binding=binding)
     assert registered_id == inventory.inventory_id
-    plan = service.plan(registered_id, service.registry.target_digest("1.5.0"), actor=make_actor())
+    plan = service.plan(registered_id, service.registry.target_digest(), actor=make_actor())
     dp = plan.directories[dir_id]
     assert dp.operations
     assert not plan.directories[dir_id].blockers and not plan.directories[dir_id].conflicts
@@ -455,7 +456,7 @@ def test_identity(tmp_path: Path) -> None:
     service_unbound = _make_service(tmp_path, state_name="state-unbound")
     service_unbound.register_inventory(unbound)
     plan_unbound = service_unbound.plan(
-        unbound.inventory_id, service_unbound.registry.target_digest("1.5.0"),
+        unbound.inventory_id, service_unbound.registry.target_digest(),
         actor=make_actor(),
     )
     assert plan_unbound.directories[dir_id].blockers
@@ -524,7 +525,7 @@ def test_refresh(tmp_path: Path) -> None:
     service = _make_service(tmp_path, state_name="state-conclusion")
     service.register_inventory(initial)
     plan = service.plan(
-        initial.inventory_id, service.registry.target_digest("1.5.0"), actor=make_actor()
+        initial.inventory_id, service.registry.target_digest(), actor=make_actor()
     )
     assert plan.directories[dir_id].operations
     mutated = initial.to_dict()
@@ -549,7 +550,7 @@ def test_refresh(tmp_path: Path) -> None:
     service2 = _make_service(tmp_path, state_name="state-load")
     service2.register_inventory(initial2)
     plan2 = service2.plan(
-        initial2.inventory_id, service2.registry.target_digest("1.5.0"), actor=make_actor()
+        initial2.inventory_id, service2.registry.target_digest(), actor=make_actor()
     )
     mutated2 = initial2.to_dict()
     entry_path = next(
@@ -576,7 +577,7 @@ def test_refresh(tmp_path: Path) -> None:
     service3 = _make_service(tmp_path, state_name="state-drift")
     service3.register_inventory(initial3)
     plan3 = service3.plan(
-        initial3.inventory_id, service3.registry.target_digest("1.5.0"), actor=make_actor()
+        initial3.inventory_id, service3.registry.target_digest(), actor=make_actor()
     )
     target_file = worker_dir3 / "CLAUDE.md"
     target_file.write_text(target_file.read_text(encoding="utf-8") + "drift\n", encoding="utf-8")
@@ -597,7 +598,7 @@ def test_refresh(tmp_path: Path) -> None:
     service4 = _make_service(tmp_path, state_name="state-source")
     service4.register_inventory(initial4)
     plan4 = service4.plan(
-        initial4.inventory_id, service4.registry.target_digest("1.5.0"), actor=make_actor()
+        initial4.inventory_id, service4.registry.target_digest(), actor=make_actor()
     )
     mutated4 = initial4.to_dict()
     mutated4["source_provenance"]["digest"] = "sha256:changed-source"
@@ -627,7 +628,7 @@ def test_reload(tmp_path: Path) -> None:
     inventory_id = service.register_inventory(
         report, compare=compare_report, binding=binding
     )
-    plan = service.plan(inventory_id, service.registry.target_digest("1.5.0"), actor=make_actor())
+    plan = service.plan(inventory_id, service.registry.target_digest(), actor=make_actor())
     applied = service.apply(plan.plan_id, plan.expected_manifest_digest, actor=make_actor())
     assert applied.status == "applied_pending_reload"
     run_id = applied.run_id
@@ -643,7 +644,7 @@ def test_reload(tmp_path: Path) -> None:
     declared = service.verify_reload(
         run_id,
         "session-declared",
-        {dir_id: "1.5.0"},
+        {dir_id: TARGET_VERSION},
         actor=make_actor(session_id="session-declared"),
     )
     assert declared.status == "blocked" and declared.block_cleared is False
@@ -652,7 +653,7 @@ def test_reload(tmp_path: Path) -> None:
     callable_declared = service.verify_reload(
         run_id,
         "session-callable",
-        lambda _dir_id: "1.5.0",
+        lambda _dir_id: TARGET_VERSION,
         actor=make_actor(session_id="session-callable"),
     )
     assert callable_declared.status == "blocked" and not callable_declared.authority_granted
@@ -677,12 +678,12 @@ def test_reload(tmp_path: Path) -> None:
         host="claude-code",
         root=str(worker_dir),
         session_id="session-old-host",
-        observed_version="1.5.0",
+        observed_version=TARGET_VERSION,
         entries=(
             {
                 "path": ".claude/agents/worker.md",
                 "load": "actual",
-                "rule_version": "1.5.0",
+                "rule_version": TARGET_VERSION,
             },
         ),
         session_start={
@@ -809,7 +810,7 @@ def test_u1_u2_u3_joint_inventory_apply_reload(tmp_path: Path) -> None:
     sanitized_json = json.dumps(export_sanitized(report), ensure_ascii=False)
     assert str(tmp_path) not in sanitized_json
     assert sanitized_json
-    compare_again = Compare([again], candidate_manifest("1.5.0"), support_matrix(), now=NOW)
+    compare_again = Compare([again], candidate_manifest(TARGET_VERSION), support_matrix(), now=NOW)
     assert [c.conclusion for c in compare_again.conclusions] == [
         c.conclusion for c in compare_report.conclusions
     ]
@@ -819,7 +820,7 @@ def test_u1_u2_u3_joint_inventory_apply_reload(tmp_path: Path) -> None:
     service = _make_service(tmp_path, store_adapter=store)
     inventory_id = service.register_inventory(report, compare=compare_again, binding=binding)
     plan = service.plan(
-        inventory_id, service.registry.target_digest("1.5.0"), actor=make_actor()
+        inventory_id, service.registry.target_digest(), actor=make_actor()
     )
     assert plan.directories[dir_id].operations
     applied = service.apply(plan.plan_id, plan.expected_manifest_digest, actor=make_actor())
@@ -827,7 +828,7 @@ def test_u1_u2_u3_joint_inventory_apply_reload(tmp_path: Path) -> None:
     assert applied.write_set_outside == []
     assert snapshot(worker_dir / "docs") == docs_before
     manifest = service.registry.target_manifest(
-        "1.5.0", "worker", "both", "meta-flow", "meta-flow"
+        TARGET_VERSION, "worker", "both", "meta-flow", "meta-flow"
     )
     for rel, spec in manifest.items():
         assert (worker_dir / rel).read_bytes() == spec.content
@@ -879,7 +880,7 @@ def test_two_projects_shared_workspace_isolation(tmp_path: Path) -> None:
     service = _make_service(tmp_path)
     service.register_inventory(inventory)
     plan = service.plan(
-        inventory.inventory_id, service.registry.target_digest("1.5.0"), actor=make_actor()
+        inventory.inventory_id, service.registry.target_digest(), actor=make_actor()
     )
     assert set(plan.directories) == {manager_id, worker_id}
     assert any(
@@ -894,7 +895,7 @@ def test_two_projects_shared_workspace_isolation(tmp_path: Path) -> None:
     actor_b = make_actor(role="designer", project_id="proj-b", project_kind="production")
     plan_b = service.plan(
         inventory.inventory_id,
-        service.registry.target_digest("1.5.0"),
+        service.registry.target_digest(),
         dirs=[designer_id],
         actor=actor_b,
     )
@@ -949,7 +950,7 @@ def test_interrupt_and_drift_recovery(tmp_path: Path) -> None:
     service = _make_service(tmp_path)
     service.register_inventory(adapted)
     plan = service.plan(
-        adapted.inventory_id, service.registry.target_digest("1.5.0"), actor=make_actor()
+        adapted.inventory_id, service.registry.target_digest(), actor=make_actor()
     )
     ops = plan.directories[dir_id].operations
     # Native skills are creates on 1.3.8. Inject drift after the second
@@ -994,7 +995,7 @@ def test_interrupt_and_drift_recovery(tmp_path: Path) -> None:
     assert drift.status == "blocked" and drift.authority_granted is False
     assert any(m["code"] == "DIGEST_DRIFT" for m in drift.mismatches)
     target = service.registry.target_manifest(
-        "1.5.0", "worker", "both", "meta-flow", "meta-flow"
+        TARGET_VERSION, "worker", "both", "meta-flow", "meta-flow"
     )[".claude/agents/worker.md"]
     drifted_path.write_bytes(target.content)
     recovered = service.verify_reload(

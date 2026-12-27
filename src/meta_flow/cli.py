@@ -227,7 +227,11 @@ def _enforce_role(args: argparse.Namespace) -> None:
     command = str(getattr(args, "command", ""))
     action = str(getattr(args, "action", "") or "")
     role, root = _effective_role(args)
-    if command == "hook":
+    if command == "policy":
+        if role not in {"manager", "maintainer"}:
+            raise WorkspaceError("策略核对仅允许 manager/maintainer", 3)
+        return
+    if command in {"hook", "access", "agent"}:
         return
     if command == "role":
         # ROLE-R19：grant/revoke 是 maintainer 执行、用户终端确认的临时提权；
@@ -913,6 +917,21 @@ def _cmd_uninstall_claude(args: argparse.Namespace) -> int:
 
 
 def _cmd_upgrade(args: argparse.Namespace) -> int:
+    if args.force and not args.dry_run and _effective_role(args)[0] == "maintainer":
+        from .guard import _external_authorization_valid
+        from .task_flow.models import stable_digest
+        preview = upgrade_project(args.project_dir, force=False, dry_run=True)
+        plan = preview.get("plan") or {}
+        conflicts = plan.get("conflicts") or (plan.get("managed_files") or {}).get("customized")
+        if conflicts:
+            target = str(Path(args.project_dir).resolve())
+            action = "upgrade-force-" + stable_digest([target, plan]).split(":")[-1]
+            if not _external_authorization_valid(roles.workspace_root_for(Path.cwd()), action):
+                raise WorkspaceError(
+                    f"AskUser：强制升级 {target} 可能覆盖定制。先备份并核对差异 {conflicts}。"
+                    f"仅在用户明确同意后用 mf maintainer authorize-external --action {action} 登记当次授权。",
+                    3,
+                )
     result = upgrade_project(
         args.project_dir, force=args.force, dry_run=args.dry_run
     )
@@ -1885,7 +1904,13 @@ def _cmd_task_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_task_show(args: argparse.Namespace) -> int:
-    _worker_task_scope(args)
+    role, _, _ = _worker_task_scope(args)
+    if role in {"manager", "worker", "designer", "maintainer"} and (args.packet or args.review_packet):
+        for card in _r5_cards(args):
+            if card["task_id"] == args.task_id:
+                from .cli_task_r5 import dispatch_prompt
+                print(dispatch_prompt(card))
+                return 0
     path, data = load_task(args.project_dir, args.task_id)
     _ensure_worker_scope(args, data)
     if relation := superseded.exclusion(resolve_contract(args.project_dir), path, data):
@@ -2261,7 +2286,7 @@ def _cmd_task_reject(args: argparse.Namespace) -> int:
 
 def _cmd_task_prompt(args: argparse.Namespace) -> int:
     role, _, _ = _worker_task_scope(args)
-    if role == "manager":
+    if role in {"manager", "worker", "designer", "maintainer"}:
         for card in _r5_cards(args):
             if card["task_id"] == args.task_id:
                 from .cli_task_r5 import dispatch_prompt
@@ -3816,6 +3841,7 @@ def _cmd_hook_session_start(args: argparse.Namespace) -> int:
         cwd,
         session_id=session_id,
         source=str(payload.get("source") or "startup"),
+        agent_type=payload.get("agent_type") if payload.get("hook_event_name") == "SessionStart" else None,
     )
     return 0
 
@@ -5950,6 +5976,33 @@ def build_parser() -> argparse.ArgumentParser:
     doctor_p.add_argument("--json", action="store_true")
     doctor_p.set_defaults(func=_cmd_doctor)
 
+    from . import policy
+    from .agent_dispatch import dispatch
+    from .project_access import access_command
+
+    policies = sub.add_parser("policy", help="项目权限和日志配置")
+    policies.add_argument("action", choices=("validate", "reload", "show", "apply"))
+    policies.set_defaults(func=policy.command)
+
+    agent = sub.add_parser("agent", help="独立 Agent 会话")
+    launch = agent.add_subparsers(dest="action", required=True).add_parser("dispatch")
+    launch.add_argument("--target", required=True, choices=sorted(ROLE_VALUES | {"reviewer"}))
+    launch.add_argument("--directory", required=True, type=Path)
+    launch.add_argument("--host", choices=("codex", "claude-code"), help="默认沿用当前宿主")
+    launch.add_argument("--instruction")
+    launch.add_argument("--check", action="store_true")
+    launch.set_defaults(func=dispatch)
+
+    access = sub.add_parser("access", help="用户终端跨项目只读授权")
+    actions = access.add_subparsers(dest="action", required=True)
+    for name in ("grant-read", "revoke-read"):
+        action = actions.add_parser(name)
+        action.add_argument("--session", required=True)
+        if name == "grant-read":
+            action.add_argument("--path", type=Path, required=True)
+            action.add_argument("--minutes", type=int, default=30)
+        action.set_defaults(func=access_command)
+
     hook_p = sub.add_parser("hook", help="Claude Code / Codex hook 入口")
     hook_sub = hook_p.add_subparsers(dest="action", required=True)
     hook_pretool = hook_sub.add_parser("pretool", help="PreToolUse 角色/路径守卫")
@@ -5984,7 +6037,10 @@ def main(argv: list[str] | None = None) -> int:
             os.environ["MF_ROLE"] = role
             os.environ.setdefault("MF_ACTOR", role)
         try:
-            return int(args.func(args))
+            from . import policy
+
+            return policy.run_cli(args, role, lambda: int(args.func(args)),
+                                  sys.argv[1:] if argv is None else argv)
         finally:
             if old_role is None:
                 os.environ.pop("MF_ROLE", None)

@@ -42,6 +42,7 @@ from meta_flow.host_adapter import disk as disk_module
 from meta_flow.state_store import StateStore
 from meta_flow.upgrade_r5 import builtin_registry
 from meta_flow.upgrade_r5 import errors as err
+from meta_flow.upgrade_r5.models import TARGET_VERSION
 
 TWO_HOSTS = ("claude-code", "codex")
 FOUR_ROLES = ("manager", "designer", "worker", "maintainer")
@@ -228,7 +229,7 @@ def _upgrade(
     service.register_inventory(make_inventory(inventory_id, [directory]))
     actor = make_actor(project_kind=project_kind, project_id=project_id)
     plan = service.plan(
-        inventory_id, service.registry.target_digest("1.5.0"), actor=actor
+        inventory_id, service.registry.target_digest(), actor=actor
     )
     applied = service.apply(plan.plan_id, plan.expected_manifest_digest, actor=actor)
     return directory, Path(directory.root), service, plan, applied
@@ -334,7 +335,7 @@ def test_written(tmp_path: Path) -> None:
     service = make_service(tmp_path, state_name="state-custom")
     service.register_inventory(make_inventory("inv-custom", [directory]))
     plan = service.plan(
-        "inv-custom", registry.target_digest("1.5.0"), actor=make_actor()
+        "inv-custom", registry.target_digest(), actor=make_actor()
     )
     assert not plan.directories["worker-custom"].conflicts
     applied = service.apply(plan.plan_id, plan.expected_manifest_digest, actor=make_actor())
@@ -360,7 +361,7 @@ def test_written(tmp_path: Path) -> None:
     perm_service = make_service(tmp_path, state_name="state-perm")
     perm_service.register_inventory(make_inventory("inv-perm", [perm_dir]))
     perm_plan = perm_service.plan(
-        "inv-perm", registry.target_digest("1.5.0"), actor=make_actor()
+        "inv-perm", registry.target_digest(), actor=make_actor()
     )
     perm_conflict = next(
         conflict
@@ -868,7 +869,7 @@ def test_reload(tmp_path: Path) -> None:
     declared = service.verify_reload(
         applied.run_id,
         "reload-declared",
-        {dir_id: "1.5.0"},
+        {dir_id: TARGET_VERSION},
         actor=make_actor(session_id="reload-declared"),
     )
     assert declared.status == "blocked" and declared.authority_granted is False
@@ -1041,7 +1042,7 @@ def test_reload(tmp_path: Path) -> None:
     partial_service = make_service(tmp_path, state_name="state-partial")
     partial_service.register_inventory(make_inventory("inv-partial", [partial_dir]))
     partial_plan = partial_service.plan(
-        "inv-partial", partial_service.registry.target_digest("1.5.0"), actor=make_actor()
+        "inv-partial", partial_service.registry.target_digest(), actor=make_actor()
     )
     first_op = partial_plan.directories["worker-partial"].operations[0]
     partial_applied = partial_service.apply(
@@ -1197,7 +1198,7 @@ def test_reload(tmp_path: Path) -> None:
     )
     both_service.register_inventory(make_inventory("inv-both-session", [both_dir]))
     both_plan = both_service.plan(
-        "inv-both-session", both_service.registry.target_digest("1.5.0"), actor=make_actor()
+        "inv-both-session", both_service.registry.target_digest(), actor=make_actor()
     )
     both_applied = both_service.apply(
         both_plan.plan_id, both_plan.expected_manifest_digest, actor=make_actor()
@@ -1310,7 +1311,7 @@ def test_fresh_both_hosts_disk_chain(tmp_path: Path) -> None:
     service.register_inventory(make_inventory("inv-fresh-both", [directory]))
     actor = make_actor()
     plan = service.plan(
-        "inv-fresh-both", service.registry.target_digest("1.5.0"), actor=actor
+        "inv-fresh-both", service.registry.target_digest(), actor=actor
     )
     assert not plan.directories["fresh-both"].conflicts
     assert not plan.directories["fresh-both"].blockers

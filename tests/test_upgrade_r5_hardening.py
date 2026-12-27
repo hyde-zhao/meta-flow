@@ -30,6 +30,7 @@ from meta_flow.upgrade_r5 import errors as err
 from meta_flow.upgrade_r5.digest import digest_bytes
 from meta_flow.upgrade_r5.fsops import validate_identifier
 from meta_flow.upgrade_r5.models import (
+    TARGET_VERSION,
     Inventory,
     InventoryDirectory,
 )
@@ -48,7 +49,7 @@ def _prepare(tmp_path: Path, registry, *, installed_version="1.3.8",
     actor = make_actor()
     service = make_service(tmp_path, registry)
     service.register_inventory(make_inventory("inv-1", [directory]))
-    plan = service.plan("inv-1", registry.target_digest("1.5.0"), actor=actor)
+    plan = service.plan("inv-1", registry.target_digest(), actor=actor)
     return directory, actor, service, plan
 
 
@@ -209,7 +210,7 @@ def test_resume_blocks_missing_root_for_original_ops_and_allows_fresh_absent_roo
     service2.register_inventory(
         Inventory(inventory_id="inv-fresh", directories={fresh.directory_id: fresh})
     )
-    plan2 = service2.plan("inv-fresh", registry.target_digest("1.5.0"), actor=actor)
+    plan2 = service2.plan("inv-fresh", registry.target_digest(), actor=actor)
     service2.fault_hook = FaultRecorder(crash_steps=("before_replace",))
     with pytest.raises(PowerLoss):
         service2.apply(plan2.plan_id, plan2.expected_manifest_digest, actor=actor)
@@ -241,7 +242,7 @@ def test_resume_rejects_replaced_root_with_new_identity(tmp_path: Path) -> None:
     assert resumed.preserved[0]["detail"] == "root_identity_changed"
     assert snapshot(root) == replacement_before
     assert not (root / ".meta-flow/install.yaml").read_text(encoding="utf-8").startswith(
-        "version: 1.5.0"
+        f"version: {TARGET_VERSION}"
     )
 
 
@@ -485,7 +486,7 @@ def test_reload_binds_session_role_and_rechecks_after_success(tmp_path: Path) ->
 
     def evidence(session_id: str):
         return host_session_evidence(
-            service, "run-0001", session_id, {"worker-1": "1.5.0"}
+            service, "run-0001", session_id, {"worker-1": TARGET_VERSION}
         )
 
     verify = service.verify_reload
@@ -543,7 +544,7 @@ def test_reload_rechecks_non_anchor_files_and_scope(tmp_path: Path) -> None:
     result = service.verify_reload(
         "run-0001",
         "reload",
-        host_session_evidence(service, "run-0001", "reload", {"worker-1": "1.5.0"}),
+        host_session_evidence(service, "run-0001", "reload", {"worker-1": TARGET_VERSION}),
         actor=make_actor(session_id="reload"),
     )
     assert result.status == "blocked" and result.anchor_checks[0]["ok"]
@@ -555,7 +556,7 @@ def test_reload_rechecks_non_anchor_files_and_scope(tmp_path: Path) -> None:
     check = scoped.verify_reload(
         "run-0001",
         "reload",
-        host_session_evidence(scoped, "run-0001", "reload", {"worker-1": "1.5.0"}),
+        host_session_evidence(scoped, "run-0001", "reload", {"worker-1": TARGET_VERSION}),
         actor=make_actor(session_id="reload"),
     )
     assert not check.authority_granted and not check.block_cleared
@@ -579,7 +580,7 @@ def test_binding_drift_after_interruption_or_before_reload(tmp_path: Path) -> No
     check = service.verify_reload(
         "run-0001",
         "reload",
-        host_session_evidence(service, "run-0001", "reload", {"worker-1": "1.5.0"}),
+        host_session_evidence(service, "run-0001", "reload", {"worker-1": TARGET_VERSION}),
         actor=make_actor(session_id="reload"),
     )
     assert check.status == "blocked" and check.mismatches[0]["code"] == err.REJECT_BINDING_REBOUND
@@ -600,7 +601,7 @@ def test_verify_reload_requires_external_evidence_and_actor(tmp_path: Path) -> N
     missing_map = service.verify_reload(
         "run-0001",
         "reload-c3",
-        {"other-dir": "1.5.0"},
+        {"other-dir": TARGET_VERSION},
         actor=make_actor(session_id="reload-c3"),
     )
     assert missing_map.status == "blocked"
@@ -610,14 +611,14 @@ def test_verify_reload_requires_external_evidence_and_actor(tmp_path: Path) -> N
     assert missing_map.authority_granted is False
 
     no_actor = service.verify_reload(
-        "run-0001", "reload-no-actor", {"worker-1": "1.5.0"}
+        "run-0001", "reload-no-actor", {"worker-1": TARGET_VERSION}
     )
     assert no_actor.status == "denied" and no_actor.block_cleared is False
 
     wrong_project = service.verify_reload(
         "run-0001",
         "reload-other-project",
-        {"worker-1": "1.5.0"},
+        {"worker-1": TARGET_VERSION},
         actor=make_actor(
             role="maintainer",
             project_id="proj-b",
@@ -644,7 +645,7 @@ def test_verify_reload_detects_anchor_identity_tamper(tmp_path: Path) -> None:
     tampered = service.verify_reload(
         "run-0001",
         "reload-c2",
-        host_session_evidence(service, "run-0001", "reload-c2", {"worker-1": "1.5.0"}),
+        host_session_evidence(service, "run-0001", "reload-c2", {"worker-1": TARGET_VERSION}),
         actor=make_actor(session_id="reload-c2"),
     )
     assert tampered.status == "blocked"
@@ -662,13 +663,13 @@ def test_verify_reload_missing_directory_evidence_with_two_directories(
     dir_b = make_directory(tmp_path, directory_id="b-dir", installed_version="1.3.8")
     service = make_service(tmp_path, registry)
     service.register_inventory(make_inventory("inv-two", [dir_a, dir_b]))
-    plan = service.plan("inv-two", registry.target_digest("1.5.0"), actor=make_actor())
+    plan = service.plan("inv-two", registry.target_digest(), actor=make_actor())
     applied = service.apply(plan.plan_id, plan.expected_manifest_digest, actor=make_actor())
     assert applied.status == "applied_pending_reload"
     partial = service.verify_reload(
         "run-0001",
         "reload-two",
-        host_session_evidence(service, "run-0001", "reload-two", {"a-dir": "1.5.0"}),
+        host_session_evidence(service, "run-0001", "reload-two", {"a-dir": TARGET_VERSION}),
         actor=make_actor(session_id="reload-two"),
     )
     assert partial.status == "blocked"
@@ -694,7 +695,7 @@ def test_verify_reload_rejects_resume_and_reused_sessions(tmp_path: Path) -> Non
     by_resume = service2.verify_reload(
         "run-0001",
         resume_session,
-        host_session_evidence(service2, "run-0001", resume_session, {"worker-1": "1.5.0"}),
+        host_session_evidence(service2, "run-0001", resume_session, {"worker-1": TARGET_VERSION}),
         actor=make_actor(session_id=resume_session),
     )
     assert by_resume.status == "denied" and by_resume.block_cleared is False
@@ -702,7 +703,7 @@ def test_verify_reload_rejects_resume_and_reused_sessions(tmp_path: Path) -> Non
         "run-0001",
         actor.session_id,
         host_session_evidence(
-            service2, "run-0001", actor.session_id, {"worker-1": "1.5.0"}
+            service2, "run-0001", actor.session_id, {"worker-1": TARGET_VERSION}
         ),
         actor=make_actor(session_id=actor.session_id),
     )
@@ -711,7 +712,7 @@ def test_verify_reload_rejects_resume_and_reused_sessions(tmp_path: Path) -> Non
         "run-0001",
         "reload-c4-ok",
         host_session_evidence(
-            service2, "run-0001", "reload-c4-ok", {"worker-1": "1.5.0"}
+            service2, "run-0001", "reload-c4-ok", {"worker-1": TARGET_VERSION}
         ),
         actor=make_actor(session_id="reload-c4-ok"),
     )
@@ -728,7 +729,7 @@ def test_verify_reload_rejects_resume_and_reused_sessions(tmp_path: Path) -> Non
         "run-0001",
         "reload-c4-ok",
         host_session_evidence(
-            service2, "run-0001", "reload-c4-ok", {"worker-1": "1.5.0"}
+            service2, "run-0001", "reload-c4-ok", {"worker-1": TARGET_VERSION}
         ),
         actor=make_actor(session_id="reload-c4-ok"),
     )
@@ -755,7 +756,7 @@ def test_verify_reload_callable_evidence_failure_is_fail_closed(tmp_path: Path) 
         "run-0001",
         "reload-callable-ok",
         lambda _dir_id: host_session_evidence(
-            service, "run-0001", "reload-callable-ok", {"worker-1": "1.5.0"}
+            service, "run-0001", "reload-callable-ok", {"worker-1": TARGET_VERSION}
         )["worker-1"],
         actor=make_actor(session_id="reload-callable-ok"),
     )
@@ -818,7 +819,7 @@ def test_apply_rejects_binding_target_change(tmp_path: Path) -> None:
     live = make_inventory("inv-bind", [directory])
     service = make_service(tmp_path, registry, inventory_provider=lambda _i: live)
     actor = make_actor()
-    plan = service.plan("inv-bind", registry.target_digest("1.5.0"), actor=actor)
+    plan = service.plan("inv-bind", registry.target_digest(), actor=actor)
     assert plan.directories["worker-bind"].binding_target == "workspace:meta-flow"
     before = snapshot(Path(directory.root))
     live.directories["worker-bind"].binding_target = "workspace:other-project"
@@ -858,7 +859,7 @@ def test_plan_filters_and_denies_other_project_directories(tmp_path: Path) -> No
     service.register_inventory(inventory)
     actor_a = make_actor(project_id="meta-flow")
     before_b = snapshot(Path(dir_b.root))
-    plan_a = service.plan("inv-ab", registry.target_digest("1.5.0"), actor=actor_a)
+    plan_a = service.plan("inv-ab", registry.target_digest(), actor=actor_a)
     assert set(plan_a.directories) == {"a-worker"}
     assert [item["directory_id"] for item in plan_a.filtered_directories] == ["b-worker"]
     assert plan_a.filtered_directories[0]["code"] == err.REJECT_CROSS_PROJECT
@@ -870,7 +871,7 @@ def test_plan_filters_and_denies_other_project_directories(tmp_path: Path) -> No
     )
     with pytest.raises(UpgradeError) as excinfo:
         service.plan(
-            "inv-ab", registry.target_digest("1.5.0"), dirs=["b-worker"], actor=actor_a
+            "inv-ab", registry.target_digest(), dirs=["b-worker"], actor=actor_a
         )
     assert excinfo.value.code == err.REJECT_CROSS_PROJECT
     assert excinfo.value.details["directory_id"] == "b-worker"
@@ -879,7 +880,7 @@ def test_plan_filters_and_denies_other_project_directories(tmp_path: Path) -> No
     actor_b = make_actor(
         role="maintainer", project_id="proj-b", project_kind="production"
     )
-    plan_b = service.plan("inv-ab", registry.target_digest("1.5.0"), actor=actor_b)
+    plan_b = service.plan("inv-ab", registry.target_digest(), actor=actor_b)
     assert set(plan_b.directories) == {"b-worker"}
     assert [item["directory_id"] for item in plan_b.filtered_directories] == ["a-worker"]
     assert snapshot(Path(dir_b.root)) == before_b
@@ -918,7 +919,7 @@ def test_revert_store_adapter_error_and_unsafe_label_fail_closed(tmp_path: Path)
                           root_name="dir-2")
     dir2_before = snapshot(Path(dir2.root))
     service2.register_inventory(make_inventory("inv-2", [dir2]))
-    plan2 = service2.plan("inv-2", registry.target_digest("1.5.0"), actor=actor)
+    plan2 = service2.plan("inv-2", registry.target_digest(), actor=actor)
     assert service2.apply(plan2.plan_id, plan2.expected_manifest_digest, actor=actor).status == (
         "applied_pending_reload"
     )

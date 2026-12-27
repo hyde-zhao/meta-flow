@@ -239,6 +239,8 @@ def build_submission(
     validated_evidence = validate_submit_evidence(evidence)
     allowed_scopes = effective_allowed_scopes(task, stage_id)
     stage = task.stage_state(stage_id)
+    if stage:
+        read_only_paths = (*read_only_paths, *stage.read_paths)
     stage_kind = stage.kind if stage is not None else "implement"
     classification = classify_proposed_writes(
         task,
@@ -269,6 +271,7 @@ def build_submission(
     submitted_files = tuple(
         SubmittedFile(
             path=c.path,
+            workspace_path=c.workspace_path,
             change=c.change,
             origin_round=c.origin_round,
             current_round=c.current_round,

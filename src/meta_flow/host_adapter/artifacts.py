@@ -31,6 +31,7 @@ from typing import Any
 
 import yaml
 
+from ..authorization import PRETOOL_MATCHER
 from .common import (
     canonical_digest,
     normalize_host,
@@ -414,7 +415,7 @@ def settings_document(role: str, version: str) -> bytes:
         "hooks": {
             "PreToolUse": [
                 {
-                    "matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Grep|Glob|Bash",
+                    "matcher": PRETOOL_MATCHER,
                     "hooks": [{"type": "command", "command": "mf hook pretool"}],
                 }
             ],

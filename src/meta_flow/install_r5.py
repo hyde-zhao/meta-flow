@@ -488,6 +488,12 @@ def _merge_hook_entries(
                     if not kept:
                         current.remove(entry)
                     continue
+                if kept and entry.get("matcher") != group.get("matcher"):
+                    # A new mf event must never expand a user's hook matcher.
+                    entry["hooks"] = kept
+                    current.insert(current.index(entry), dict(group))
+                    matched = True
+                    continue
                 if "matcher" in group:
                     entry["matcher"] = group.get("matcher")
                 else:
@@ -717,6 +723,27 @@ def install_artifact_files(
     base = Path(root).expanduser().resolve()
     recorded = dict(recorded_digests or {})
     baseline = dict(legacy_baseline or {})
+    # Select a complete shipped baseline by receipt before considering user sections.
+    marker = ".meta-flow/install.yaml"
+    if artifact.rule_version != "1.5.0" and (base / marker).is_file():
+        from .upgrade_r5.baselines import before_agent_policy, historical_codex_baseline
+
+        receipt, _ = _target_path(base, marker)
+        installed = receipt.read_bytes()
+        if installed.startswith(b"version: 1.5.0\n"):
+            args = (artifact.role, artifact.host, artifact.project_kind, artifact.project_id)
+            canonical = _baseline_manifest({"version": "1.5.0"}, *args)
+            historical = historical_codex_baseline(*args)
+            if installed == historical.get(marker):
+                baseline = {**canonical, **historical}
+            elif installed == canonical.get(marker):
+                baseline = canonical
+            else:
+                for dialog in (False, True):
+                    old = before_agent_policy(*args, dialog=dialog)
+                    if installed == old.get(marker):
+                        baseline = old
+                        break
     only = set(only_paths) if only_paths is not None else None
     skip = set(skip_paths or ())
     infos: list[dict[str, Any]] = []
@@ -796,6 +823,9 @@ def install_artifact_files(
                 template_status = (
                     "customized"
                     if not (
+                        preserve_user_content and rel in baseline
+                        and _only_user_changes(current_text, baseline[rel].decode())
+                    ) and not (
                         item.kind == "role_rule" and preserve_user_content
                         and target_bytes.startswith(b"---\n")
                         and _only_user_changes(
@@ -1093,7 +1123,7 @@ def build_candidate_manifest(
                 elif item.kind in {"skill", "reviewer"}:
                     name = Path(item.path).parent.name
                     spec: dict[str, Any] = {
-                        "version": version,
+                        "version": artifact.rule_version,
                         "sha256": hashlib.sha256(item.content).hexdigest(),
                     }
                     if item.policy in {"protected", "managed"}:
@@ -1103,8 +1133,8 @@ def build_candidate_manifest(
                         roles_set = set(current["roles"])
                         roles_set.add(role)
                         current["roles"] = sorted(roles_set)
-            host_map[host] = {"rule_version": version, "entries": entries}
-        role_rules[role] = {"rule_version": version, "hosts": host_map}
+            host_map[host] = {"rule_version": artifact.rule_version, "entries": entries}
+        role_rules[role] = {"rule_version": CURRENT_RULE_VERSION, "hosts": host_map}
     return {
         "schema": "r5-candidate-manifest-1",
         "project_id": project_id,
