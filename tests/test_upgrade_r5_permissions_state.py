@@ -29,8 +29,9 @@ from typing import Any
 
 import pytest
 import yaml
+from host_session import start_session
 
-from meta_flow import cli, install, roles, templates, workspace
+from meta_flow import cli, install, templates, workspace
 from meta_flow.global_store import bootstrap
 from meta_flow.host_adapter import CURRENT_RULE_VERSION
 from meta_flow.upgrade_r5.errors import CONFLICT_PERMISSION_DIFF
@@ -289,7 +290,7 @@ def _build_legacy_machine(
     )
     _write(workspace_root / ".meta-flow" / "process" / "logs" / "session.log", "log\n")
     _write_package_metadata(machine, "1.3.8")
-    anchor = roles.session_start(cwd=workspace_root, session_id=session_id)
+    anchor = start_session(cwd=workspace_root, session_id=session_id)
     assert anchor is not None and anchor["session_id"] == session_id
     assert home.is_dir() and global_home.is_dir()
     return workspace_root

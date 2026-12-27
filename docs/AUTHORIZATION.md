@@ -165,3 +165,29 @@ Codex 的 SessionStart 通过一次性派发记录绑定 Reviewer。记录保存
 验收时用两个隔离项目分别运行 Claude Code 和 Codex，保留同一 wheel 摘要、入口、Hook、三份锚点、提交与复核线程、租约归还和关闭回执。测试目录和项目 Hook 的信任由用户决定。出现异常先核实实际在途状态。全局 CLI 与隔离安装分开核对，安装后需重开会话。
 
 Shell 只对可观察的操作判权。未知程序的参数、带引号的文档正文、脚本内部文本不构成文件访问。显式重定向、登记的命令对象、任务作用域、Git 推送目标与外部授权仍逐项检查。子进程和远端凭据的隔离依赖宿主环境。
+
+## R5 过期租约与发布任务
+
+任务处于 ready 只说明阶段可执行。领取前同时核对 preflight 的 actionable、writeAuthorized 和 leaseState。未领取时没有写权。已过期且未回收的登记显示 expired，不能再次领取、改变任务范围或沿用原写权。state info 将有效和过期登记分列。已归还、已回收和已撤销的登记可供追溯。
+
+Manager 或 Maintainer 可用 `mf r5 lease list` 和 `mf r5 lease show TASK_ID` 核实。Maintainer 核实旧线程已经结束、交付文件、提交、在途和外部操作后，通过以下命令完成正常回收。记录实际证据，不用未经核实的布尔值替代证据。
+
+```bash
+mf r5 lease reclaim TASK_ID --lease-id LEASE_ID --expected-rev REV \
+  --isolation-evidence "旧线程结束的依据" --effects-evidence "交付与外部操作的核实依据" --json
+```
+
+回收成功时登记变为 reclaimed，Fence 增加，原租约不能再次使用。保存回执和验证依据，重新预检。没有可信的隔离证据时停写。仍在执行、存在未决副作用或需要改变既有责任时，先处理异常，涉及高风险流程例外须用 AskUser 取得用户明确授权。不可直接修改数据库、补造旧任务或将活跃租约当作已过期。
+
+正式任务用 `mf r5 task create` 或未领取时用 `mf r5 task configure` 登记 `--release-version`。冻结读取同项目 R5 和旧版任务，拒绝重复身份、版本不符、缺少必要复核、免审或未验收的 R5 发布卡。启动锚点的写入只在处理对应 SessionStart 宿主事件时开放。直接传递会话 ID 不能写入。宿主事件通道的保护仍依赖宿主和本机权限。
+
+## 本地候选构建
+
+从工具仓库的干净提交运行以下命令。输出目录和隔离环境目录须为新路径。构建机需要已缓存的离线构建依赖、uv 和可导入 PyYAML 的项目 Python。
+
+```bash
+python scripts/build_candidate.py --output "$OUTPUT" --env-dir "$ENV_DIR" \
+  --project-dir "$PROJECT" --requirements "$APPROVED_REQUIREMENTS"
+```
+
+脚本独立构建两次，在构建目录生成同源内嵌规则，安装后从 Wheel 实际提取副本，并与发行入口逐项核对。交接时保留 flags.json、manifest.json、inputs.json、dependencies.json、environment.json、两份 Wheel 及 check 和 preflight 的回执。缺少已批准的要求集时可以省略 --requirements，预检应报告缺口。要求集中的产物摘要须独立核准，不得根据待验回执自填。脚本返回预检退出码，不执行冻结、标签、推送或发布。

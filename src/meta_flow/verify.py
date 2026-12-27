@@ -517,7 +517,17 @@ def _tasks(contract: Path, roadmap_id: str) -> list[dict[str, Any]]:
             if relation := superseded.exclusion(contract, path, data):
                 data["_exclusion"] = relation
             items.append(data)
-    return items
+    from .task_links import task_links
+    from .workspace import WorkspaceError
+
+    try:
+        registered = task_links(contract, roadmap_id)
+    except WorkspaceError as exc:
+        raise VerifyError(str(exc)) from exc
+    overlap = registered.keys() & {item.get("id") for item in items}
+    if overlap:
+        raise VerifyError(f"同一任务存在两份发布记录，请先核实归属: {sorted(overlap)}")
+    return [*items, *registered.values()]
 
 
 def _bugs(contract: Path) -> list[dict[str, Any]]:
@@ -1881,6 +1891,10 @@ def _release_task_error(contract: Path, roadmap_id: str, task_id: str, version: 
             f"与冻结版本 {version} 不一致"
         )
     status = str(task.get("status") or "")
+    if task.get("source") == "r5":
+        if not task.get("release_ready"):
+            return f"R5 release task {task_id} 缺少有效提交、必要复核或最终验收"
+        return None
     if status in {"accepted", "submitted"}:
         return None
     pipeline = _release_pipeline_state(task)

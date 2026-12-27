@@ -6,6 +6,7 @@ import json
 
 import pytest
 import yaml
+from host_session import legacy_anchor, start_session
 
 from meta_flow import guard, roles, state, templates
 from meta_flow.cli import main
@@ -392,7 +393,7 @@ def test_role_anchor_session_start_multi_session_and_clear(env):
     root, contract, sub = env["root"], env["contract"], env["sub"]
     (contract / "requirements" / "INDEX.md").write_text("# index\n", encoding="utf-8")
 
-    worker_anchor = roles.session_start(
+    worker_anchor = start_session(
         sub, source="startup", session_id="s-worker"
     )
     assert worker_anchor["role"] == "worker"
@@ -404,7 +405,7 @@ def test_role_anchor_session_start_multi_session_and_clear(env):
     )
     assert decision is not None
 
-    manager_anchor = roles.session_start(
+    manager_anchor = start_session(
         root, source="startup", session_id="s-manager"
     )
     assert manager_anchor["role"] == "manager"
@@ -433,7 +434,7 @@ def test_role_anchor_session_start_multi_session_and_clear(env):
     ) is not None
 
     # /clear 只重写本会话锚点
-    cleared = roles.session_start(sub, source="clear", session_id="s-worker")
+    cleared = start_session(sub, source="clear", session_id="s-worker")
     assert cleared["role"] == "worker"
     decision = guard.pretool_decision(
         _payload(
@@ -555,8 +556,8 @@ def test_m1b_anchor_write_requires_session_binding(env):
     assert roles.read_anchor(contract, "s-real") is None
     # 伪造其它 session 的锚点不影响当前会话
     fake = roles.session_start(contract, session_id="s-fake")
-    assert fake is not None
-    assert roles.read_anchor(contract, "s-fake")["role"] == "manager"
+    assert fake is None
+    assert roles.read_anchor(contract, "s-fake") is None
     assert guard._resolve_role(sub, "s-real") == ("worker", sub)
     assert guard.pretool_decision(
         _payload("Read", sub, contract / "requirements" / "INDEX.md", session_id="s-real")
@@ -573,7 +574,7 @@ def test_user_tty_switch_overrides_until_next_session_start(env):
     assert roles.read_anchor(sub, "s-other")["role"] == "manager"
     assert roles.read_anchor(sub)["role"] == "manager"
     # 本会话下一次 SessionStart 覆盖用户切换
-    roles.session_start(sub, session_id="s-other")
+    start_session(sub, session_id="s-other")
     assert roles.read_anchor(sub, "s-other")["role"] == "worker"
     assert roles.read_anchor(sub, "s-new")["role"] == "manager"
     assert guard.pretool_decision(
@@ -601,15 +602,13 @@ def test_r1_user_tty_anchor_requires_tty(env):
         roles.write_anchor("designer", start=sub, source="user-tty")
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="R2 范围外（CHG/BUG 待 manager）：真实 session_id 直接 API 调用属威胁模型边界",
-)
 def test_r2_real_session_id_direct_api_should_not_escalate(env, monkeypatch):
     _root, contract, _sub = env["root"], env["contract"], env["sub"]
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s-real")
-    roles.session_start(contract, session_id="s-real")
-    # 负向期望：真实 sid 直接 API 不应写入有效锚点（当前仍可，R2 范围外）
+    assert roles.session_start(contract, session_id="s-real") is None
+    with pytest.raises(roles.RoleError, match="SessionStart"):
+        roles.write_anchor("manager", start=contract, source="session-start", session_id="s-real")
+    # A genuine thread id does not establish a SessionStart event.
     assert roles.read_anchor(contract, "s-real") is None
 
 
@@ -700,7 +699,7 @@ def test_role_json_with_anchor_is_serializable(env, monkeypatch, capsys):
     """A4：存在会话锚点时 mf role --json 不得因 Path 崩溃。"""
     root = env["root"]
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "sid-json-a4")
-    roles.write_anchor(
+    legacy_anchor(
         "maintainer",
         start=root,
         source="session-start",
@@ -732,7 +731,7 @@ def test_role_reset_removes_all_anchor_kinds_and_audits(env, monkeypatch):
     sub = env["sub"]
     contract = env["contract"]
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s-reset")
-    roles.write_anchor(
+    legacy_anchor(
         "worker",
         start=sub,
         source="session-start",

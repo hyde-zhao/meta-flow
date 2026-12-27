@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import pytest
+from host_session import legacy_anchor
 
-from meta_flow import guard, roles
+from meta_flow import guard
 from meta_flow.global_store import bootstrap
 from meta_flow.install import install_root
 from meta_flow.workspace import workspace_init
@@ -53,7 +54,7 @@ def env(tmp_path, monkeypatch):
 
 def _maintainer_anchor(env, session_id="s-maint", root=None, path=None):
     root = root or env["prod_root"]
-    return roles.write_anchor(
+    return legacy_anchor(
         "maintainer",
         start=path or env["prod_root"],
         source="session-start",

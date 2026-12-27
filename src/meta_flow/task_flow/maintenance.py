@@ -29,6 +29,12 @@ RECOVERY = {
 
 def configure(task, args):
     """Add explicit references. No grants are derived from the title or obligations."""
+    version = getattr(args, "release_version", None)
+    if version is not None:
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?", version):
+            raise TaskFlowError("INPUT_GAP", "发布版本格式无效", rule="release_version")
+        _require(task.release_version in (None, version), "不能覆盖已有发布版本绑定")
+        task.release_version = version
     if args.path_base:
         task.path_base = args.path_base
     if task.path_base not in ("workspace", "project", "auto"):
@@ -120,6 +126,9 @@ def change(runtime, args):
     )
     _require(task.open == (action != "reopen"), "当前任务开闭状态不适用")
     now = runtime.now()
+    if runtime.authority.lease_state(task.task_id)["status"] == "expired":
+        raise TaskFlowError("UNCERTAIN", "过期租约未回收", rule="expired_lease_needs_reclaim",
+                            alternative=f"核实旧执行后运行 mf r5 lease reclaim {task.task_id}")
     lease = runtime.lease_port.current_lease(key)
     sub = task.current_submission()
     stage = task.stage_state()
@@ -143,7 +152,7 @@ def change(runtime, args):
         configure(task, args)
         _require(task.to_dict() != before, "未提供新关联或范围")
         detail.update(
-            requirements=task.requirements,
+            requirements=task.requirements, release_version=task.release_version,
             path_base=task.path_base,
             inputs={s.stage_id: s.read_paths for s in task.stages},
         )
@@ -204,7 +213,8 @@ def change(runtime, args):
     )
     with runtime.authority.registry.transaction() as db:
         runtime.authority.registry.require_fresh(db)
-        _require(not runtime.lease_port.current_lease(key), "租约已变化，请重新核对")
+        _require(not db.execute("SELECT 1 FROM leases WHERE task_id=? AND status='active'",
+                                (task.task_id,)).fetchone(), "租约已变化，请重新核对")
         flow._commit({key: task}, [(key, event)])
         flow._persist(actor=actor.actor_id, session=actor.session_id)
     return {"ok": True, "task": task.to_dict(), "receipt": event}

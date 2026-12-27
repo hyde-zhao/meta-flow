@@ -127,6 +127,8 @@ def test_configure_inputs_and_review(layout, capsys, monkeypatch):
         INPUT,
         "--requirement",
         "REQ-0040",
+        "--release-version",
+        "1.5.1",
     )
     assert updated["task"]["rev"] == 1
     assert trace_requirement(ws.contract, "REQ-0040", roadmap="R5")["tasks"][0]["id"] == CARD
@@ -256,6 +258,9 @@ def test_configure_inputs_and_review(layout, capsys, monkeypatch):
     assert not call("manager", "resolve", CARD, "--result", "accept", "--basis", "reviewed")[
         "task"
     ]["open"]
+    from meta_flow.verify import _release_task_error
+
+    assert _release_task_error(ws.contract, "R5", CARD, "1.5.1") is None
 
 
 def maintainer(ws, capsys, monkeypatch):
@@ -389,3 +394,84 @@ def test_exception_is_not_a_pass(layout, capsys, monkeypatch):
     taken = intervene("takeover", 6)
     assert taken["owner_role"] == "maintainer"
     assert run("start", CARD)["lease"]["owner_role"] == "maintainer"
+
+
+def test_expired_claim_recovery(layout, capsys, monkeypatch):
+    from datetime import timedelta
+
+    from test_cli_r5_rework import _fail
+
+    from meta_flow.authority.clock import SystemClock
+
+    ws, call, access = layout
+    run = maintainer(ws, capsys, monkeypatch)
+    run("create", "--task-id", CARD, "--title", "release", "--allowed-path", OUTPUT)
+    first = call("worker", "start", CARD)["lease"]
+    assert run("show", CARD)["leaseState"]["status"] == "active"
+    now = SystemClock().now()
+    monkeypatch.setattr(SystemClock, "now", lambda self: now + timedelta(hours=1))
+    report = run("show", CARD)
+    assert not report["activeLease"] and report["leaseState"]["status"] == "expired"
+    run(
+        "configure",
+        CARD,
+        "--expected-rev",
+        "0",
+        "--requirement",
+        "REQ-0040",
+        fail="expired_lease_needs_reclaim",
+    )
+    pf = call("worker", "preflight", CARD)["preflight"]
+    assert not pf["actionable"] and not pf["writeAuthorized"]
+    assert pf["blocking_reasons"][0]["rule"] == "expired_lease_needs_reclaim"
+    assert access("Write", ws.root / OUTPUT)
+    _fail(capsys, _args(ws, ws.store_root, "worker", "r5", "task", "start", CARD))
+    folder = ws.root / ".meta-flow/maintainer"
+
+    def lease(*args, fail=False):
+        ws.use(monkeypatch, "mt")
+        argv = ["r5", "lease", *args, "--project-dir", str(folder), "--json"]
+        return (_fail if fail else _ok)(capsys, argv)
+
+    assert lease("list")["leases"][0]["status"] == "expired"
+    args = [
+        "reclaim",
+        CARD,
+        "--expected-rev",
+        "0",
+        "--isolation-evidence",
+        "old host stopped",
+        "--effects-evidence",
+        "no delivery or external effects",
+        "--lease-id",
+    ]
+    lease(*args, "wrong", fail=True)
+    receipt = lease(*args, first["lease_id"])["receipt"]
+    assert receipt["fence_after"] > first["fence"]
+    assert lease("show", CARD)["leaseState"]["status"] == "reclaimed"
+    lease(*args, first["lease_id"], fail=True)
+    second = call("worker", "start", CARD)["lease"]
+    assert second["fence"] > first["fence"] and second["lease_id"] != first["lease_id"]
+    assert not access("Write", ws.root / OUTPUT)
+
+
+def test_r5_release_binding(layout, capsys, monkeypatch):
+    from meta_flow.verify import _release_task_error
+
+    ws, call, _ = layout
+    run = maintainer(ws, capsys, monkeypatch)
+    run("create", "--task-id", CARD, "--title", "release", "--allowed-path", OUTPUT)
+    run("configure", CARD, "--expected-rev", "0", "--release-version", "1.5.1")
+    assert run("show", CARD)["task"]["release_version"] == "1.5.1"
+    error = _release_task_error(ws.contract, "R5", CARD, "1.5.2")
+    assert "1.5.1" in error and "1.5.2" in error
+    assert _release_task_error(ws.contract, "R5", CARD, "1.5.1")
+    run(
+        "configure",
+        CARD,
+        "--expected-rev",
+        "1",
+        "--release-version",
+        "1.5.2",
+        fail="maintenance_state",
+    )

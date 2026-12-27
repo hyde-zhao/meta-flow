@@ -302,7 +302,9 @@ def register(subparsers: Any) -> None:
     r5_parser.set_defaults(_r5_entry=True)
     r5_sub = r5_parser.add_subparsers(dest="r5_action", required=True)
 
-    from . import cli_state_r5, cli_task_r5
+    from . import cli_lease_r5, cli_state_r5, cli_task_r5
+
+    cli_lease_r5.register(r5_sub)
 
     cli_task_r5.register(r5_sub)
     cli_state_r5.register(r5_sub)

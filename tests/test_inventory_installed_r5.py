@@ -27,8 +27,9 @@ from typing import Any
 
 import pytest
 import yaml
+from host_session import start_session
 
-from meta_flow import __version__, codex, install, roles, templates
+from meta_flow import __version__, codex, install, templates
 from meta_flow.global_store import bootstrap
 from meta_flow.install import install_root
 from meta_flow.inventory import (
@@ -432,7 +433,7 @@ def test_binding(isolated_machine: Path) -> None:
     )
     assert legacy_meta["project_kind"] == "meta-flow"
     assert "project_type" not in legacy_meta
-    roles.session_start(cwd=legacy_ws, session_id="legacy-session-1")
+    start_session(cwd=legacy_ws, session_id="legacy-session-1")
     legacy_report = _inspect(legacy_root, version="1.3.8", session_id="legacy-session-1")
     assert legacy_report.project_type == "meta-flow"
     assert legacy_report.install_schema == "1"
@@ -467,7 +468,7 @@ def test_binding(isolated_machine: Path) -> None:
     no_boundary_ws = _seed_workspace(no_boundary_root)
     _seed_package(no_boundary_root, "1.3.8")
     _make_legacy_install(no_boundary_ws, with_boundary=False)
-    roles.session_start(cwd=no_boundary_ws, session_id="legacy-noboundary-session")
+    start_session(cwd=no_boundary_ws, session_id="legacy-noboundary-session")
     no_boundary_report = _inspect(
         no_boundary_root, version="1.3.8", session_id="legacy-noboundary-session"
     )
@@ -707,7 +708,7 @@ def test_anchor(isolated_machine: Path) -> None:
     _seed_package(isolated_machine, "1.5.0")
     _real_install(workspace)
 
-    real_anchor = roles.session_start(cwd=workspace, session_id="session-real-1")
+    real_anchor = start_session(cwd=workspace, session_id="session-real-1")
     assert real_anchor is not None
     expected_path = session_anchor_path(workspace, "session-real-1")
     assert expected_path.is_file()
@@ -949,7 +950,7 @@ def test_digest(isolated_machine: Path) -> None:
     workspace = _seed_workspace(isolated_machine)
     _seed_package(isolated_machine, "1.5.0")
     _real_install(workspace)
-    roles.session_start(cwd=workspace, session_id="digest-session")
+    start_session(cwd=workspace, session_id="digest-session")
 
     # Observed global store is the real layout; stage an independent candidate
     # global store home (same layout) and compute its template digest.
@@ -1210,7 +1211,7 @@ def test_a2_empty_authorization_empty_template_and_missing_digest(
     workspace = _seed_workspace(isolated_machine)
     _seed_package(isolated_machine, "1.5.0")
     _real_install(workspace)
-    roles.session_start(cwd=workspace, session_id="empty-template-session")
+    start_session(cwd=workspace, session_id="empty-template-session")
     observed_global = isolated_machine / "home" / ".meta-flow"
     (observed_global / "VERSION").write_text("1.5.0\n", encoding="utf-8")
     manifest_path = observed_global / "manifest.yaml"
@@ -1329,7 +1330,7 @@ def test_a2_empty_authorization_empty_template_and_missing_digest(
     empty_ws = _seed_workspace(empty_root)
     _seed_package(empty_root, "1.5.0")
     _real_install(empty_ws)
-    roles.session_start(cwd=empty_ws, session_id="empty-template-session")
+    start_session(cwd=empty_ws, session_id="empty-template-session")
     empty_global_home = empty_root / "home" / ".meta-flow"
     for subdir in ("templates", "agents", "schemas"):
         shutil.rmtree(empty_global_home / subdir, ignore_errors=True)
@@ -1398,7 +1399,7 @@ def test_public_cli_entry(isolated_machine: Path) -> None:
     workspace = _seed_workspace(isolated_machine)
     _seed_package(isolated_machine, "1.5.0")
     _real_install(workspace)
-    roles.session_start(cwd=workspace, session_id="cli-session-1")
+    start_session(cwd=workspace, session_id="cli-session-1")
 
     evidence_root = isolated_machine.parent / "evidence"
     project_root = Path(__file__).resolve().parents[1]

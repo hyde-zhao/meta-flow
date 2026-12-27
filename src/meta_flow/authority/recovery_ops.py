@@ -146,12 +146,13 @@ class RecoveryMixin:
     def registration_status(self) -> RegistrationStatus:
         with self.registry.transaction(immediate=False) as conn:
             meta = self.registry.meta(conn)
-            active = [
-                row["lease_id"]
-                for row in conn.execute(
-                    "SELECT lease_id FROM leases WHERE status = 'active' ORDER BY lease_id"
-                ).fetchall()
-            ]
+            now = epoch(self._now())
+            active, expired = [], []
+            for row in conn.execute(
+                "SELECT lease_id, expires_at FROM leases WHERE status = 'active' ORDER BY lease_id"
+            ):
+                target = expired if float(row["expires_at"]) <= now else active
+                target.append(row["lease_id"])
             seq_row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS s FROM events").fetchone()
             rev_row = conn.execute("SELECT COUNT(*) AS c FROM revocations").fetchone()
             digest = self.registry.marker_digest_for_conn(conn)
@@ -164,6 +165,7 @@ class RecoveryMixin:
             last_event_seq=int(seq_row["s"]),
             revocation_count=int(rev_row["c"]),
             active_lease_ids=tuple(active),
+            expired_lease_ids=tuple(expired),
             marker_digest=digest,
             db_path=str(self.registry.db_path),
             marker_path=str(self.registry.marker_path),

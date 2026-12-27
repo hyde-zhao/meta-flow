@@ -56,6 +56,10 @@ SESSION_ENV = "CLAUDE_CODE_SESSION_ID"
 CODEX_ENV = ("CODEX_THREAD_ID", "CODEX_SESSION_ID")
 SESSION_ENVS = (SESSION_ENV, *CODEX_ENV)
 # Codex hook subprocesses need not inherit the interactive shell's thread env.
+# Set only while the host entry point is handling a SessionStart event.
+_start_event: ContextVar[tuple[Path, str, str | None] | None] = ContextVar(
+    "mf_session_start_event", default=None
+)
 codex_hook_session: ContextVar[str | None] = ContextVar("codex_hook_session", default=None)
 
 
@@ -315,6 +319,13 @@ def write_anchor(
             "SessionStart 锚点缺少 session_id（宿主 payload）；"
             "拒绝写入共享锚点（fail-closed）"
         )
+    if source == "session-start":
+        from .workspace import detect_role
+
+        directory = Path(cwd or start).resolve()
+        if (_start_event.get() != (directory, sid, agent_type)
+                or detect_role(directory) != (role, root)):
+            raise RoleError("会话锚点仅允许由本次宿主 SessionStart 事件写入", 3)
     role_root = _validate_root(role, start, Path(cwd or start), root)
     contract_dir = str(_anchor_contract(workspace, role_root, contract_dir))
     path = (
@@ -368,6 +379,8 @@ def session_start(
     """SessionStart hook：按宿主会话目录重写本会话锚点，/clear 不残留旧角色。"""
     from .workspace import detect_role
 
+    if _start_event.get() != (Path(cwd).resolve(), session_id, agent_type):
+        return None
     detected, detected_root = detect_role(Path(cwd))
     if detected == "unbound" or detected_root is None:
         return None

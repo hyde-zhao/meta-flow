@@ -194,7 +194,8 @@ def run_cli(args, role, execute, argv=()):
         operation, target = "agent.dispatch", args.target
     else:
         parts = [command, getattr(args, "action", None),
-                 getattr(args, "r5_action", None), getattr(args, "r5_task_action", None)]
+                 getattr(args, "r5_action", None), getattr(args, "r5_task_action", None),
+                 getattr(args, "r5_lease_action", None)]
         operation = "mf." + ".".join(str(p) for p in parts if p)
         target = getattr(args, "task_id", None)
     effect, rule = policy.decide(subject, operation, target)

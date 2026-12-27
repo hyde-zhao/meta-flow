@@ -930,6 +930,7 @@ def _project_journal_path(project: Mapping[str, Any]) -> Path:
 def _load_task_records(
     project: Mapping[str, Any],
     requirements: Sequence[PrerequisiteRequirement],
+    version: str,
 ) -> tuple[tuple[Any, ...], Path]:
     project_id = str(project["project_id"])
     db_path = _project_db_path(project)
@@ -958,6 +959,12 @@ def _load_task_records(
             link = links.get(requirement.task_id)
             if not link:
                 continue  # PrecheckRelease reports the missing receipt.
+            if link["release_version"] and link["release_version"] != version:
+                raise ReleaseCliError(
+                    "INPUT_GAP", "发布任务与候选版本不一致", obj=requirement.task_id,
+                    rule="release_version", alternative="核对当前版本的正式任务",
+                    evidence=link["release_version"],
+                )
             ref = requirement.requirement_id
             if (link["waived"] or (ref.startswith("REQ-")
                                    and ref not in link["inputs"]["requirements"])):
@@ -969,7 +976,7 @@ def _load_task_records(
         for task_id in sorted({item.task_id for item in requirements}):
             records.extend(read_task_submit_records(store, project_id, task_id=task_id))
         return tuple(records), db_path
-    except (StateStoreError, TaskFlowError) as exc:
+    except (StateStoreError, TaskFlowError, ValueError, KeyError, TypeError) as exc:
         raise ReleaseCliError(
             "TASK_DB_UNREADABLE",
             f"读取绑定项目 TaskFlow 任务库失败：{exc}",
@@ -1106,6 +1113,7 @@ def run_preflight(
         records, db_path = _load_task_records(
             built.project,
             requirements,
+            built.manifest.rule_version,
         )
     precheck = PrecheckRelease(
         candidate=built.candidate,

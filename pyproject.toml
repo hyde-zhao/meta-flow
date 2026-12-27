@@ -49,6 +49,7 @@ packages = [
 package-dir = {meta_flow = "src/meta_flow", "meta_flow._standards" = "templates/standards", "meta_flow._schemas" = "templates/schemas"}
 
 [tool.setuptools.package-data]
+"meta_flow" = ["_release_rules/*/AGENTS.md", "_release_rules/*/.claude/agents/*.md"]
 "meta_flow._standards" = ["*.md"]
 "meta_flow._schemas" = ["*.json"]
 

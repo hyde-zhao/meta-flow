@@ -2,6 +2,7 @@ import io
 import json
 
 import pytest
+from host_session import start_session
 
 from meta_flow import cli, codex, guard, roles
 from meta_flow.global_store import bootstrap
@@ -23,7 +24,7 @@ def root(tmp_path, monkeypatch):
 
 
 def test_manager_help_and_bug_evidence_are_data(root):
-    roles.session_start(root, session_id="manager")
+    start_session(root, session_id="manager")
 
     def check(command):
         return codex.pretool({
@@ -179,8 +180,8 @@ def test_worker_patch_lease_and_move(root, monkeypatch):
     sub = root / "web"
     monkeypatch.chdir(sub)
     monkeypatch.setenv("CODEX_THREAD_ID", "worker-one")
-    roles.session_start(sub, session_id="worker-one")
-    roles.session_start(sub, session_id="worker-two")
+    start_session(sub, session_id="worker-one")
+    start_session(sub, session_id="worker-two")
 
     def patch(body, sid="worker-one"):
         return codex.pretool(

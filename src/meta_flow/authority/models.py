@@ -553,6 +553,7 @@ class RegistrationStatus:
     last_event_seq: int
     revocation_count: int
     active_lease_ids: tuple[str, ...] = ()
+    expired_lease_ids: tuple[str, ...] = ()
     marker_digest: str = ""
     db_path: str = ""
     marker_path: str = ""

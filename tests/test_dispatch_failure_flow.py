@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from host_session import start_session
+
 from meta_flow import guard, roles, templates
 from meta_flow.cli import main
 from meta_flow.doctor import handoff_boundary_issues
@@ -235,7 +237,7 @@ def test_worktree_guard_blocked_no_unleased_write(tmp_path, monkeypatch):
     assert guard.pretool_decision(_payload("Write", sub, target)) is None
 
     # 锚点不是 worker（恢复会话继承 manager 锚点）：立即停止且不得写入。
-    anchor = roles.session_start(root, source="startup", session_id="s-manager")
+    anchor = start_session(root, source="startup", session_id="s-manager")
     assert anchor["role"] == "manager"
     blocked = guard.pretool_decision(
         _payload("Write", sub, target, session_id="s-manager")

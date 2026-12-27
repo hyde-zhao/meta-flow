@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
+from host_session import start_session
 
 from meta_flow import agent_dispatch, codex, guard, project_access, roles
 from meta_flow.global_store import bootstrap
@@ -24,7 +25,7 @@ def project(tmp_path, monkeypatch):
     monkeypatch.chdir(root)
     for key in roles.SESSION_ENVS:
         monkeypatch.delenv(key, raising=False)
-    roles.session_start(root, session_id="parent")
+    start_session(root, session_id="parent")
     return root
 
 
@@ -64,7 +65,7 @@ def test_host_reviewer_is_not_a_worker_lease_or_a_named_identity(project, monkey
     directory = project / "frontend"
     monkeypatch.chdir(directory)
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "review")
-    roles.session_start(directory, session_id="review", agent_type="reviewer")
+    start_session(directory, session_id="review", agent_type="reviewer")
     paths = runtime_r5.resolve_paths(directory)
     binding = runtime_r5.resolve_binding(paths)
     assert binding.role == binding.actor_id == "reviewer"
@@ -285,7 +286,7 @@ def test_apply_requires_maintainer_and_validates_before_replace(project, monkeyp
     assert cli.main(["policy", "apply"]) == 3
     monkeypatch.chdir(maintainer)
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "maint")
-    roles.session_start(maintainer, session_id="maint")
+    start_session(maintainer, session_id="maint")
     assert cli.main(["policy", "apply"]) == 0
     path = project / policy.CONFIG
     assert path.read_bytes() == raw
@@ -347,11 +348,11 @@ def test_codex_review_requires_one_dispatch(project, monkeypatch):
     with agent_dispatch.review_ticket(project, folder, "parent", env):
         monkeypatch.setenv(agent_dispatch.REVIEW_TICKET, env[agent_dispatch.REVIEW_TICKET])
         assert not agent_dispatch.consume_review_ticket(project, folder, "parent")
-        roles.session_start(folder, session_id="independent")
+        start_session(folder, session_id="independent")
         binding = runtime_r5.resolve_binding(runtime_r5.resolve_paths(folder))
         assert binding.role == binding.actor_id == "reviewer"
         assert binding.host == "codex"
-        roles.session_start(folder, session_id="another")
+        start_session(folder, session_id="another")
         assert "agent_type" not in roles.read_anchor(folder, "another")
     assert not list((project / roles.ANCHOR_DIR).glob("review-*"))
 
@@ -360,7 +361,7 @@ def test_codex_hook_session_is_scoped_to_verified_event(project, monkeypatch):
     from meta_flow import runtime_r5
 
     folder = project / "frontend"
-    roles.session_start(folder, session_id="child")
+    start_session(folder, session_id="child")
     payload = dict(cwd=str(folder), session_id="child", tool_name="Bash",
                    tool_input={"command": "pwd"})
 

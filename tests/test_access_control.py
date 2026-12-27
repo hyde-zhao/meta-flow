@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from host_session import legacy_anchor
 
 from meta_flow import guard
 from meta_flow.cli import main
@@ -400,10 +401,9 @@ def test_task_create_binds_delivery_and_displays_workdir(env, monkeypatch):
 
 def test_cli_task_create_autobinds_from_subproject_cwd(env, monkeypatch):
     root, frontend = env["root"], env["frontend"]
-    from meta_flow import roles
 
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s-manager")
-    roles.write_anchor(
+    legacy_anchor(
         "manager", start=root, source="session-start", session_id="s-manager"
     )
     monkeypatch.chdir(frontend)

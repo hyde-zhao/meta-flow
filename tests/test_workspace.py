@@ -6,6 +6,7 @@ import json
 
 import pytest
 import yaml
+from host_session import start_session
 
 from meta_flow.global_store import bootstrap
 from meta_flow.install import install_root, load_install_manifest
@@ -804,7 +805,7 @@ def test_stale_user_anchor_rejected_and_new_codex_session_works(ws, monkeypatch)
     }))
     with pytest.warns(UserWarning, match="user-tty.*contract_dir"):
         assert roles.describe(sub)["effective"] == "worker"
-    roles.session_start(sub, session_id="fresh")
+    start_session(sub, session_id="fresh")
     anchor = roles.read_anchor(sub)
     assert anchor["session_id"] == "fresh"
     assert anchor["contract_dir"] == str(ws["contract"])
@@ -826,7 +827,7 @@ def test_replaced_contract_id_denied_before_writes(ws):
     root, contract = ws["root"], ws["contract"]
     workspace_add_project(root, "front", "front")
     front = root / "front"
-    roles.session_start(front, session_id="before")
+    start_session(front, session_id="before")
     other = root.parent / "other"
     other.mkdir()
     install_root(other)
@@ -853,7 +854,7 @@ def test_replaced_contract_id_denied_before_writes(ws):
             action(root)
         assert exc.value.code == 3
     with pytest.raises(roles.RoleError, match=r"contract project\.id=other"):
-        roles.session_start(root, session_id="wrong")
+        start_session(root, session_id="wrong")
     with pytest.raises(roles.RoleError, match=r"contract project\.id=other"):
         roles.read_anchor(root, session_id="before")
     assert not bugs.exists()
@@ -892,15 +893,15 @@ def test_worker_anchor_checks_role_install_and_recovers(ws, field):
     install = load_install_manifest(front)
     assert install["delivery"] == "ui"
     assert install["project_id"] == "demo-app"
-    roles.session_start(front, session_id="before")
-    roles.session_start(root, session_id="manager")
+    start_session(front, session_id="before")
+    start_session(root, session_id="manager")
     install[field] = "stale"
     path.write_text(yaml.safe_dump(install))
     for action in (resolve_contract, upgrade_project):
         with pytest.raises(WorkspaceError, match=field):
             action(front)
     with pytest.raises(roles.RoleError, match=field):
-        roles.session_start(front, session_id="wrong")
+        start_session(front, session_id="wrong")
     assert not roles.anchor_path(front, "wrong").exists()
     with pytest.raises(roles.RoleError, match=field):
         roles.read_anchor(root, session_id="before")
@@ -920,7 +921,7 @@ def test_worker_anchor_checks_role_install_and_recovers(ws, field):
     install.pop("workspace_root")
     path.write_text(yaml.safe_dump(install))
     assert resolve_contract(front) == contract
-    fresh = roles.session_start(front, session_id="fresh")
+    fresh = start_session(front, session_id="fresh")
     assert fresh["project_id"] == "demo-app"
     assert fresh["contract_dir"] == str(contract)
     actual = roles.read_anchor(root, session_id="fresh")
@@ -934,6 +935,6 @@ def test_unbound_directory_has_no_anchor(tmp_path, monkeypatch):
     from meta_flow import roles
 
     monkeypatch.setenv("META_FLOW_HOME", str(tmp_path / "global"))
-    assert roles.session_start(tmp_path, session_id="unbound") is None
+    assert start_session(tmp_path, session_id="unbound") is None
     assert roles.read_anchor(tmp_path, session_id="unbound") is None
     assert not (tmp_path / roles.ANCHOR_DIR).exists()

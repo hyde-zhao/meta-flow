@@ -130,11 +130,18 @@ def execution_preflight(
                 and assignment.owner in (None, binding.actor_id))
     home = runtime.authority.verify_freshness()
     authorized = ready and assigned and owns_current_lease(runtime, task, binding, now)
-    held = any(item.task_id == task.task_id for item in runtime.authority.active_leases())
+    state = runtime.authority.lease_state(task.task_id)
+    held = state["status"] in {"active", "expired"}
     actionable = bool(ready and assigned and result.actionable and (home.state == "active" or recoverable)
                       and (not held or authorized))
     payload = result.to_dict()
     payload.update(ready=ready, actionable=actionable, writeAuthorized=authorized)
+    payload["leaseState"] = state
+    if state["status"] == "expired":
+        payload["blocking_reasons"] = [{
+            "code": "UNCERTAIN", "rule": "expired_lease_needs_reclaim",
+            "alternative": f"由 Maintainer 核实隔离和副作用后运行 mf r5 lease reclaim {task.task_id}",
+        }, *payload["blocking_reasons"]]
     if not actionable and not payload["blocking_reasons"]:
         payload["blocking_reasons"] = [{"code": "DENIED", "rule": "stage_session_or_home",
                                         "alternative": "核实阶段角色、当前写点和会话租约"}]

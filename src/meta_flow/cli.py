@@ -3831,18 +3831,22 @@ def _cmd_hook_session_start(args: argparse.Namespace) -> int:
     if not isinstance(payload, dict):
         payload = {}
     # M1b：SessionStart 必须携带宿主会话标识；缺失时不写共享锚点（fail-closed）
-    if payload.get("hook_event_name") not in (None, "SessionStart"):
+    if payload.get("hook_event_name") != "SessionStart":
         return 0
-    session_id = str(payload.get("session_id") or "").strip() or None
-    if session_id is None:
+    session_id = payload.get("session_id")
+    directory = payload.get("cwd")
+    if (not isinstance(session_id, str) or not session_id.strip()
+            or not isinstance(directory, str) or not Path(directory).is_absolute()):
         return 0
-    cwd = Path(str(payload.get("cwd") or Path.cwd()))
-    roles.session_start(
-        cwd,
-        session_id=session_id,
-        source=str(payload.get("source") or "startup"),
-        agent_type=payload.get("agent_type") if payload.get("hook_event_name") == "SessionStart" else None,
-    )
+    cwd = Path(directory).resolve()
+    session_id = session_id.strip()
+    agent_type = payload.get("agent_type")
+    token = roles._start_event.set((cwd, session_id, agent_type))
+    try:
+        roles.session_start(cwd, session_id=session_id, agent_type=agent_type,
+                            source=str(payload.get("source") or "startup"))
+    finally:
+        roles._start_event.reset(token)
     return 0
 
 

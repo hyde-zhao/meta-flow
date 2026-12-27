@@ -6,10 +6,11 @@ import json
 import venv
 
 import pytest
+from host_session import start_session
 
 from meta_flow.global_store import bootstrap
 from meta_flow.install import InstallError, install_root, load_install_manifest
-from meta_flow.roles import read_anchor, session_start
+from meta_flow.roles import read_anchor
 from meta_flow.workspace import detect_role
 
 
@@ -45,7 +46,7 @@ def test_tool_maintainer_local_commands_and_event_identity(mf_env, monkeypatch):
     with (ws / ".meta-flow/workspace.yaml").open("a") as stream:
         stream.write("project_id: meta-flow\nproject_kind: meta-flow\n")
     install_root(root, agent="maintainer", workspace_root=ws, contract_dir=mf_env["contract"])
-    roles.session_start(root, session_id="local")
+    start_session(root, session_id="local")
     spy = Mock(wraps=roles.read_anchor)
     monkeypatch.setattr(roles, "read_anchor", spy)
 
@@ -214,7 +215,7 @@ def test_session_start_writes_maintainer_anchor(mf_env):
         workspace_root=ws,
         contract_dir=mf_env["contract"],
     )
-    session_start(install_dir, session_id="mfp-0072-test-session")
+    start_session(install_dir, session_id="mfp-0072-test-session")
     anchor = read_anchor(install_dir, "mfp-0072-test-session")
     assert anchor is not None
     assert anchor["role"] == "maintainer"

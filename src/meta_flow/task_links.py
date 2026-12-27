@@ -46,10 +46,23 @@ def index_tasks(project, rows, roadmap=None):
         refs = raw.get("requirements", [])
         if not isinstance(refs, list) or not all(isinstance(r, str) for r in refs):
             raise ValueError("需求关联无效")
+        review = [s for s in raw.get("stages", ()) if s["kind"] == "review"]
+        submitted = [s for s in raw.get("submissions", ()) if not s.get("withdrawn")]
         result[ident] = {
             "id": ident,
             "status": raw["result"],
             "source": "r5",
+            "release_version": raw.get("release_version"),
+            "release_ready": bool(
+                raw.get("open") is False and raw["result"] == "accepted" and raw.get("close")
+                and not raw.get("in_flight") and not raw.get("pending_exception")
+                and not raw.get("review_waiver") and submitted
+                and (not raw.get("review_required") or (
+                    review and review[-1].get("verdict") == "PASS"
+                    and submitted[-1].get("review_claimed_session")
+                    and submitted[-1]["review_claimed_session"] != submitted[-1].get("session_id")
+                ))
+            ),
             "inputs": {"requirements": refs},
             "waived": bool(raw.get("review_waiver")),
         }

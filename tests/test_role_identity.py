@@ -8,8 +8,9 @@ from pathlib import Path
 
 import pytest
 import yaml
+from host_session import start_session
 
-from meta_flow import host_adapter, roles
+from meta_flow import host_adapter
 from meta_flow.cli import main
 from meta_flow.global_store import bootstrap
 from meta_flow.install import install_designer, install_root, load_install_manifest
@@ -98,7 +99,7 @@ def test_project_identity_consistent_across_roles(env, monkeypatch, capsys):
 
         # 公开 Bind 入口：session-start 锚点核验通过且身份一致。
         sid = f"s-identity-{role}"
-        anchor = roles.session_start(path, session_id=sid)
+        anchor = start_session(path, session_id=sid)
         assert anchor is not None, path
         session = host_adapter.load_session_from_anchor(
             path,
@@ -202,7 +203,7 @@ def test_anchor_written_with_identity_fields(env):
     """ROLE-R03 / N2：SessionStart 锚点写入身份字段；角色错位锚点拒绝。"""
     root, contract, sub = env["root"], env["contract"], env["sub"]
     sid = "s-identity"
-    anchor = roles.session_start(sub, session_id=sid)
+    anchor = start_session(sub, session_id=sid)
     assert anchor is not None
     assert anchor["role"] == "worker"
     assert anchor["root"] == str(sub)

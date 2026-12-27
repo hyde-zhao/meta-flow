@@ -216,8 +216,7 @@ class LeaseOpsMixin:
                         "and reclaim before issuing a new right"
                     ),
                     alternative=(
-                        "call reclaim_expired with old-execution isolation and "
-                        "side-effect verification"
+                        f"mf r5 lease show {task}；由 Maintainer 核实隔离与副作用后执行 mf r5 lease reclaim {task}。"
                     ),
                     evidence=f"expired_leases={ids}",
                     details={"lease_ids": ids},
@@ -1193,6 +1192,35 @@ class LeaseOpsMixin:
     # Expired lease reclaim
     # ------------------------------------------------------------------
 
+    def lease_state(self, task_id: str) -> dict[str, Any]:
+        """Observe the newest registration, including expired rights. Never expose a credential."""
+        with self.registry.transaction(immediate=False) as conn:
+            rows = conn.execute(
+                "SELECT * FROM leases WHERE task_id = ? "
+                "ORDER BY (status = 'active') DESC, fence DESC, issued_at DESC LIMIT 2",
+                (task_id,),
+            ).fetchall()
+            if not rows:
+                return {"task": task_id, "status": "none"}
+            if len(rows) > 1 and rows[1]["status"] == "active":
+                raise AuthorityUncertain(
+                    "multiple_registrations", "multiple current registrations",
+                    obj=task_id, rule="single_current_lease", alternative="verify registry",
+                    evidence="multiple active leases",
+                )
+            row = rows[0]
+            status = row["status"]
+            if status == "active" and float(row["expires_at"]) <= epoch(self._now()):
+                status = "expired"
+            if status == "yielded":
+                status = "released"
+            pending = conn.execute(
+                "SELECT count(*) FROM external_actions WHERE lease_id=? AND state!='confirmed'",
+                (row["lease_id"],),
+            ).fetchone()[0]
+            return dict(self._lease_from_row(row).credential_fields(), status=status,
+                        pendingExternalActions=pending)
+
     def reclaim_expired(
         self,
         binding: TrustedBinding,
@@ -1204,6 +1232,7 @@ class LeaseOpsMixin:
         side_effects: Sequence[SideEffectCheck] = (),
         verification_digest: str = "",
         request_id: str | None = None,
+        expected_lease_id: str | None = None,
     ) -> ReclaimReceipt:
         self._check_home_operator(binding)
         if not isinstance(verification_digest, str) or not verification_digest.strip():
@@ -1252,6 +1281,11 @@ class LeaseOpsMixin:
                 "AND round = ? AND status = 'active'",
                 (task_id, stage, round),
             ).fetchone()
+            if row is not None and expected_lease_id is not None and row["lease_id"] != expected_lease_id:
+                raise AuthorityConflict(
+                    "lease changed before reclaim", code=Code.CONFLICT, obj=task_id,
+                    rule="expected_lease", alternative="read lease state again", evidence=expected_lease_id,
+                )
             if row is None:
                 raise AuthorityDenied(
                     "no active lease exists for reclaim",

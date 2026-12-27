@@ -92,6 +92,7 @@ def _register_task(subparsers: Any) -> None:
     create_p.add_argument("--scope-path", action="append", default=None)
     create_p.add_argument("--verify-scope", action="append", default=None)
     create_p.add_argument("--verify-command", action="append", default=None)
+    create_p.add_argument("--release-version")
     create_p.add_argument("--path-base", choices=("workspace", "project", "auto"), default="auto")
     create_p.add_argument("--read-path", action="append", default=[])
     create_p.add_argument("--review-read-path", action="append", default=[])
@@ -111,6 +112,7 @@ def _register_task(subparsers: Any) -> None:
         parser.add_argument("--expected-rev", type=int, required=True)
         if command == "configure":
             parser.set_defaults(operation="configure")
+            parser.add_argument("--release-version")
             parser.add_argument("--path-base", choices=("workspace", "project"))
             for option in ("--read-path", "--review-read-path", "--requirement"):
                 parser.add_argument(option, action="append", default=[])
@@ -1505,6 +1507,7 @@ def dispatch_prompt(card: dict[str, Any]) -> str:
         f'{task_id} {card["title"]}',
         f'阶段 {card["stage"]} · {stage.get("status", card["result"])} · '
         f'next_owner={card["owner_role"]} · {card["next_action"]}',
+        *([f'发布版本 {card["release_version"]}'] if card.get("release_version") else []),
         f'范围 {json.dumps(stage.get("allowed_paths", []), ensure_ascii=False)}',
         f'只读输入 {json.dumps(stage.get("read_paths", []), ensure_ascii=False)}',
         f'路径基准 {card.get("path_base", "auto")} · 需求 {", ".join(card.get("requirements", []))}',
@@ -1529,6 +1532,7 @@ def _task_show(args: argparse.Namespace) -> dict[str, Any]:
             "project": runtime.project_id,
             "task": task.to_dict(),
             "activeLease": lease.to_dict() if lease is not None else None,
+            "leaseState": runtime.authority.lease_state(task.task_id),
             "dbPath": str(runtime.paths.db_path),
         }
 
@@ -1536,7 +1540,9 @@ def _task_show(args: argparse.Namespace) -> dict[str, Any]:
 def _task_list(args: argparse.Namespace) -> dict[str, Any]:
     with runtime_session(args) as runtime:
         tasks = [task.to_dict() for task in runtime.flow.tasks()]
-        return {"ok": True, "project": runtime.project_id, "tasks": tasks}
+        status = runtime.authority.registration_status()
+        return {"ok": True, "project": runtime.project_id, "tasks": tasks,
+                "activeLeaseIds": status.active_lease_ids, "expiredLeaseIds": status.expired_lease_ids}
 
 
 def _task_events(args: argparse.Namespace) -> dict[str, Any]:

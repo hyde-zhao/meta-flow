@@ -28,8 +28,9 @@ from typing import Any
 
 import pytest
 import yaml
+from host_session import start_session
 
-from meta_flow import cli, install, roles, templates
+from meta_flow import cli, install, templates
 from meta_flow.global_store import bootstrap
 from meta_flow.host_adapter import (
     CURRENT_RULE_VERSION,
@@ -225,7 +226,7 @@ def _write_probe_fixture(path: Path, host: str = "claude-code") -> Path:
 
 
 def _fresh_session(workspace: Path, session_id: str) -> None:
-    anchor = roles.session_start(cwd=workspace, session_id=session_id)
+    anchor = start_session(cwd=workspace, session_id=session_id)
     assert anchor is not None, "session-start must write the real hashed anchor"
     assert anchor["session_id"] == session_id
 

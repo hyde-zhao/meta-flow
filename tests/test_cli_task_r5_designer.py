@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 import yaml
+from host_session import start_session
 from test_cli_r5_rework import (
     _anchor_file,
     _args,
@@ -356,7 +357,7 @@ def test_role_only_dispatch(tmp_path, monkeypatch, capsys, host, legacy_card):
     from test_cli_r5_rework import Workspace
     from test_widp import _create_accepted_dp, _env, _sp, _to_p3
 
-    from meta_flow import cli, req, roadmap, roles
+    from meta_flow import cli, req, roadmap
 
     root, contract = _env(tmp_path, monkeypatch, "R5", "1.5.0")
     _to_p3(root, contract, "R5", dp_factory=lambda r, c: _create_accepted_dp(r, c, "R5", [_sp()]))
@@ -394,7 +395,7 @@ def test_role_only_dispatch(tmp_path, monkeypatch, capsys, host, legacy_card):
         monkeypatch.chdir(root)
         sid = "fresh-" + role
         monkeypatch.setenv(host, sid)
-        roles.session_start(root, session_id=sid)
+        start_session(root, session_id=sid)
         assert run("task", "list")["tasks"] == []
         assert run("state", "info")["session"]["actorId"] == role
         assert run("view", "summary")["ok"]
