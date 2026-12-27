@@ -213,7 +213,7 @@ def test_cross_project_write_denied(env, monkeypatch):
     assert "project mismatch" in reason or "其他交付库" in reason
 
 
-def test_production_maintainer_cross_project_denied(env):
+def test_production_maintainer_cross_project_denied(env, monkeypatch):
     """N4：生产 maintainer 写其他项目 contract/交付库必须 deny（BUG-0032）。
 
     覆盖绝对路径、../、symlink、cd、嵌套 shell 与变量隐藏路径；同时验证
@@ -282,6 +282,19 @@ def test_production_maintainer_cross_project_denied(env):
         assert result is not None, command
         reason = result["hookSpecificOutput"]["permissionDecisionReason"]
         assert "跨项目" in reason or "无法安全解析" in reason, (command, reason)
+
+    # 路径变量在命令中重赋值后，不能用父进程的同名环境变量放行。
+    monkeypatch.setenv("T", str(env["contract"]))
+    for command in (
+        bash_cases[-1],
+        f'T={other_contract}; cat "$T/requirements/INDEX.md"',
+        f'export T={other_contract}; touch "${{T}}/requirements/INDEX.md"',
+    ):
+        result = guard.pretool_decision(_payload("Bash", maintainer_dir, command=command))
+        assert result and "无法安全解析" in result["hookSpecificOutput"]["permissionDecisionReason"]
+    assert guard.pretool_decision(_payload(
+        "Bash", maintainer_dir, command='printf x > "$T/requirements/INDEX.md"'
+    )) is None
 
     # 读侧：其他项目 contract 同样拒绝。
     denied("Read", other_contract_file)

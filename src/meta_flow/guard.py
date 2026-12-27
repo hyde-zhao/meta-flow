@@ -971,10 +971,26 @@ def _write_command_targets(
     return [], positionals
 
 
+def _reassigned_path(token: str, assigned: set[str]) -> bool:
+    """A shell assignment invalidates the inherited value for path checks."""
+    return bool(assigned) and any(
+        name in assigned for name in re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", token)
+    )
+
+
 def _split_segment_redirects(
-    segment: str, base: Path
+    segment: str, base: Path, assigned: set[str] | None = None
 ) -> tuple[list[Path], set[Path], list[str], bool]:
     tokens = _bash_tokens(segment)
+    if assigned is None:
+        assigned = set()
+    for word in tokens:
+        if word in {"export", "local", "declare", "readonly"}:
+            continue
+        match = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\+?=", word)
+        if not match:
+            break
+        assigned.add(match.group(1))
     reads: list[Path] = []
     writes: set[Path] = set()
     remaining: list[str] = []
@@ -995,7 +1011,7 @@ def _split_segment_redirects(
             }:
                 continue
             path, unresolved = _argument_path(target, base)
-            unsafe = unsafe or unresolved
+            unsafe = unsafe or unresolved or _reassigned_path(target, assigned)
             if path is None:
                 continue
             if token == "\x00in":
@@ -1176,12 +1192,13 @@ def _bash_extract(
     # BUG-0035：launcher 的 chdir 只作用于该 launcher 的一条命令；下一
     # 命令段恢复原 base（cd/pushd 的 base 变化则跨段保留）。
     pending_restore: tuple[Path, bool] | None = None
+    assigned: set[str] = set()
     for segment in _command_segments(spaced):
         if pending_restore is not None:
             base, strict_bare_reads = pending_restore
             pending_restore = None
         seg_reads, seg_writes, tokens, seg_unsafe = _split_segment_redirects(
-            segment, base
+            segment, base, assigned
         )
         reads.extend(seg_reads)
         writes.update(seg_writes)
@@ -1288,12 +1305,12 @@ def _bash_extract(
                 path, unresolved = _pathish_token(
                     token, base, include_bare=True
                 )
-                unsafe = unsafe or unresolved
+                unsafe = unsafe or unresolved or _reassigned_path(token, assigned)
                 if path is not None:
                     reads.append(path)
             for token in write_tokens:
                 path, unresolved = _argument_path(token, base)
-                unsafe = unsafe or unresolved
+                unsafe = unsafe or unresolved or _reassigned_path(token, assigned)
                 if path is not None:
                     writes.add(path)
             continue
@@ -1309,7 +1326,7 @@ def _bash_extract(
                     args = args[1:]
                 for arg in args:
                     path, unresolved = _argument_path(arg, base)
-                    unsafe = unsafe or unresolved
+                    unsafe = unsafe or unresolved or _reassigned_path(arg, assigned)
                     if path is not None:
                         reads.append(path)
                 continue
@@ -1331,7 +1348,7 @@ def _bash_extract(
                 path, unresolved = _pathish_token(
                     token, base, include_bare=strict_bare_reads
                 )
-                unsafe = unsafe or unresolved
+                unsafe = unsafe or unresolved or _reassigned_path(token, assigned)
                 if path is not None:
                     reads.append(path)
             continue
