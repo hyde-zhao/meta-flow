@@ -526,6 +526,7 @@ def test_unindexed_old_writer(legacy, tmp_path, old_first):
     directory = local_control.ROOT / sha256_hex(ws.project_id)
     cutover = directory / "cutover.json"
     original = cutover.read_bytes()
+    original_mode = cutover.stat().st_mode & 0o777
     cutover.unlink()
     old = tmp_path / "old-private"
     run("sess-worker", "state", "info", root=old)
@@ -538,6 +539,7 @@ def test_unindexed_old_writer(legacy, tmp_path, old_first):
     run("sess-manager", "state", "prepare-first", deny=True)
     # Restore the signed order too. An indexed prior home blocks the target.
     cutover.write_bytes(original)
+    cutover.chmod(original_mode)
     if not old_first:
         isolation = directory / "isolation.json"
         isolation.write_text(
