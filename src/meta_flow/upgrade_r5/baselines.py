@@ -117,7 +117,17 @@ def _settings_json(version: str, role: str) -> bytes:
     return settings_document(role, version)
 
 
-def before_agent_policy(role: str, host: str, kind: str, project_id: str, *, dialog: bool):
+def policy_baselines(role: str, host: str, kind: str, project_id: str):
+    """The tagged distribution predates the two local 1.5.0 policy revisions."""
+    args = role, host, kind, project_id
+    yield before_agent_policy(*args, dialog=False, released=True)
+    for dialog in (False, True):
+        yield before_agent_policy(*args, dialog=dialog)
+
+
+def before_agent_policy(
+    role: str, host: str, kind: str, project_id: str, *, dialog: bool, released: bool = False,
+):
     """Rebuild exact 1.5.0 inputs. Never infer a baseline from local edits."""
     from ..host_adapter.rules import ROLE_BODIES
 
@@ -133,6 +143,10 @@ def before_agent_policy(role: str, host: str, kind: str, project_id: str, *, dia
 
     def previous(item):
         content = item.content
+        if released and item.kind == "hooks":
+            content = historical_hooks_json(version)
+        if released and item.kind == "role_rule":
+            content = content.split(b"\n---\n\n", 1)[1]
         if item.kind == "settings":
             content = content.replace(b"|^Agent$|^Task$", b"")
         if not dialog and item.kind in {"entry_doc", "role_rule", "anchor"}:
@@ -145,7 +159,11 @@ def before_agent_policy(role: str, host: str, kind: str, project_id: str, *, dia
             )
         return replace(item, content=content)
 
-    files = [previous(item) for item in artifact.files if item.kind != "anchor"]
+    shared = {f".claude/skills/{name}/SKILL.md" for name, *_ in INSTALL_SKILLS}
+    files = [
+        previous(item) for item in artifact.files
+        if item.kind != "anchor" and (not released or item.kind != "skill" or item.path in shared)
+    ]
     digest = install_candidate_digest(version, role, host, kind, project_id, source, files)
     old = render_install_artifact(version, role, host, kind, project_id, candidate_digest=digest)
     files.extend(previous(item) for item in old.files if item.kind == "anchor")

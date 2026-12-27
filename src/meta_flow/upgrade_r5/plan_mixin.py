@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from . import documents, errors, legacy_baseline
-from .baselines import MIGRATION_ONLY_VERSIONS, before_agent_policy, historical_codex_baseline
+from .baselines import MIGRATION_ONLY_VERSIONS, historical_codex_baseline, policy_baselines
 from .digest import digest_bytes, object_digest
 from .errors import (
     UnsafePathError,
@@ -599,11 +599,9 @@ class PlanningMixin:
         if from_version == "1.5.0":
             # Use one coherent rendering selected by the installed receipt.
             # Leave user sections and third values to the normal merge logic.
-            for dialog in (False, True):
-                previous = before_agent_policy(
-                    dir_obs.role, dir_obs.host, dir_obs.project_kind, dir_obs.project_id,
-                    dialog=dialog,
-                )
+            for previous in policy_baselines(
+                dir_obs.role, dir_obs.host, dir_obs.project_kind, dir_obs.project_id,
+            ):
                 marker = ".meta-flow/install.yaml"
                 try:
                     installed = read_state(safe_join(dir_obs.root, marker))

@@ -726,7 +726,7 @@ def install_artifact_files(
     # Select a complete shipped baseline by receipt before considering user sections.
     marker = ".meta-flow/install.yaml"
     if artifact.rule_version != "1.5.0" and (base / marker).is_file():
-        from .upgrade_r5.baselines import before_agent_policy, historical_codex_baseline
+        from .upgrade_r5.baselines import historical_codex_baseline, policy_baselines
 
         receipt, _ = _target_path(base, marker)
         installed = receipt.read_bytes()
@@ -739,8 +739,7 @@ def install_artifact_files(
             elif installed == canonical.get(marker):
                 baseline = canonical
             else:
-                for dialog in (False, True):
-                    old = before_agent_policy(*args, dialog=dialog)
+                for old in policy_baselines(*args):
                     if installed == old.get(marker):
                         baseline = old
                         break
