@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import subprocess
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -18,6 +19,7 @@ from typing import Any
 
 from . import cli_r5
 from .artifact_store import ArtifactError
+from .authority.first_home import first_home
 from .runtime_r5 import (
     EXECUTION_ROLES,
     R5Runtime,
@@ -571,6 +573,9 @@ def _parse_files(
         getattr(args, "round_registration", None)
     )
     round_no = task.current_round
+    from .workspace import find_workspace_root
+
+    workspace = find_workspace_root(project_root) if runtime.binding.role == "designer" else None
     git_worktree = _git_is_worktree(project_root)
     for raw in getattr(args, "file", None) or ():
         text = str(raw)
@@ -600,6 +605,10 @@ def _parse_files(
                 rule="submit_file_relative",
                 alternative="使用规范的相对项目路径（不得为绝对路径或包含 ..）",
             ) from exc
+        # Manager cards can name the contract from the workspace root.
+        # Keep that spelling in the receipt, but resolve Git and content locally.
+        if workspace and project_root.parent == workspace and candidate.parts[:1] == (project_root.name,):
+            candidate = candidate.relative_to(project_root.name)
         resolved = (project_root / candidate).resolve()
         if not resolved.is_relative_to(project_root):
             raise R5RuntimeError(
@@ -620,7 +629,7 @@ def _parse_files(
                     alternative="先在项目目录内生成真实文件，再提交其路径",
                 )
             digest = "sha256:" + hashlib.sha256(resolved.read_bytes()).hexdigest()
-        tracked, git_ignored = _git_file_state(project_root, norm_path, git_worktree)
+        tracked, git_ignored = _git_file_state(project_root, candidate.as_posix(), git_worktree)
         if tracked:
             metadata: dict[str, Any] = {
                 "first_created_by_task": None,
@@ -704,6 +713,19 @@ def _require_current_lease(runtime: R5Runtime, task_id: str):
 # ---------------------------------------------------------------------------
 
 
+def _prepare_card_home(runtime: R5Runtime) -> None:
+    from .cli_state_r5 import _initialize_empty
+
+    if runtime.authority.registration_status().state == "active":
+        return
+    with runtime.authority.registry.writer_lock(), runtime.state_store.transaction() as db:
+        # A pending resume uses the existing first-import protocol.
+        kinds = [row[0] for row in db.execute("SELECT entity_kind FROM events ORDER BY seq LIMIT 3")]
+        if kinds == ["task_flow_meta", "task_flow_resume"]:
+            return
+        _initialize_empty(runtime)
+
+
 def _task_create(args: argparse.Namespace) -> dict[str, Any]:
     with runtime_session(args, required_roles=("manager",)) as runtime:
         allowed = tuple(args.allowed_path or ())
@@ -770,6 +792,7 @@ def _task_create(args: argparse.Namespace) -> dict[str, Any]:
             review_mode=review_mode,
             obligations=obligations,
         )
+        _prepare_card_home(runtime)
         stored = runtime.flow.register(task)
         return {
             "ok": True,
@@ -785,6 +808,9 @@ def _task_start(args: argparse.Namespace) -> dict[str, Any]:
         stage = args.stage or task.stage
         round_no = args.round if args.round is not None else task.current_round
         expected_rev = args.expected_rev if args.expected_rev is not None else task.rev
+        if (runtime.authority.registration_status().state == "uninitialized"
+                and (stage, round_no, expected_rev) == (task.stage, task.current_round, task.rev)):
+            first_home(runtime, None, claim=task)
         lease = runtime.lease_port.acquire(
             (runtime.project_id, args.task_id),
             stage=stage,
@@ -1439,6 +1465,27 @@ def _task_resume_open(args: argparse.Namespace) -> dict[str, Any]:
         }
 
 
+def dispatch_prompt(card: dict[str, Any]) -> str:
+    """Describe current responsibility without implying a lease or write grant."""
+    task_id = card["task_id"]
+    stage = next((s for s in card["stages"] if s["stage_id"] == card["stage"]), {})
+    lines = [
+        f'{task_id} {card["title"]}',
+        f'阶段 {card["stage"]} · {stage.get("status", card["result"])} · '
+        f'next_owner={card["owner_role"]} · {card["next_action"]}',
+        f'范围 {json.dumps(stage.get("allowed_paths", []), ensure_ascii=False)}',
+        f'验证命令 {json.dumps(stage.get("verify_commands", []), ensure_ascii=False)}',
+        f'复核范围 {json.dumps(stage.get("review_scope", []), ensure_ascii=False)}',
+        f'核对 mf r5 task show {task_id}',
+    ]
+    if card["open"] and not card["frozen"]:
+        lines.append(f"在对应角色的新会话运行 mf r5 task preflight {task_id}，"
+                     "核对资格与租约后再操作。提交后停写，复核须不同 owner。")
+    else:
+        lines.append("任务已关闭或冻结，停止派发。")
+    return "\n".join(lines)
+
+
 def _task_show(args: argparse.Namespace) -> dict[str, Any]:
     with runtime_session(args) as runtime:
         task = runtime.flow.task(runtime.project_id, args.task_id)
@@ -1492,7 +1539,14 @@ def _task_preflight(args: argparse.Namespace) -> dict[str, Any]:
             stage,
             actor=_actor(runtime),
         )
-        payload = execution_preflight(runtime.production, task, result, runtime.binding, runtime.now())
+        recoverable = False
+        if (runtime.authority.registration_status().state == "uninitialized"
+                and runtime.binding.role == task.owner_role and stage == task.stage
+                and result.actionable):
+            first_home(runtime, None, inspect=True, claim=task)
+            recoverable = True
+        payload = execution_preflight(runtime.production, task, result, runtime.binding, runtime.now(),
+                                      recoverable=recoverable)
         return {"ok": True, "project": runtime.project_id, "preflight": payload}
 
 

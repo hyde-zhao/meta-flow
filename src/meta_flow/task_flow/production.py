@@ -105,27 +105,33 @@ class ProductionTaskFlow:
     bindings: tuple[TrustedBinding, ...]
 
 
+def owns_current_lease(
+    runtime: ProductionTaskFlow, task: TaskState, binding: TrustedBinding, now: datetime,
+) -> bool:
+    lease = runtime.lease_port.current_lease(task.key())
+    return bool(
+        lease and lease.session_id == binding.session_id
+        and lease.owner == binding.actor_id and lease.host == binding.host
+        and runtime.lease_port.validate_current(
+            lease, task_key=task.key(), stage=task.stage, round=task.current_round, now=now,
+        ).valid
+    )
+
+
 def execution_preflight(
     runtime: ProductionTaskFlow, task: TaskState, result: PreflightResult,
-    binding: TrustedBinding, now: datetime,
+    binding: TrustedBinding, now: datetime, *, recoverable: bool = False,
 ) -> dict[str, Any]:
     """Structural readiness never substitutes for a current session-bound lease."""
     stage = result.stage
     assignment = to_authority_task(task)
-    lease = runtime.lease_port.current_lease(task.key())
     ready = bool(assignment.dispatchable and stage == task.stage)
     assigned = (assignment.executor_role == binding.role
                 and assignment.owner in (None, binding.actor_id))
     home = runtime.authority.verify_freshness()
-    authorized = bool(
-        ready and assigned and lease and lease.session_id == binding.session_id
-        and lease.owner == binding.actor_id and lease.host == binding.host
-        and runtime.lease_port.validate_current(
-            lease, task_key=task.key(), stage=stage, round=task.current_round, now=now,
-        ).valid
-    )
+    authorized = ready and assigned and owns_current_lease(runtime, task, binding, now)
     held = any(item.task_id == task.task_id for item in runtime.authority.active_leases())
-    actionable = bool(ready and assigned and result.actionable and home.state == "active"
+    actionable = bool(ready and assigned and result.actionable and (home.state == "active" or recoverable)
                       and (not held or authorized))
     payload = result.to_dict()
     payload.update(ready=ready, actionable=actionable, writeAuthorized=authorized)

@@ -54,7 +54,10 @@ class RecoveryMixin:
         initialized as new: it requires a registered MoveHome handoff or
         old-end isolation.
         """
-        self._check_home_operator(binding)
+        if binding.role == "manager":
+            self._check_binding(binding, require_role=False)
+        else:
+            self._check_home_operator(binding)
         if not empty_business:
             raise AuthorityDenied(
                 "existing business data cannot initialize as a new project",

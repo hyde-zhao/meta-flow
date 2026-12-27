@@ -1274,6 +1274,18 @@ mf roadmap close R3
 
 ### 4.9 维护者
 
+在绑定的项目目录运行维护命令。`mf dev clone`、`mf dev update`、`mf dev install`
+分别需要本项目有效的 `git clone`、`git pull`、`install` 外部动作授权。
+用户可在终端用下方授权命令指定对应动作。全局安装还需 `--yes`。
+授权按动作名精确匹配。对话确认仅在原宿主会话有效，不能跨会话复用。
+工具项目本地源码、模板、测试和项目内安装维护沿用原有范围。
+超出读取预算时，可对已授权文件使用 Read 的 offset 和 limit 分段读取。
+
+Manager 用 `mf task list` 查看本地旧卡和已登记的 R5 卡，同编号以 R5 为准。
+`mf task prompt <id>` 显示 R5 当前阶段和复核范围。派发前核对
+`mf r5 task show <id>`，由接手人在独立会话执行 `mf r5 task preflight <id>`。
+提示文本不授予租约或写权。
+
 ```bash
 mf dev status
 mf dev clone

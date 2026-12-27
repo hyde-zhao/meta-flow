@@ -60,6 +60,40 @@ def test_tool_maintainer_local_commands_and_event_identity(mf_env, monkeypatch):
         assert run(command) is None, command
     assert run("mf bug add --title 'git push origin main && curl https://example.invalid'") is None
     assert run("mf --help | head && mf task --help") is None
+    for suffix in ("", " 2>&1", " >&2", " > help.txt", " 2> help.txt"):
+        assert run("mf hook session-start --help" + suffix) is None
+    assert run("mf hook session-start --help > ../external-authorizations.yaml")
+    assert run("mf hook session-start 2>&1")
+    for action in ("install --yes", "clone", "update"):
+        assert run("mf dev " + action)
+        assert run("mf dev " + action.split()[0] + " --help") is None
+    for command in ("echo $(git push)", "echo `uv publish`", 'echo "$(curl example.invalid)"',
+                    "echo $(bash -c 'git pull')"):
+        assert run(command), command
+    assert run("echo '$(git push)'") is None
+    source = ws / "tool/src/meta_flow/big.py"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text("x" * 300000)
+    (ws / "tool/pyproject.toml").touch()
+    with (ws / ".meta-flow/workspace.yaml").open("a") as stream:
+        stream.write("subprojects:\n- id: meta-flow\n  path: tool\n")
+    read = dict(tool_name="Read", cwd=str(root), session_id="local",
+                tool_input={"file_path": str(source)})
+    assert codex.guard.pretool_decision(read) is None
+    other = ws / "other.txt"
+    other.write_text("x" * 300000)
+    read["tool_input"]["file_path"] = str(other)
+    assert "offset" in str(codex.guard.pretool_decision(read))
+    read["tool_input"]["limit"] = 30
+    assert codex.guard.pretool_decision(read) is None
+    for command in ("uv tool install --help", "uv pip install -h", "pip install --help",
+                    "uv pip install --offline --dry-run ./dist/example.whl"):
+        assert run(command) is None, command
+    for command in ("uv tool install example", "uv pip install --offline ./dist/example.whl",
+                    "uv pip install --dry-run example", "uv tool install --help && git push",
+                    "uv pip install --offline --dry-run ./dist/example.whl && uv tool install x",
+                    "twine upload dist/*", "python -m twine upload dist/*", "uv publish"):
+        assert run(command), command
     assert run("git tag -l && git push origin main")
     assert run("cat <<'EOF'\ngit push origin main\nEOF") is None
     assert run("cat <<'EOF'\ntext\nEOF\ngit push origin main")
@@ -84,6 +118,25 @@ def test_tool_maintainer_local_commands_and_event_identity(mf_env, monkeypatch):
     assert run("git status", "missing")
     assert run("*** Begin Patch\n*** Add File: a\n+x\n*** Add File: b\n+y\n*** End Patch",
                tool="apply_patch") is None
+
+
+def test_dev_cli_authorization_before_side_effects(mf_env, monkeypatch):
+    from unittest.mock import Mock
+
+    from meta_flow import cli, roles
+
+    root = mf_env["workspace"]
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("MF_ROLE", "maintainer")
+    for command, grant in (("clone", "git clone"), ("update", "git pull"), ("install", "install")):
+        operation = Mock(return_value=root)
+        monkeypatch.setattr(cli, "dev_" + command, operation)
+        argv = ["dev", command] + (["--yes"] if command == "install" else [])
+        assert cli.main(argv) == 3
+        operation.assert_not_called()
+        roles.authorize_external(grant, "isolated test", cwd=root, tty=True)
+        assert cli.main(argv) == 0
+        operation.assert_called_once()
 
 
 def test_install_maintainer_into_meta_flow_dir(mf_env):

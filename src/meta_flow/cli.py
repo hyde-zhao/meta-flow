@@ -1282,19 +1282,32 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return _print_doctor(doctor(root), args.json, warnings)
 
 
+def _require_dev_authorization(action: str) -> None:
+    root = roles.workspace_root_for(Path.cwd())
+    required = guard.DEV_EXTERNAL_ACTIONS[action]
+    if not guard._external_authorization_valid(root, required):
+        raise WorkspaceError(
+            f"mf dev {action} 需要用户授权，请在项目根的用户终端运行 "
+            f'mf maintainer authorize-external --action "{required}" --reason <原因>', 3
+        )
+
+
 def _cmd_dev_clone(args: argparse.Namespace) -> int:
+    _require_dev_authorization("clone")
     source = dev_clone(dest=args.dest, repo=args.repo)
     print(f"源码: {source}")
     return 0
 
 
 def _cmd_dev_update(args: argparse.Namespace) -> int:
+    _require_dev_authorization("update")
     source = dev_update(source=args.source)
     print(f"已更新: {source}")
     return 0
 
 
 def _cmd_dev_install(args: argparse.Namespace) -> int:
+    _require_dev_authorization("install")
     # MFP-0029：uv 在 pyproject 版本号不变时会复用缓存构建，静默安装旧代码。
     # 同版本源码迭代必须强制重建；完整修复（--reinstall 与安装后自检）见 MFP-0029。
     os.environ.setdefault("UV_NO_CACHE", "1")
@@ -1792,6 +1805,24 @@ def _print_exclusions(data: dict[str, Any]) -> None:
         print(superseded.explain(item))
 
 
+def _r5_cards(args: argparse.Namespace) -> list[dict[str, Any]]:
+    """Read only an existing R5 store, using the same binding as r5 task list."""
+    from . import cli_r5, cli_task_r5, runtime_r5
+
+    try:
+        paths = runtime_r5.resolve_paths(args.project_dir)
+    except runtime_r5.R5RuntimeError as exc:
+        if exc.code == "INPUT_GAP" and exc.rule == "project_identity_required":
+            return []
+        raise WorkspaceError(str(exc), 3) from exc
+    if not paths.db_path.is_file():
+        return []
+    try:
+        return cli_task_r5._task_list(args)["tasks"]
+    except cli_r5.DOMAIN_ERRORS as exc:
+        raise WorkspaceError(f"R5 任务读取失败，请用 mf r5 task list 核对绑定：{exc}", 3) from exc
+
+
 def _cmd_task_list(args: argparse.Namespace) -> int:
     role, _root, delivery = _worker_task_scope(args)
     items = list_tasks(
@@ -1812,6 +1843,18 @@ def _cmd_task_list(args: argparse.Namespace) -> int:
                 for item in items
                 if not item.get("roadmap") or str(item.get("roadmap")) == current
             ]
+    if role == "manager":
+        cards = _r5_cards(args)
+        ids = {card["task_id"] for card in cards}
+        items = [item for item in items if item.get("id") not in ids]
+        for card in cards:
+            status = "open" if card["open"] else "closed"
+            if args.status and args.status != status:
+                continue
+            if not args.all and not card["open"]:
+                continue
+            items.append(dict(id=card["task_id"], title=card["title"], status=status,
+                              kind="R5", next_owner=card["owner_role"], stage=card["stage"]))
     if args.json:
         _print_json(items)
         return 0
@@ -2218,7 +2261,14 @@ def _cmd_task_reject(args: argparse.Namespace) -> int:
 
 
 def _cmd_task_prompt(args: argparse.Namespace) -> int:
-    _worker_task_scope(args)
+    role, _, _ = _worker_task_scope(args)
+    if role == "manager":
+        for card in _r5_cards(args):
+            if card["task_id"] == args.task_id:
+                from .cli_task_r5 import dispatch_prompt
+
+                print(dispatch_prompt(card))
+                return 0
     _, data = load_task(args.project_dir, args.task_id)
     _ensure_worker_scope(args, data)
     print(prompt_text(args.project_dir, args.task_id), end="")

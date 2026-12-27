@@ -192,7 +192,8 @@ def show_skill(project: str | Path, name: str) -> dict[str, Any]:
             return {"name": name, "path": row["path"], "meta": meta, "body": body}
     matches = [item for item in _catalog(project, installed) if item["name"] == name]
     if not matches:
-        raise SkillError(f"技能不存在: {name}")
+        raise SkillError(f"技能不存在: {name}。请用 mf skill list 核对当前目录的角色技能索引，"
+                         "其他角色的技能请在对应绑定目录查询。")
     item = matches[0]
     text = Path(item["path"]).read_text(encoding="utf-8")
     meta, body = _split(text)

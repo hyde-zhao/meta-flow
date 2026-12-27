@@ -891,7 +891,8 @@ def load_session_from_anchor(
             break
     if data is None or anchor_base is None:
         return None
-    fields = parse_flat_yaml(_decode(data))
+    raw_anchor = _decode(data)
+    fields = parse_flat_yaml(raw_anchor)
     if not fields:
         return None
     expected_workspace = (
@@ -915,6 +916,9 @@ def load_session_from_anchor(
         ):
             return None
     anchor: dict[str, Any] = dict(fields)
+    # The flat parser strips quotes. Preserve a quoted delivery named "null".
+    if re.search(r"(?m)^delivery:[ \t]*(?:null|Null|NULL|~)[ \t]*$", raw_anchor):
+        anchor["delivery"] = None
     for key in ("active",):
         if key in fields:
             value = fields[key].strip().lower()

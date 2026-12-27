@@ -389,6 +389,8 @@ def test_guard_bash_path_policy_and_audit(env, monkeypatch):
     assert decision is not None
     assert "allowed_paths" in decision["hookSpecificOutput"]["permissionDecisionReason"]
     assert guard.pretool_decision(bash(f"cat {source}")) is None
+    assert guard.pretool_decision(bash(f"sed -n '1,3p' {source}")) is None
+    assert guard.pretool_decision(bash(f"sed -n '1,3p' {other}")) is not None
 
     # 无交付根绑定：workspace 根执行 shell 读契约被拒绝
     decision = guard.pretool_decision(bash(f"cat {other}", cwd=root))
@@ -911,6 +913,23 @@ def test_mf_install_help_allowed(env, monkeypatch):
     ):
         assert guard.pretool_decision(_bash_payload(command, sub)) is None, command
 
+
+
+def test_worker_local_queries(env, monkeypatch):
+    root, contract, sub = env
+    monkeypatch.setenv("MF_ROLE", "worker")
+    for cmd in ('echo "$CODEX_THREAD_ID"', "python3 --version", ".venv/bin/python -V",
+                "mf hook session-start --help", "mf hook session-start --help 2>&1"):
+        assert guard.pretool_decision(_bash_payload(cmd, sub)) is None, cmd
+    assert guard.pretool_decision(_bash_payload("sed -n '1,3p' src/private.py", sub))
+    monkeypatch.setenv("MF_ROLE", "manager")
+    card = contract / "roadmap/R5/phases/P4/tasks/T002/TASK.yaml"
+    assert guard.pretool_decision(_bash_payload(f"echo edit > {card}", root))
+    assert guard.pretool_decision(_payload("Edit", root, card))
+    assert guard.pretool_decision(_payload("Write", root, root / ".meta-flow/anchors/manager.json"))
+    assert guard.pretool_decision(_bash_payload("mf hook session-start --help 2>&1", root)) is None
+    assert guard.pretool_decision(_bash_payload("mf hook session-start --help > note.txt", root)) is None
+    assert guard.pretool_decision(_bash_payload("mf hook session-start 2>&1", root))
 
 
 def test_mf_help_with_redirect_denied(env, monkeypatch):
@@ -2357,3 +2376,41 @@ def test_legacy_foreign_project_dir_guard_still_fail_closed(env, monkeypatch):
         )
         is not None
     )
+
+
+def test_worker_role_skill_reads_without_task(env):
+    _, _, sub = env
+    (sub / "private.py").write_text("private")
+
+    def bash(command):
+        return guard.pretool_decision(
+            {"tool_name": "Bash", "cwd": str(sub), "tool_input": {"command": command}}
+        )
+
+    for directory in (".agents/skills", ".claude/skills"):
+        for skill in ("task-execution", "self-verification", "readonly-review"):
+            relative = f"{directory}/{skill}/SKILL.md"
+            path = sub / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.exists():
+                path.write_text("worker instructions")
+            assert bash(f"cat {relative}") is None
+            assert guard.pretool_decision(_payload("Read", sub, path)) is None
+            assert guard.pretool_decision(_payload("Edit", sub, path))
+            assert bash(f"echo changed > {relative}")
+        if directory == ".agents/skills":
+            assert bash(f"sha256sum {directory}/*/SKILL.md") is None
+        else:
+            # Claude also installs reviewer and project-specific skills.
+            assert (sub / directory / "reviewer/SKILL.md").is_file()
+            assert bash(f"sha256sum {directory}/*/SKILL.md")
+        other = sub / directory / "unknown/SKILL.md"
+        other.parent.mkdir()
+        other.write_text("other")
+        assert bash(f"cat {directory}/unknown/SKILL.md")
+        assert bash(f"sha256sum {directory}/*/SKILL.md")
+        assert bash(f"cat {relative} && cat ./private.py")
+        path.unlink()
+        path.symlink_to(other)
+        assert bash(f"cat {relative}")
+        assert guard.pretool_decision(_payload("Read", sub, path))

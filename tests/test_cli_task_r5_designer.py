@@ -30,6 +30,7 @@ def independent_signer(tmp_path, monkeypatch):
     key = tmp_path / "offline-user"
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)
     (control / "allowed_signers").write_text("mf-user " + key.with_suffix(".pub").read_text())
+    (control / "allowed_signers").chmod(0o600)
 
     def issue(path, purpose="cutover", *, foreign=False):
         private = key
@@ -45,6 +46,8 @@ def independent_signer(tmp_path, monkeypatch):
             check=True,
         )
         path.with_suffix(".json.sig").write_bytes(sig.stdout)
+        path.chmod(0o600)
+        path.with_suffix(".json.sig").chmod(0o600)
 
     return issue
 
@@ -62,7 +65,7 @@ def dispatch(ws, sid, actor, issue, monkeypatch, capsys):
     assert request["request"]["anchorSha256"] == sha256_hex(before)
     assert path.read_bytes() == before
     directory = local_control.ROOT / sha256_hex(ws.project_id)
-    directory.mkdir(exist_ok=True)
+    directory.mkdir(mode=0o700, exist_ok=True)
     order = directory / ("session-" + sha256_hex(sid) + ".json")
     if actor:
         now = datetime.now(UTC)
@@ -112,7 +115,7 @@ def test_protected_dispatch(tmp_path, monkeypatch, capsys):
     assert _ok(capsys, _args(ws, ws.store_root, "worker", "r5", "task", "list"))["tasks"] == []
     _fail(capsys, [*cmd, "--owner", "named"], rule="anchor_actor")
     folder = local_control.ROOT / sha256_hex(ws.project_id)
-    folder.mkdir(parents=True)
+    folder.mkdir(mode=0o700, parents=True)
     order = folder / ("session-" + sha256_hex(sid) + ".json")
     assignment = {
         **raw,
@@ -292,6 +295,7 @@ def test_designer_chain(tmp_path, monkeypatch, capsys, anonymous):
         worker("submit", "W", "--evidence", ev, deny=True)
         assert manager("show", "W")["task"] == before
         signature.write_bytes(saved)
+        signature.chmod(0o600)
         worker("heartbeat", "W")
         worker("submit", "W", "--evidence", ev)
     task("start", "D", sid="sess-worker", owner="worker-1", deny=True)
@@ -347,7 +351,8 @@ def test_designer_chain(tmp_path, monkeypatch, capsys, anonymous):
 
 
 @pytest.mark.parametrize("host", ["CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"])
-def test_role_only_dispatch(tmp_path, monkeypatch, capsys, host):
+@pytest.mark.parametrize("legacy_card", [False, True])
+def test_role_only_dispatch(tmp_path, monkeypatch, capsys, host, legacy_card):
     from test_cli_r5_rework import Workspace
     from test_widp import _create_accepted_dp, _env, _sp, _to_p3
 
@@ -367,7 +372,6 @@ def test_role_only_dispatch(tmp_path, monkeypatch, capsys, host):
     })
     ws.worker_anchor("sess-worker")
     ws.use(monkeypatch, "sess-worker")
-    _ok(capsys, _args(ws, ws.store_root, "worker", "r5", "state", "init"))
     evidence = _stage_evidence(capsys, ws, ws.store_root)
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
     roots = {"manager": ws.contract, "worker": ws.project,
@@ -405,11 +409,112 @@ def test_role_only_dispatch(tmp_path, monkeypatch, capsys, host):
 
     monkeypatch.chdir(ws.contract)
     monkeypatch.setenv(host, "fresh-manager")
+    if legacy_card:
+        # Reproduce the 1.5.1 registration path, with real persistence and receipts.
+        monkeypatch.setattr("meta_flow.cli_task_r5._prepare_card_home", lambda runtime: None)
     run("task", "create", "--task-id", "D", "--title", "design", "--owner-role",
         "designer", "--allowed-path", "docs/**")
     assert run("task", "preflight", "D")["preflight"]["ready"]
+    if not legacy_card:
+        monkeypatch.setattr("meta_flow.runtime_r5.default_store_root", lambda: ws.store_root)
+        cards = _ok(capsys, ["task", "list", "--json"])
+        assert any(c["id"] == "D" and c["kind"] == "R5" for c in cards)
+        assert cli.main(["task", "prompt", "D"]) == 0
+        prompt = capsys.readouterr().out
+        assert "next_owner=designer" in prompt and "preflight D" in prompt
+    if legacy_card:
+        assert run("state", "inspect-first")["candidate"]["source"]["taskId"] == "D"
+        monkeypatch.chdir(roots["worker"])
+        monkeypatch.setenv(host, "fresh-worker")
+        for command in (["state", "init"], ["task", "start", "D"]):
+            _fail(capsys, ["r5", *command, "--store-root", str(ws.store_root), "--json"])
+        assert run("state", "info")["authority"]["state"] == "uninitialized"
     monkeypatch.chdir(roots["designer"])
     monkeypatch.setenv(host, "fresh-designer")
-    assert run("task", "preflight", "D")["preflight"]["actionable"]
+    preflight = run("task", "preflight", "D")["preflight"]
+    assert preflight["actionable"] and not preflight["writeAuthorized"]
+    assert run("state", "info")["authority"]["state"] == ("uninitialized" if legacy_card else "active")
     run("task", "start", "D")
-    run("task", "submit", "D", "--evidence", evidence)
+    assert run("task", "preflight", "D")["preflight"]["writeAuthorized"]
+    document = roots["designer"] / "docs/design.md"
+    document.parent.mkdir(exist_ok=True)
+    document.write_text("Design")
+    submitted = run("task", "submit", "D", "--evidence", evidence,
+                    "--file", "docs/design.md:added", "--round-registration", "docs/design.md")
+    assert submitted["task"]["stage"] == "S2"
+
+
+def test_contract_design_lease(tmp_path, monkeypatch, capsys):
+    from meta_flow.guard import pretool_decision
+
+    ws = _make_workspace(tmp_path, "design-write")
+    store = ws.home / ".meta-flow"
+    ws.use(monkeypatch, "sess-worker")
+    evidence = _stage_evidence(capsys, ws, store)
+    ws.use(monkeypatch, "sess-manager")
+    file = "contract/roadmap/R5/phases/P4/design/plan.md"
+    _ok(capsys, _args(ws, store, "manager", "r5", "task", "create", "--task-id", "D",
+                      "--title", "design", "--owner-role", "designer", "--allowed-path", file))
+    _write_yaml(ws.contract / ".meta-flow/install.yaml", {
+        "role": "designer", "project_id": ws.project_id, "project_kind": "production",
+        "install_scope": "contract", "workspace_root": str(ws.root), "contract_dir": str(ws.contract),
+    })
+    sid = "design-contract"
+    _write_anchor(ws.root, role="designer", root_path=ws.contract, contract=ws.contract,
+                  project_id=ws.project_id, sid=sid, actor="designer", install_scope="contract")
+    ws.use(monkeypatch, sid)
+    monkeypatch.chdir(ws.contract)
+
+    def run(action, *args):
+        return _ok(capsys, ["r5", "task", action, "D", *args, "--json"])
+
+    def check(target, tool):
+        data = {"command": f"echo test > {target}"} if tool == "Bash" else {"file_path": str(target)}
+        return pretool_decision({"tool_name": tool, "tool_input": data,
+                                 "cwd": str(ws.contract), "session_id": sid})
+
+    path = ws.root / file
+    assert check(path, "Write")
+    run("start")
+    for tool in ("Write", "Bash"):
+        assert check(path, tool) is None
+        assert check(path.with_name("other.md"), tool)
+    path.parent.mkdir(parents=True)
+    path.write_text("design")
+    submitted = run("submit", "--evidence", evidence, "--file", file + ":added",
+                    "--round-registration", file)
+    assert submitted["task"]["stage"] == "S2"
+    assert check(path, "Write")
+
+
+def test_worker_hook_follows_r5_lease(tmp_path, monkeypatch, capsys):
+    from meta_flow.guard import pretool_decision
+
+    ws = _make_workspace(tmp_path, "worker-write")
+    store = ws.home / ".meta-flow"
+    _write_yaml(ws.project / "delivery.yaml", {"id": "demo"})
+    ws.use(monkeypatch, "sess-worker")
+    evidence = _stage_evidence(capsys, ws, store)
+    ws.use(monkeypatch, "sess-manager")
+    _ok(capsys, _args(ws, store, "manager", "r5", "task", "create", "--task-id", "W",
+                      "--title", "worker", "--allowed-path", "src/**"))
+    ws.use(monkeypatch, "sess-worker")
+    monkeypatch.chdir(ws.project)
+
+    def check(tool, name="src/example.py", sid="sess-worker"):
+        data = {"file_path": str(ws.project / name)}
+        if tool == "Bash":
+            data = {"command": f"echo test > {name}"}
+        return pretool_decision({"tool_name": tool, "tool_input": data,
+                                 "cwd": str(ws.project), "session_id": sid})
+
+    assert check("Edit")
+    _ok(capsys, ["r5", "task", "start", "W", "--json"])
+    ws.worker_anchor("another")
+    for tool in ("Read", "Edit", "Bash"):
+        assert check(tool) is None
+        assert check(tool, "other/example.py")
+        assert check(tool, sid="another")
+    _ok(capsys, ["r5", "task", "submit", "W", "--evidence", evidence, "--json"])
+    assert check("Edit")
+    assert check("Bash")

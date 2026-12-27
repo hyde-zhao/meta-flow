@@ -315,14 +315,26 @@ def _verify_evidence(candidate, runtime, now):
     return digest
 
 
-def first_home(runtime, proof: str | None, *, inspect: bool = False) -> dict[str, Any]:
-    """Prepare a short-lived Manager approval, or consume it once under both locks."""
+def first_home(runtime, proof: str | None, *, inspect: bool = False, claim=None) -> dict[str, Any]:
+    """Verify or activate a direct first claim, or process Manager resume approval."""
     from ..task_flow.first_import import source_manifest
 
     service, binding = runtime.authority, runtime.binding
     registry = service.registry
     service._check_binding(binding, require_role=False)
-    _require(binding.role == "manager", "manager_session_required")
+    if claim is None:
+        _require(binding.role == "manager", "manager_session_required")
+    else:
+        from ..task_flow.authority_adapter import to_authority_task
+
+        service._check_binding(binding)
+        assignment = to_authority_task(claim)
+        _require(
+            proof is None and assignment.dispatchable
+            and assignment.executor_role == binding.role
+            and assignment.owner in (None, binding.actor_id),
+            "first_card_assignee",
+        )
     principal = {
         "actor": binding.actor_id,
         "session": binding.session_id,
@@ -335,6 +347,9 @@ def first_home(runtime, proof: str | None, *, inspect: bool = False) -> dict[str
         with registry.transaction() as conn:
             meta = registry.meta(conn)
             now = service._now()
+            if meta["state"] == "active" and claim is not None:
+                registry.require_fresh(conn)
+                return {"active": True}
             if meta["state"] == "active":
                 _require(bool(proof) and "first_receipt" in meta, "no_existing_authority")
                 result = json.loads(meta["first_receipt"])
@@ -364,6 +379,12 @@ def first_home(runtime, proof: str | None, *, inspect: bool = False) -> dict[str
                     "signed_registry_predates_import",
                 )
                 candidate["originalMarkerSha256"] = sha256_hex(registry.marker_path.read_bytes())
+                if claim is not None:
+                    _require(
+                        source["seq"] == 2 and "first_plan" not in meta
+                        and source["taskDigest"] == digest_mapping(claim.to_dict()),
+                        "original_direct_card",
+                    )
                 if inspect:
                     return {"candidate": candidate}
             else:
@@ -374,45 +395,53 @@ def first_home(runtime, proof: str | None, *, inspect: bool = False) -> dict[str
                         == candidate["originalMarkerSha256"],
                         "same_original_marker",
                     )
-            context = {**candidate, "audit": _verify_evidence(candidate, runtime, now)}
-            if proof is None:
+            if claim is not None:
                 check_local_home(runtime.paths, registry, reserve=True)
-                if not plan or datetime.fromisoformat(plan["expires"]) <= now:
-                    plan = {
-                        **context,
-                        "issued": iso(now),
-                        "expires": iso(now + timedelta(minutes=10)),
-                        "nonce": secrets.token_hex(24),
-                        "marker": registry.marker_file_digest(),
+                audit = "local-first-card"
+                approval = digest_mapping(candidate)
+            else:
+                _require("resumeKey" in source, "direct_card_activates_on_start")
+                context = {**candidate, "audit": _verify_evidence(candidate, runtime, now)}
+                if proof is None:
+                    check_local_home(runtime.paths, registry, reserve=True)
+                    if not plan or datetime.fromisoformat(plan["expires"]) <= now:
+                        plan = {
+                            **context,
+                            "issued": iso(now),
+                            "expires": iso(now + timedelta(minutes=10)),
+                            "nonce": secrets.token_hex(24),
+                            "marker": registry.marker_file_digest(),
+                        }
+                        registry.set_meta(conn, "first_plan", canonical_json(plan))
+                    _require(all(plan[k] == v for k, v in context.items()), "pending_manager_session")
+                    return {
+                        **source,
+                        "audit": context["audit"],
+                        "expires": plan["expires"],
+                        "proof": registry.sign(canonical_json(plan).encode()),
                     }
-                    registry.set_meta(conn, "first_plan", canonical_json(plan))
-                _require(all(plan[k] == v for k, v in context.items()), "pending_manager_session")
-                return {
-                    **source,
-                    "audit": context["audit"],
-                    "expires": plan["expires"],
-                    "proof": registry.sign(canonical_json(plan).encode()),
-                }
 
-            _require(
-                bool(plan)
-                and proof.isascii()
-                and all(plan[k] == v for k, v in context.items())
-                and registry.verify_signature(canonical_json(plan).encode(), proof)
-                and datetime.fromisoformat(plan["issued"])
-                <= now
-                < datetime.fromisoformat(plan["expires"]),
-                "current_manager_approval",
-            )
-            check_local_home(runtime.paths, registry, required=True)
+                _require(
+                    bool(plan)
+                    and proof.isascii()
+                    and all(plan[k] == v for k, v in context.items())
+                    and registry.verify_signature(canonical_json(plan).encode(), proof)
+                    and datetime.fromisoformat(plan["issued"])
+                    <= now
+                    < datetime.fromisoformat(plan["expires"]),
+                    "current_manager_approval",
+                )
+                check_local_home(runtime.paths, registry, required=True)
+                audit = context["audit"]
+                approval = sha256_hex(proof)
             old_marker = registry.marker_digest_for_conn(conn)
-            _require(old_marker == plan["marker"], "unchanged_registration")
+            _require(claim is not None or old_marker == plan["marker"], "unchanged_registration")
             observed = registry.marker_file_digest()
             result = {
                 **source,
                 "principal": principal,
-                "audit": context["audit"],
-                "approval": sha256_hex(proof),
+                "audit": audit,
+                "approval": approval,
                 "homeGeneration": 1,
                 "fence": 1,
                 "activatedAt": iso(now),

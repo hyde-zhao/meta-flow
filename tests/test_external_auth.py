@@ -169,6 +169,9 @@ def test_external_authorization_dialog_source(env, monkeypatch):
     assert entry["source"] == "dialog"
     assert entry["user_response"] == "确认执行"
     assert entry["session_id"] == "s-dialog"
+    assert guard._external_authorization_valid(env["root"], "network", session_id="s-dialog")
+    assert not guard._external_authorization_valid(env["root"], "network", session_id="other")
+    assert not guard._external_authorization_valid(env["root"], "net", session_id="s-dialog")
     # 无用户响应不得记录（AI 不得静默自授权）
     with pytest.raises(roles.RoleError, match="user-response|确认"):
         roles.authorize_external(

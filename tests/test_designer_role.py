@@ -7,7 +7,7 @@ import json
 import pytest
 import yaml
 
-from meta_flow import __version__, guard, roles, state, templates
+from meta_flow import guard, roles, state, templates
 from meta_flow.cli import main
 from meta_flow.global_store import bootstrap
 from meta_flow.install import install_designer, install_root
@@ -100,7 +100,7 @@ def test_designer_install_and_doctor(env):
     assert "meta-flow:designer:start" not in claude_text
     assert claude_text.count("<!-- mf:managed:start id=body -->") == 1
     assert claude_text.count("<!-- mf:managed:end id=body -->") == 1
-    assert f"<!-- rule-version: {__version__} -->" in claude_text
+    assert f"<!-- rule-version: {CURRENT_RULE_VERSION} -->" in claude_text
     assert (
         "<!-- managed-boundary: 受管区由 mf 生成和升级；区外用户与 reviewer 定制保留；"
         "绑定只能收紧，不得放宽授权。 -->"
@@ -109,7 +109,7 @@ def test_designer_install_and_doctor(env):
         "<!-- permissions: 无额外授权；权限只来自角色边界与任务授权，绑定只能收紧。 -->"
     ) in claude_text
     assert (
-        f"<!-- rule-manifest: source=SPEC-R5-HOST; version={__version__}; "
+        f"<!-- rule-manifest: source=SPEC-R5-HOST; version={CURRENT_RULE_VERSION}; "
         "ids=G,D1,D2,D3,D4; body_digest="
     ) in claude_text
     assert (
@@ -119,7 +119,7 @@ def test_designer_install_and_doctor(env):
     assert "> Meta Flow · designer" in claude_text
     assert (
         f"<!-- mf:managed:start role=designer host=claude-code "
-        f"rule_version={__version__} -->"
+        f"rule_version={CURRENT_RULE_VERSION} -->"
     ) in claude_text
     assert claude_text.count("<!-- mf:managed:end -->") == 1
     assert "<!-- mf:user:start id=custom -->" in claude_text
@@ -148,8 +148,8 @@ def test_designer_install_and_doctor(env):
     assert manifest["role"] == "designer"
     assert manifest["host"] == "claude-code"
     assert manifest["install_scope"] == "contract"
-    assert manifest["version"] == __version__
-    assert manifest["rule_version"] == __version__ == CURRENT_RULE_VERSION
+    assert manifest["version"] == CURRENT_RULE_VERSION
+    assert manifest["rule_version"] == CURRENT_RULE_VERSION
     assert manifest["rule_source_digest"] in claude_text
     assert f"body_digest={manifest['rule_source_digest']} -->" in claude_text
     assert detect_role(contract)[0] == "designer"
@@ -168,10 +168,10 @@ def test_designer_install_and_doctor(env):
     assert validation.status == "ok"
     assert validation.rules_complete is True
     assert validation.rule_ids == ("G", "D1", "D2", "D3", "D4")
-    assert validation.version_header == f"<!-- rule-version: {__version__} -->"
+    assert validation.version_header == f"<!-- rule-version: {CURRENT_RULE_VERSION} -->"
     assert validation.managed_boundary["start_marker"] == (
         f"<!-- mf:managed:start role=designer host=claude-code "
-        f"rule_version={__version__} -->"
+        f"rule_version={CURRENT_RULE_VERSION} -->"
     )
     assert validation.findings == ()
 

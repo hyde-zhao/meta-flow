@@ -526,8 +526,7 @@ def test_state(
     ws = _make_workspace(tmp_path, "proj-n2")
     store_root = ws.store_root
 
-    # Home must be explicitly activated; task writes before activation cannot
-    # obtain a lease and cannot be initialized over existing business rows.
+    # Manager creates the first card without an operator bootstrap step.
     ws_early = _make_workspace(tmp_path, "proj-n2-early", name="ws-early")
     ws_early.use(monkeypatch, "sess-manager")
     _ok(
@@ -548,30 +547,12 @@ def test_state(
         ),
     )
     ws_early.use(monkeypatch, "sess-worker")
-    _, payload = _fail(
-        capsys,
-        _args(
-            ws_early,
-            ws_early.store_root,
-            "worker",
-            "r5",
-            "task",
-            "start",
-            "T-EARLY",
-            "--owner",
-            "worker-1",
-        ),
-        code=3,
-        error_code="DENIED",
-    )
-    assert payload["error"]["details"].get("authority_code") == "HOME_NOT_ACTIVE"
-    _fail(
-        capsys,
-        _args(ws_early, ws_early.store_root, "worker", "r5", "state", "init", owner="worker-1"),
-        code=4,
-        error_code="CONFLICT",
-        rule="empty_business_required",
-    )
+    def early(*command):
+        return _args(ws_early, ws_early.store_root, "worker", "r5", *command, owner="worker-1")
+
+    assert _ok(capsys, early("state", "info"))["authority"]["state"] == "active"
+    assert _ok(capsys, early("task", "start", "T-EARLY"))["lease"]["owner"] == "worker-1"
+    assert not _ok(capsys, early("state", "init"))["initialized"]
 
     # Positive: explicit init is idempotent and creates the private DB path.
     ws.use(monkeypatch, "sess-worker")

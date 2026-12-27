@@ -958,6 +958,7 @@ def test_scope(
             "project_kind": info["project_kind"],
             "source": "session-start",
             "session_id": legacy_sid,
+            "delivery": "null",
             "updated_at": datetime.now(UTC).isoformat(),
             "active": True,
         },
@@ -981,6 +982,7 @@ def test_scope(
     )
     assert session_with_workspace is not None
     assert session_with_workspace["id"] == legacy_sid
+    assert session_with_workspace["anchor"]["delivery"] is None
     snapshot = read_install_snapshot(
         worker,
         role="worker",

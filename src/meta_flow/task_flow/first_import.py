@@ -1,4 +1,4 @@
-"""Recognize the original two TaskFlow commits without rewriting business data."""
+"""Recognize the original TaskFlow commits without rewriting business data."""
 
 from __future__ import annotations
 
@@ -49,10 +49,13 @@ def source_manifest(db: sqlite3.Connection, project: str, registered_at: str) ->
     ):
         _require(db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is None, "no_prior_rights")
     events = [dict(row) for row in db.execute("SELECT * FROM events ORDER BY seq LIMIT 4")]
+    direct = [e["entity_kind"] for e in events] == ["task_flow_meta", "task_flow_task"]
     _require(
-        len(events) == 3
-        and {e["entity_kind"] for e in events}
-        == {"task_flow_meta", "task_flow_resume", "task_flow_task"},
+        direct or (
+            len(events) == 3
+            and {e["entity_kind"] for e in events}
+            == {"task_flow_meta", "task_flow_resume", "task_flow_task"}
+        ),
         "original_event_set",
     )
     _require(
@@ -61,7 +64,7 @@ def source_manifest(db: sqlite3.Connection, project: str, registered_at: str) ->
     )
     _require(
         all(
-            db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 3
+            db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == len(events)
             for table in ("entities", "entity_history")
         ),
         "original_entity_set",
@@ -79,6 +82,7 @@ def source_manifest(db: sqlite3.Connection, project: str, registered_at: str) ->
             and event["after_rev"] == 1
             and event["rule_version"] == "task-flow/1"
             and event["subject"]
+            and (not direct or event["subject"] == "task-flow")
             and request.startswith("task-flow-persist-")
             and event["event_id"] == f"{request}:{len(batch)}",
             "original_create",
@@ -100,7 +104,7 @@ def source_manifest(db: sqlite3.Connection, project: str, registered_at: str) ->
         rows[kind] = (ident, payload["data"])
         batch.append(payload)
     receipts = [dict(row) for row in db.execute("SELECT * FROM idempotency ORDER BY request_id")]
-    _require(len(receipts) == len(changes) == 2, "original_request_count")
+    _require(len(receipts) == len(changes) == len(events) - 1, "original_request_count")
     for row in receipts:
         request = row["request_id"]
         receipt = json.loads(row["receipt"])
@@ -120,23 +124,26 @@ def source_manifest(db: sqlite3.Connection, project: str, registered_at: str) ->
         rows["task_flow_meta"] == ("meta", {"failure_counter": 0, "op_counter": 0, "seq": 0}),
         "no_prior_operations",
     )
-    key, data = rows["task_flow_resume"]
-    resume = decode_model(ResumeReceipt, data)
-    _require(
-        resume.source_project == project
-        and resume.work_id
-        and resume.revision
-        and key == resume.dedupe_key == f"{project}:{resume.work_id}:{resume.revision}"
-        and resume.output_digest == _digest_resume(resume)
-        and resume.open
-        and resume.action == "resumed_open"
-        and not resume.in_flight
-        and not resume.blocking_reasons
-        and not resume.pending_exception
-        and resume.lease is None
-        and resume.execution_right is None,
-        "verified_open_resume",
-    )
+    resume_fields = {}
+    if not direct:
+        key, data = rows["task_flow_resume"]
+        resume = decode_model(ResumeReceipt, data)
+        _require(
+            resume.source_project == project
+            and resume.work_id
+            and resume.revision
+            and key == resume.dedupe_key == f"{project}:{resume.work_id}:{resume.revision}"
+            and resume.output_digest == _digest_resume(resume)
+            and resume.open
+            and resume.action == "resumed_open"
+            and not resume.in_flight
+            and not resume.blocking_reasons
+            and not resume.pending_exception
+            and resume.lease is None
+            and resume.execution_right is None,
+            "verified_open_resume",
+        )
+        resume_fields = {"resumeKey": key, "resumeDigest": digest_mapping(resume.to_dict())}
     ident, data = rows["task_flow_task"]
     task = decode_model(TaskState, data)
     stage = task.stage_state()
@@ -162,11 +169,10 @@ def source_manifest(db: sqlite3.Connection, project: str, registered_at: str) ->
     return {
         "project": project,
         "generation": 1,
-        "seq": 3,
+        "seq": len(events),
         "taskId": task.task_id,
         "taskDigest": digest_mapping(task.to_dict()),
-        "resumeDigest": digest_mapping(resume.to_dict()),
+        **resume_fields,
         "importedAt": events[0]["created_at"],
-        "resumeKey": key,
         "sourceDigest": digest_mapping({"meta": meta, "events": events, "receipts": receipts}),
     }
