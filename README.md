@@ -42,7 +42,7 @@ mf release freeze/check/list/show
 mf release preflight [--reset]           # 发布/升级固定清单与失败记录恢复（1.3.2）
 mf context show/expand/log/policy        # expand 支持 --start/--end/--max-bytes 分段
 mf archive list/show/authorize/revoke/export  # 默认 deny，需用户 TTY grant
-mf maintainer authorize-external --action '<动作>' --reason '<原因>'
+mf maintainer authorize-external --source dialog  # 仅由助手在用户同意后记录会话授权
 mf status / mf log / mf doctor [docs|process]
 mf uninstall claude
 mf dev clone/update/install/status
@@ -619,8 +619,8 @@ mf archive authorize --role manager --roadmap R0 --scope "phases/P4/tasks/T048/*
 mf archive show R0 --reason human_audit --grant ARC-xxxx
 mf archive export --grant ARC-xxxx --to roadmap/R1/inputs/archive-r0
 
-# maintainer 外部动作仍需用户 TTY 短时授权（--ttl-minutes 1..120，默认 10）
-mf maintainer authorize-external --action "git push" --reason "发布前推送" --ttl-minutes 120
+# 外部动作由助手用 AskUserQuestion 或宿主等价工具询问，用户明确同意后由助手记录并执行。
+# 用户无需操作终端。授权限原会话，默认有效期 10 分钟，未答或拒绝时停止。
 
 # 文档/过程检查与证据索引
 mf doctor docs / mf doctor process

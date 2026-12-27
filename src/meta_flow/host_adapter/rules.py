@@ -69,7 +69,8 @@ ROLE_RULE_TEXTS: dict[str, tuple[tuple[str, str], ...]] = {
         (
             "M4",
             "交付目标、差距、证据、待决和下一负责人。D2 留据，D0/D1 集中交用户，"
-            "发布与关闭各自取授权。",
+            "发布与关闭各自取授权。外部动作先用 AskUserQuestion 或宿主等价工具询问，"
+            "同意后由助手记录 dialog 授权再执行，拒绝或未答即停。",
         ),
     ),
     "designer": (
@@ -131,7 +132,8 @@ ROLE_RULE_TEXTS: dict[str, tuple[tuple[str, str], ...]] = {
         (
             "MT3",
             "保护定制和 reviewer，冲突按目录暂停。推送、发布、部署各核项目、目标、候选"
-            "和用户明确授权，缺项拒绝，部分成功先核回执。",
+            "和用户明确授权，缺项拒绝，部分成功先核回执。"
+            "用 AskUserQuestion 或宿主等价工具询问，同意后由助手记录 dialog 授权再执行，拒绝或未答即停。",
         ),
         (
             "MT4",

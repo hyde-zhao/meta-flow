@@ -1033,7 +1033,7 @@ def test_release_preflight_passes_and_gates_release_check(env, tmp_path):
 
 
 def test_release_preflight_role_mismatch_denied(env, tmp_path, monkeypatch, capsys):
-    """N1：manager/worker 锚点执行 preflight 拒绝并给出 mf role --as maintainer。"""
+    """N1：角色不匹配时交给已绑定的 Maintainer 会话。"""
     root, _contract, delivery = _frozen_for_preflight(env, tmp_path)
     _authorize_release(root)
     result = verify.release_preflight(
@@ -1042,7 +1042,7 @@ def test_release_preflight_role_mismatch_denied(env, tmp_path, monkeypatch, caps
     assert result["ok"] is False
     role_check = _preflight_check(result, "role")
     assert role_check["ok"] is False
-    assert "mf role --as maintainer" in role_check["fix"]
+    assert "已绑定的 Maintainer 会话" in role_check["fix"]
 
     for anchor_role, cwd in (("manager", root), ("worker", tmp_path)):
         monkeypatch.setenv("MF_ROLE", anchor_role)
@@ -1064,7 +1064,7 @@ def test_release_preflight_role_mismatch_denied(env, tmp_path, monkeypatch, caps
             == 1
         )
         captured = capsys.readouterr()
-        assert "mf role --as maintainer" in captured.out, captured
+        assert "已绑定的 Maintainer 会话" in captured.out, captured
 
 
 def test_release_preflight_missing_authorization_denied(env, tmp_path, capsys):
@@ -1365,7 +1365,7 @@ def test_release_preflight_fixes_only_failed_and_in_fixed_order(env, tmp_path):
         joined.index("mf upgrade --project-dir"),
         joined.index("mf doctor"),
         joined.index("mf skill validate"),
-        joined.index("mf role --as maintainer"),
+        joined.index("已绑定的 Maintainer 会话"),
         joined.index("authorize-external"),
     ]
     assert positions == sorted(positions), fixes
@@ -1432,7 +1432,7 @@ def test_release_preflight_cli_failure_prints_only_failed_fixes(
         == 1
     )
     out = capsys.readouterr().out
-    assert "mf role --as maintainer" in out
+    assert "已绑定的 Maintainer 会话" in out
     assert "authorize-external" in out
     assert "修正 skill front matter" not in out
 

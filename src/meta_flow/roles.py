@@ -385,6 +385,17 @@ def external_auth_path(start: Path) -> Path | None:
     return root / EXTERNAL_AUTH_REL if root is not None else None
 
 
+def external_dialog_hint(action: str) -> str:
+    """Instructions for the host agent. The CLI cannot display a host dialog."""
+    return (
+        "助手须用 AskUserQuestion（Codex 用等价的会话提问工具）说明项目、目标、"
+        f"动作 {action} 和影响，提供「同意执行」和「拒绝」选项。用户明确同意后，由助手执行 "
+        f'mf maintainer authorize-external --source dialog --action "{action}" '
+        '--reason "<实际原因>" --user-response "<用户同意原文>"，核对回执后重试原操作。'
+        "拒绝、未答或范围不明时停止，不得代答。"
+    )
+
+
 def authorize_external(
     action: str,
     reason: str,
@@ -402,7 +413,7 @@ def authorize_external(
 
     主路径：会话内 AskUserQuestion 显式确认后，由 CLI 记录
     ``source=dialog``、``user_response``、``session_id`` 并写 ledger；
-    用户 TTY ``mf maintainer authorize-external``（``source=tty``）为后备。
+    tty 参数仅供旧版 Python 接口兼容，CLI 使用 dialog。
     无确认/非授权角色 fail-closed；授权文件只能经本入口写入。
     """
     if not str(action or "").strip():
@@ -419,22 +430,24 @@ def authorize_external(
     response = str(user_response or "").strip()
     if origin == "dialog":
         # 会话内确认主路径：必须记录用户对 AskUserQuestion 的响应文本。
-        if not response:
+        if not response or response == "<用户同意原文>":
             raise RoleError(
-                "会话内确认（source=dialog）必须提供 --user-response（用户确认内容）；"
-                "AI 不得静默自授权",
+                "缺少 --user-response。" + external_dialog_hint(action),
                 3,
             )
+        # Do not infer approval from arbitrary text, including conditional answers.
+        if response.casefold().rstrip("。！.! ") not in {
+            "同意执行", "同意", "确认执行", "允许执行", "批准执行", "yes", "approve", "approved",
+        }:
+            raise RoleError("未收到明确的同意选项，停止操作，不写入授权", 3)
+        if not current_session_id(session_id):
+            raise RoleError("会话授权缺少宿主会话 ID，请核对当前会话绑定", 3)
     else:
         if tty is None:
             tty = is_tty(stream, out)
         if not tty:
             raise RoleError(
-                "source=tty 的外部动作授权只能由用户在终端执行（非 TTY 拒绝）；"
-                "AI 会话请先 AskUserQuestion 取得用户确认，再用 "
-                "mf maintainer authorize-external --source dialog --user-response '<确认>'；"
-                "或由用户在终端运行 mf maintainer authorize-external "
-                "--action '<动作>' --reason '<原因>'",
+                "非 TTY 无法使用 tty 授权。" + external_dialog_hint(action),
                 3,
             )
         response = response or "用户终端直接执行"

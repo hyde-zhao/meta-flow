@@ -1169,7 +1169,7 @@ def _cmd_maintainer_authorize_external(args: argparse.Namespace) -> int:
         getattr(args, "reason", "") or "",
         cwd=Path(getattr(args, "path", ".") or "."),
         ttl_minutes=int(getattr(args, "ttl_minutes", 10) or 10),
-        source=str(getattr(args, "source", "tty") or "tty"),
+        source=args.source,
         user_response=getattr(args, "user_response", None),
         session_id=getattr(args, "session_id", None),
     )
@@ -1287,8 +1287,7 @@ def _require_dev_authorization(action: str) -> None:
     required = guard.DEV_EXTERNAL_ACTIONS[action]
     if not guard._external_authorization_valid(root, required):
         raise WorkspaceError(
-            f"mf dev {action} 需要用户授权，请在项目根的用户终端运行 "
-            f'mf maintainer authorize-external --action "{required}" --reason <原因>', 3
+            f"mf dev {action} 需要用户授权。" + roles.external_dialog_hint(required), 3
         )
 
 
@@ -5899,7 +5898,7 @@ def build_parser() -> argparse.ArgumentParser:
     maintainer_sub = maintainer_p.add_subparsers(dest="action", required=True)
     maintainer_auth = maintainer_sub.add_parser(
         "authorize-external",
-        help="用户 TTY 短时授权 maintainer 执行外部/不可逆动作",
+        help="助手在 AskUserQuestion 获得用户同意后记录短时授权",
     )
     maintainer_auth.add_argument(
         "--action",
@@ -5916,9 +5915,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     maintainer_auth.add_argument(
         "--source",
-        choices=["dialog", "tty"],
-        default="tty",
-        help="确认来源：dialog=会话内 AskUserQuestion 确认后 CLI 记录；tty=用户终端后备",
+        choices=["dialog"],
+        default="dialog",
+        help="由助手记录 AskUserQuestion 或宿主等价提问工具的确认结果",
     )
     maintainer_auth.add_argument(
         "--user-response",

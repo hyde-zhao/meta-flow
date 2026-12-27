@@ -1955,7 +1955,7 @@ def _worker_hint(
         "合法通道: mf task show --packet / mf context show|expand；"
         "提交后不可编辑；review NEEDS_REWORK 会自动回流，用 mf task rework <id> 开始；"
         "范围外事项用 needs: acceptance|bug|mfp|chg 标注，manager 另开单，不阻塞返工；"
-        "角色切换请在用户终端 mf role --as <role> --reason <原因>；"
+        "跨角色事项交由对应角色的独立会话处理；"
         "本地 MFP 用 mf improve new --local 或写 .meta-flow/improvements/MFP-*.yaml]"
     )
 
@@ -1973,7 +1973,7 @@ def _deny_with_hint(
     elif role == "designer":
         reason = (
             f"{reason}；[role=designer；设计区写 architecture/specs/P2；"
-            "角色切换请在用户终端运行 mf role --as <role> --reason <原因>]"
+            "跨角色事项交由对应角色的独立会话处理]"
         )
     elif role:
         reason = f"{reason}；[role={role}]"
@@ -2917,7 +2917,7 @@ def _is_anchor_path(path: Path) -> bool:
 
 
 def _is_external_auth_path(path: Path) -> bool:
-    """外部动作授权文件只能由用户 TTY（mf maintainer authorize-external）写入。"""
+    """外部动作授权文件只能通过授权 CLI 写入。"""
     return path.name == "external-authorizations.yaml" and ".meta-flow" in path.parts
 
 
@@ -3609,6 +3609,39 @@ def _maintenance_shell(command: str) -> str:
     )
 
 
+def _offline_test_install(command: str, cwd: Path, root: Path) -> bool:
+    """One direct uv invocation with a literal wheel and an evidence-local venv."""
+    if not command.startswith("uv pip install ") or not re.fullmatch(r"""[\w./ '"-]+""", command):
+        return False
+    try:
+        args = shlex.split(command)
+        if len(args) != 7 or args[:3] != ["uv", "pip", "install"]:
+            return False
+        if args[3:5] != ["--offline", "--python"]:
+            return False
+        if any(arg.startswith("-") or ".." in Path(arg).parts for arg in args[5:]):
+            return False
+        evidence = root / "evidence"
+        python = cwd / args[5]
+        wheel = cwd / args[6]
+        env = python.parent.parent
+        if not (env.is_relative_to(evidence) and env != evidence and env.resolve() == env
+                and python == env / "bin/python" and python.parent.resolve() == python.parent
+                and python.is_file() and wheel.suffix == ".whl" and wheel.is_file()
+                and wheel.resolve() == wheel and wheel.is_relative_to(evidence)):
+            return False
+        cfg = env / "pyvenv.cfg"
+        if not cfg.is_file() or cfg.is_symlink():
+            return False
+        lines = cfg.read_text(encoding="utf-8").lower().splitlines()
+        return "include-system-site-packages = false" in lines and any(
+            site.is_dir() and site.resolve() == site
+            for site in env.glob("lib/python*/site-packages")
+        )
+    except (ValueError, OSError, RuntimeError):
+        return False
+
+
 def _local_maintenance_command(name: str, args: list[str]) -> bool:
     """Classify one direct command only. Later segments still need inspection."""
     if name == "git":
@@ -4296,7 +4329,7 @@ def _release_tag_push_check(
     if role not in {"manager", "maintainer"} or not allow_unobservable:
         return True, (
             f"release tag push 需要用户显式外部授权: {spec}；"
-            '请在用户终端运行 mf maintainer authorize-external --action "git push"'
+            + roles.external_dialog_hint("git push")
         )
     version = match.group(1)
     manifest_error = _release_tag_manifest_error(contract, version)
@@ -5526,9 +5559,12 @@ def _bash_decision(payload: dict[str, Any], cwd: Path, anchor: dict[str, Any] | 
     )
     if local_maintenance:
         command = _maintenance_shell(command)
-    external, external_wrapped = _external_action_info(
-        command, local_maintenance=local_maintenance,
-    )
+    if local_maintenance and role_root and _offline_test_install(command, cwd, role_root):
+        external, external_wrapped = None, False
+    else:
+        external, external_wrapped = _external_action_info(
+            command, local_maintenance=local_maintenance,
+        )
     if external == "python -c 外部动作":
         lowered = command.lower()
         if "git" in lowered and "push" in lowered:
@@ -5556,8 +5592,8 @@ def _bash_decision(payload: dict[str, Any], cwd: Path, anchor: dict[str, Any] | 
         reason = (
             f"launcher 包装的外部动作（{external}）或命令替换不适用用户授权（MFP-0052）："
             "sudo/env/command/nohup/time/nice/stdbuf/xargs/setsid/timeout 等"
-            "包装无法证明执行形态；请由用户在终端直接执行，或改用 guard "
-            "可证明的直接形式（如直接 git push ...）并取得授权；"
+            "包装无法证明执行形态，请改用 guard "
+            "可证明的直接形式，由助手用 AskUserQuestion 或宿主等价工具询问，获准后再执行；"
             f"未知包装形态保守拒绝（fail-closed）{detail}"
         )
         _audit_guard(
@@ -5593,7 +5629,7 @@ def _bash_decision(payload: dict[str, Any], cwd: Path, anchor: dict[str, Any] | 
             )
             return _deny_with_hint(
                 f"{role} 不具备外部动作授权（{external}）："
-                "外部/不可逆动作仅 manager/maintainer 可在用户显式确认后执行；"
+                "请交给 manager/maintainer 用 AskUserQuestion 或宿主等价工具询问，用户同意后由其执行；"
                 "无授权 BLOCKED，不得静默执行",
                 contract=contract,
                 role=role,
@@ -5616,7 +5652,7 @@ def _bash_decision(payload: dict[str, Any], cwd: Path, anchor: dict[str, Any] | 
             )
             return _deny_with_hint(
                 f"{role} 不具备外部动作授权（{external}）："
-                "外部/不可逆动作仅 manager/maintainer 可在用户显式确认后执行；"
+                "请交给 manager/maintainer 用 AskUserQuestion 或宿主等价工具询问，用户同意后由其执行；"
                 "无授权 BLOCKED，不得静默执行；无法证明的包装形态保守拒绝"
                 "（fail-closed）",
                 contract=contract,
@@ -5638,9 +5674,7 @@ def _bash_decision(payload: dict[str, Any], cwd: Path, anchor: dict[str, Any] | 
             )
             return _deny_with_hint(
                 f"{role} 外部动作（{external}）需要用户显式授权："
-                "请在用户终端运行 mf maintainer authorize-external "
-                f"--action \"{external}\" --reason <原因>（短时有效），"
-                "或由用户直接在终端执行；无授权 BLOCKED，不得静默执行",
+                + roles.external_dialog_hint(external),
                 contract=contract,
                 role=role,
                 role_root=role_root,
@@ -5789,7 +5823,7 @@ def _bash_decision(payload: dict[str, Any], cwd: Path, anchor: dict[str, Any] | 
             )
     if any(_is_external_auth_path(item) for item in write_paths):
         return _deny_with_hint(
-            "外部动作授权只能由用户在终端运行 mf maintainer authorize-external 写入；"
+            "外部动作授权只能经 AskUserQuestion 确认后由助手用 mf maintainer authorize-external 写入；"
             "AI/工具层不得伪造",
             contract=contract,
             role=role,
@@ -6343,7 +6377,7 @@ def pretool_decision(
             )
         if _is_external_auth_path(path):
             return deny(
-                "外部动作授权只能由用户在终端运行 mf maintainer authorize-external 写入"
+                "外部动作授权只能经 AskUserQuestion 确认后由助手用 mf maintainer authorize-external 写入"
             )
         if identity.is_grant_path(path):
             return deny(

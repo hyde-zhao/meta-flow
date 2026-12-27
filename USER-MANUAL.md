@@ -594,10 +594,10 @@ mf role --as mgr --reason "回到 manager"
   详见 [docs/GUARD-READ-WRITE-1.3.5.md](docs/GUARD-READ-WRITE-1.3.5.md)。
 - **archive 默认 deny**：只有用户 TTY grant 或 maintainer root 可读/导出；
   archive 读取必须带 reason。
-- **外部动作**（git push/merge/tag、发布/部署、网络、真实安装）需用户
-  `mf maintainer authorize-external` 短时授权（`--ttl-minutes` 必须在
-  1..120 之间，默认 10）；`git commit`/push 不属于默认授权。
-- **不直接问用户**：执行者的问题写进交接，由 manager 汇总升级。
+- **外部动作**（推送、合并、打标签、发布、部署、联网、安装等）需要授权时，
+  由 Manager 或 Maintainer 使用 AskUserQuestion 或宿主等价提问工具在会话中询问。
+  用户明确同意后由助手记录、执行并核对结果。授权有效期默认 10 分钟，范围为 1 到 120 分钟。
+- Worker 和 Designer 将需要外部授权的操作交给 Manager 或 Maintainer。
 
 ## 3. 快速开始
 
@@ -1124,7 +1124,6 @@ mf archive authorize --role manager --roadmap R0 --scope 'phases/P4/tasks/T048/*
   --purpose human_audit --ttl-minutes 30
 mf archive revoke <id>
 mf archive export --grant <id> --to roadmap/R1/inputs/archive-r0
-mf maintainer authorize-external --action 'git push' --reason '发布前推送' --ttl-minutes 120
 ```
 
 - `mf context expand` 分段读取并写 READ-LOG；`2>&1`/`2>/dev/null` 不再误判写入；
@@ -1276,9 +1275,14 @@ mf roadmap close R3
 
 在绑定的项目目录运行维护命令。`mf dev clone`、`mf dev update`、`mf dev install`
 分别需要本项目有效的 `git clone`、`git pull`、`install` 外部动作授权。
-用户可在终端用下方授权命令指定对应动作。全局安装还需 `--yes`。
+助手在会话内说明项目、目标、具体操作、候选和影响，用 AskUserQuestion 或宿主等价工具询问，
+提供「同意执行」和「拒绝」选项。附带条件的回复不能直接当作授权。
+用户明确同意后，助手通过 `mf maintainer authorize-external --source dialog` 记录原话、原因和动作，
+核对授权回执再执行。拒绝、未答或范围不明时停止。全局安装还需助手传入 `--yes`。
 授权按动作名精确匹配。对话确认仅在原宿主会话有效，不能跨会话复用。
 工具项目本地源码、模板、测试和项目内安装维护沿用原有范围。
+工具 Maintainer 可以用 `uv pip install --offline --python evidence/test-env/bin/python evidence/<文件名>.whl`
+在本项目维护目录下验证构建结果。解释器必须属于 evidence 下已创建的隔离虚拟环境，wheel 也必须位于 evidence 内。
 超出读取预算时，可对已授权文件使用 Read 的 offset 和 limit 分段读取。
 
 Manager 用 `mf task list` 查看本地旧卡和已登记的 R5 卡，同编号以 R5 为准。
@@ -1297,7 +1301,6 @@ mf uninstall claude --project-dir <path>
 mf dev improve import/list/update
 mf dev improve archive <project>/<MFP> --source <源码目录>
 mf improve sync --project-dir <生产项目根> --source <源码目录>
-mf maintainer authorize-external --action '<动作>' --reason '<原因>'
 ```
 
 - `mf dev status` 在 `source_dir` 缺失/不是 git 仓库时显式报错，提示 `mf dev clone`

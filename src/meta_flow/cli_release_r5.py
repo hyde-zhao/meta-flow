@@ -1231,13 +1231,15 @@ def _journal_auth_status(record: Mapping[str, Any] | None) -> dict[str, Any]:
 
 def _auth_reason(auth: Mapping[str, Any], operation_id: str) -> dict[str, Any] | None:
     status = str(auth.get("status") or "missing")
+    from .release_r5.authorize import grant_dialog_hint
+
     if status == "valid":
         return None
     mapping = {
         "missing": (
             "AUTH_MISSING",
             "Journal 缺少用户授权记录，不能恢复或执行",
-            "由用户在终端重新签发精确 AuthorizationGrant；任务回执不得充当授权",
+            "任务回执不得充当授权",
         ),
         "expired": (
             "AUTH_EXPIRED",
@@ -1266,7 +1268,7 @@ def _auth_reason(auth: Mapping[str, Any], operation_id: str) -> dict[str, Any] |
         message,
         obj=operation_id,
         rule="过期/撤销/缺失授权不得执行或恢复外部动作",
-        alternative=alternative,
+        alternative=grant_dialog_hint(alternative),
         evidence=f"auth_status={status} expires_at={auth.get('expires_at')}",
     )
 

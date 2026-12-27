@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import venv
 
 import pytest
 
@@ -60,6 +61,20 @@ def test_tool_maintainer_local_commands_and_event_identity(mf_env, monkeypatch):
         assert run(command) is None, command
     assert run("mf bug add --title 'git push origin main && curl https://example.invalid'") is None
     assert run("mf --help | head && mf task --help") is None
+    sandbox = root / "evidence/test-env"
+    venv.EnvBuilder(with_pip=False, symlinks=True).create(sandbox)
+    wheel = root / "evidence/demo.whl"
+    wheel.touch()
+    install = "uv pip install --offline --python evidence/test-env/bin/python evidence/demo.whl"
+    assert run(install) is None
+    for invalid in (
+        install.replace("--offline ", ""), install.replace("evidence/test-env", "/usr"),
+        install.replace("demo.whl", "unknown.whl"), install + " --system",
+        install + " && git push", "env " + install, install + " --target /tmp",
+    ):
+        assert run(invalid), invalid
+    (sandbox / "pyvenv.cfg").write_text("include-system-site-packages = true\n")
+    assert run(install)
     for suffix in ("", " 2>&1", " >&2", " > help.txt", " 2> help.txt"):
         assert run("mf hook session-start --help" + suffix) is None
     assert run("mf hook session-start --help > ../external-authorizations.yaml")

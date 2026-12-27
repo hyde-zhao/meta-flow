@@ -1159,8 +1159,8 @@ color: blue
 | 工具 | Read/Write/Edit/MultiEdit/Grep/Glob/Bash/AskUserQuestion/Skill | 同左 |
 | 下一责任 | worker（实现/验证）或 manager（验收）；每任务 `mf task prompt` | 同左 |
 
-外部动作（ROLE-R18）：仅 manager/maintainer 可经用户显式确认后执行，会话内确认
-+ CLI 记录 + ledger；无确认 fail-closed，AI 不得自授权或伪造确认。
+外部动作（ROLE-R18）仅限 manager/maintainer。助手用 AskUserQuestion 或宿主等价工具说明动作与影响，
+用户同意后由助手通过 CLI 记录 dialog 授权并核对回执再执行。拒绝或未答时停止，不得伪造确认。
 
 ## 安全摘要（must，1.3.6）
 
@@ -1510,16 +1510,14 @@ contract、delivery、workspace、global、archive、state/ledger、tools、temp
 | 工具 | Read/Write/Edit/MultiEdit/Grep/Glob/Bash/AskUserQuestion/Skill | 同左 |
 | 下一责任 | manager（交接） | 同左 |
 
-外部动作授权：仅 manager/maintainer；`mf maintainer authorize-external`（用户终端）
-或会话内用户确认后 CLI 记录 + ledger；无授权 fail-closed，AI 不得静默自授权。
+外部动作授权仅限 manager/maintainer。由助手用 AskUserQuestion 或宿主等价工具询问。
 
 ## 外部/不可逆动作（D0-M1=A）
 
-- `git push/merge/tag/fetch/pull`、发布/部署、网络、真实安装/卸载、凭据变更
-  仍需用户显式授权：用户在终端运行
-  `mf maintainer authorize-external --action '<动作>' --reason '<原因>'`（短时有效），
-  guard 才放行；无授权 BLOCKED，不得静默执行。
-- 授权文件只能由用户终端写入；AI/工具层伪造会被拒绝。
+- 推送、发布、部署、网络、全局安装、卸载和凭据变更前说明项目、目标、候选和影响。
+- 用户明确同意后，助手用 `mf maintainer authorize-external --source dialog` 记录动作、原因和用户原话，
+  核对本会话短时授权回执后执行获准操作。拒绝、未答、范围不明时停止，不得自行授权。
+- 授权文件只能经 CLI 写入，禁止直接改写或伪造确认。
 - maintainer 身份只能由用户 TTY `mf role --as maintainer --reason` 或用户设置
   `MF_ROLE=maintainer` 授予；worker/designer/manager 不得自升级。
 

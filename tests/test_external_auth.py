@@ -98,8 +98,21 @@ def test_worker_external_denied(env, monkeypatch, capsys):
     assert "不具备外部动作授权" in captured.err, captured.err
 
 
-def test_external_authorization_requires_tty(env, monkeypatch, capsys):
-    """ROLE-A9：manager/maintainer 授权仍必须由用户终端执行（非 TTY 拒绝）。"""
+@pytest.mark.parametrize("command", [
+    "git push origin main", "git fetch", "git tag -a v1.0.0", "uv publish",
+    "kubectl apply -f app.yaml", "curl https://example.invalid", "uv tool install example",
+    "mf dev install --yes", "mf dev clone", "mf dev update", "mf uninstall",
+])
+def test_external_dialog_guidance(env, monkeypatch, command):
+    monkeypatch.chdir(env["root"])
+    decision = guard.pretool_decision(_bash_payload(env["root"], command))
+    reason = decision["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "AskUserQuestion" in reason and "--source dialog" in reason
+    assert "终端" not in reason
+
+
+def test_external_authorization_requires_confirmation(env, monkeypatch, capsys):
+    """No answer means no grant, and the agent must ask in the current session."""
     monkeypatch.chdir(env["root"])
     monkeypatch.setenv("MF_ROLE", "maintainer")
     capsys.readouterr()
@@ -117,7 +130,12 @@ def test_external_authorization_requires_tty(env, monkeypatch, capsys):
     )
     captured = capsys.readouterr()
     assert code == 3, captured
-    assert "非 TTY" in captured.err or "终端" in captured.err, captured.err
+    assert "AskUserQuestion" in captured.err and "终端" not in captured.err
+    assert not guard._external_authorization_valid(env["root"], "git push")
+    for response in ("不同意", "先别推送", "同意安装但不推送", "待确认"):
+        assert main(["maintainer", "authorize-external", "--action", "git push",
+                     "--reason", "测试", "--user-response", response]) == 3
+    assert not guard._external_authorization_valid(env["root"], "git push")
 
 
 def test_manager_external_action_requires_authorization(env, monkeypatch):
@@ -180,7 +198,7 @@ def test_external_authorization_dialog_source(env, monkeypatch):
             cwd=env["root"],
             source="dialog",
         )
-    # CLI 主路径：--source dialog + --user-response 记录 §4.5 字段
+    # CLI 默认 dialog，记录 §4.5 字段。
     assert (
         main(
             [
@@ -190,8 +208,6 @@ def test_external_authorization_dialog_source(env, monkeypatch):
                 "network",
                 "--reason",
                 "会话内确认（CLI）",
-                "--source",
-                "dialog",
                 "--user-response",
                 "确认执行",
                 "--session-id",
@@ -203,6 +219,15 @@ def test_external_authorization_dialog_source(env, monkeypatch):
         )
         == 0
     )
+
+    command = _bash_payload(env["root"], "curl https://example.invalid")
+    command["session_id"] = "s-cli-dialog"
+    assert guard.pretool_decision(command) is None
+    command["session_id"] = "another"
+    decision = guard.pretool_decision(command)
+    reason = decision["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "AskUserQuestion" in reason and "--source dialog" in reason
+    assert "终端" not in reason
 
 
 def test_designer_cannot_self_grant(env, monkeypatch, capsys):

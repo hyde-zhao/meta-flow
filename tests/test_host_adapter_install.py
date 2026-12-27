@@ -33,6 +33,7 @@ def _write(root: Path, artifact) -> None:
         target = root / item.path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(item.content)
+        target.chmod(item.mode)
 
 
 def test_render_manifest_fields_cover_w_h() -> None:
@@ -41,6 +42,8 @@ def test_render_manifest_fields_cover_w_h() -> None:
             for kind in PROJECT_KINDS:
                 result = render(CURRENT_RULE_VERSION, role, host, kind)
                 assert result.ok, result.deny
+                if role in {"manager", "maintainer"}:
+                    assert any("AskUserQuestion" in entry["text"] for entry in result.rule_manifest)
                 assert result.version_header == f"<!-- rule-version: {CURRENT_RULE_VERSION} -->"
                 assert result.permissions == ()
                 assert result.entry_files == tuple(result.config_selection["entry_files"])

@@ -1322,7 +1322,7 @@ def release_preflight(
     ``require_preflight=True``；API 默认 False 属内部语义（preflight
     内部调用避免循环），调用方负责门禁。签名/密钥锚留 R4。
     """
-    from . import __version__, global_store
+    from . import __version__, global_store, roles
     from . import guard as guard_mod
     from .install import load_install_manifest, upgrade_project
     from .workspace import (
@@ -1369,7 +1369,7 @@ def release_preflight(
         "role",
         role == "maintainer",
         f"当前角色 {role}",
-        '在用户终端运行 mf role --as maintainer --reason "发布" 后重新执行 mf release preflight',
+        "请交给已绑定的 Maintainer 会话重新执行 mf release preflight，禁止自行切换角色",
     )
 
     # 0141 A4：一次 release 授权覆盖 freeze/tag/push/install-smoke/upgrade；
@@ -1394,9 +1394,7 @@ def release_preflight(
             "已具备 release scope 用户授权（覆盖 freeze/tag/push/install-smoke/upgrade）"
             if not missing
             else "缺少外部动作授权: " + ", ".join(missing),
-            '在用户终端运行 mf maintainer authorize-external --action "release" '
-            '--reason "发布"（一次 release 授权覆盖该版本 '
-            "freeze/tag/push/install-smoke/upgrade）",
+            roles.external_dialog_hint("release"),
             extra={
                 "scope": "release",
                 "actions": ["freeze", "tag", "push", "install-smoke", "upgrade"],
@@ -1582,9 +1580,7 @@ def release_preflight(
                 not probe_errors,
                 "; ".join(probe_errors)
                 or "授权管道 push 可放行；未授权/非法 push 被拒绝",
-                '在用户终端运行 mf maintainer authorize-external --action "git push" '
-                '--reason "发布"；创建 annotated tag 后重试：'
-                f'git tag -a v{version} -m "Release {version}"',
+                roles.external_dialog_hint("git push"),
                 extra={
                     "checks": probe.get("checks") or [],
                     "repo": probe.get("repo"),

@@ -25,6 +25,14 @@ from .common import (
 )
 
 
+def grant_dialog_hint(detail: str) -> str:
+    return (
+        f"{detail}。由助手用 AskUserQuestion 或宿主等价工具逐项询问项目、动作、"
+        "精确目标和候选，用户明确同意后由助手记录 AuthorizationGrant 并重新核验。"
+        "拒绝或未答时停止。"
+    )
+
+
 def _deny(
     code: str,
     message: str,
@@ -34,6 +42,11 @@ def _deny(
     alternative: str = "",
     evidence: str = "",
 ) -> DenyReason:
+    if code.startswith("AUTH_") or code in {
+        "GRANT_MISMATCH", "ACTION_NOT_AUTHORIZED", "TARGET_NOT_AUTHORIZED", "TAG_UNLICENSED",
+        "OLD_VALUE_MISMATCH", "TARGET_OBJECT_MISMATCH", "CANDIDATE_MISMATCH",
+    }:
+        alternative = grant_dialog_hint(alternative)
     return DenyReason(
         code=code,
         message=message,
@@ -180,7 +193,7 @@ def Authorize(
             "缺少用户授权记录；任务提交回执、前置证据或其它对象不能充当发布/推送/部署授权",
             obj=type(grant).__name__,
             rule="发布、推送、部署逐动作明示，任务回执不得授予或替代用户授权",
-            alternative="由用户在终端补充本次精确 AuthorizationGrant；回执只作前置事实",
+            alternative="任务回执不能替代本次精确授权",
             evidence=f"grant_type={type(grant).__name__}",
         )
         return AuthDecision(status="denied", allowed=False, reasons=(reason,))
@@ -191,7 +204,7 @@ def Authorize(
             "缺少用户授权记录，不得执行发布/推送/部署",
             obj=f"{request.project}:{','.join(request.targets) or request.candidate_id}",
             rule="发布、推送、部署逐动作明示且缺授权不得执行",
-            alternative="由用户在终端补充本次精确授权；不得复用旧授权或伪造批准",
+            alternative="不得复用旧授权或伪造批准",
             evidence=f"grant_id={request.grant_id}",
         )
         return AuthDecision(status="denied", allowed=False, reasons=(reason,))

@@ -448,6 +448,8 @@ def test_authorization_scope():
     _assert_actionable(missing_grant)
     assert missing_grant.status == "denied"
     assert "AUTH_MISSING" in _codes(missing_grant)
+    assert "AskUserQuestion" in missing_grant.reasons[0].alternative
+    assert "终端" not in missing_grant.reasons[0].alternative
 
     # 用户/项目错配
     user_mismatch = Authorize(make_auth_request(user="bob"), make_grant(), make_state())

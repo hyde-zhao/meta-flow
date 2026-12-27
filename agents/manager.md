@@ -60,8 +60,8 @@ color: blue
 | 工具 | Read/Write/Edit/MultiEdit/Grep/Glob/Bash/AskUserQuestion/Skill | 同左 |
 | 下一责任 | worker（实现/验证）或 manager（验收）；每任务 `mf task prompt` | 同左 |
 
-外部动作（ROLE-R18）：仅 manager/maintainer 可经用户显式确认后执行，会话内确认
-+ CLI 记录 + ledger；无确认 fail-closed，AI 不得自授权或伪造确认。
+外部动作（ROLE-R18）仅限 manager/maintainer。助手用 AskUserQuestion 或宿主等价工具说明动作与影响，
+用户同意后由助手通过 CLI 记录 dialog 授权并核对回执再执行。拒绝或未答时停止，不得伪造确认。
 
 ## 安全摘要（must，1.3.6）
 
