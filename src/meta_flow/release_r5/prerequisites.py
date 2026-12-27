@@ -140,6 +140,7 @@ class PrerequisiteVerdict:
     evidence: tuple[PrerequisiteEvidence, ...] = ()
     requirements: tuple[str, ...] = ()
     reasons: tuple[DenyReason, ...] = ()
+    required_receipts: tuple[PrerequisiteRequirement, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -151,6 +152,7 @@ class PrerequisiteVerdict:
             "stale": list(self.stale),
             "evidence": [item.to_dict() for item in self.evidence],
             "requirements": list(self.requirements),
+            "required_receipts": [req.to_dict() for req in self.required_receipts],
             "reasons": [reason.to_dict() for reason in self.reasons],
         }
 
@@ -535,6 +537,9 @@ def VerifyPrerequisites(
             continue
         by_requirement.setdefault(item_req_id, []).append(item)
 
+    # A business requirement may need several independent submissions. Match
+    # within the candidate, then verify every field (including its digest).
+    used: set[tuple[str, str]] = set()
     for req in reqs:
         if not isinstance(req, PrerequisiteRequirement):
             _append_unique(mismatch, "requirement_invalid")
@@ -555,13 +560,28 @@ def VerifyPrerequisites(
                 missing,
                 f"{req_id or 'requirement'}:requirement_artifact_digest_missing",
             )
-        matches = by_requirement.get(req_id, []) if req_id else []
+        group = by_requirement.get(req_id, [])
+        matches = [
+            item for item in group
+            if item.task_id == req.task_id and item.stage == req.stage
+            and (req.round is None or item.round_no == req.round)
+        ]
         if not matches:
-            _append_unique(missing, req_id or "requirement_id_missing")
-            continue
+            # Preserve field-level diagnostics for a single misbound receipt.
+            if len(group) == 1 and req_ids.count(req_id) == 1:
+                matches = group
+            else:
+                _append_unique(missing, f"{req_id}:{req.task_id}:{req.stage}:receipt_missing"
+                               if group else req_id or "requirement_id_missing")
+                continue
         if len(matches) > 1:
             _append_unique(mismatch, f"{req_id}:duplicate_evidence")
+            continue
         item = matches[0]
+        key = (req_id, _text(item.receipt_id))
+        if key in used:
+            _append_unique(mismatch, f"{req_id}:duplicate_evidence")
+        used.add(key)
         for code in item.missing:
             _append_unique(missing, f"{req_id}:{code}")
         for code in item.mismatch:
@@ -613,6 +633,8 @@ def VerifyPrerequisites(
         if item.receipt_state != "valid":
             _append_unique(stale, f"{req_id}:receipt_state_{item.receipt_state}")
 
+    if len(used) != len(evidence_items):
+        _append_unique(mismatch, "unmatched_or_duplicate_evidence")
     missing_t = _dedupe(missing)
     mismatch_t = _dedupe(mismatch)
     stale_t = _dedupe(stale)
@@ -676,6 +698,7 @@ def VerifyPrerequisites(
         stale=stale_t,
         evidence=evidence_items,
         requirements=_dedupe(req_ids),
+        required_receipts=tuple(r for r in reqs if isinstance(r, PrerequisiteRequirement)),
         reasons=tuple(reasons),
     )
 
@@ -943,6 +966,23 @@ def _validate_ok_prerequisite_verdict(
     else:
         items = list(raw_evidence)
 
+    # Recheck the original receipt requirements, not just the distinct REQ IDs.
+    # Old cached verdicts need a fresh precheck to establish this binding.
+    expected = prerequisites.required_receipts
+    if not isinstance(expected, (list, tuple)):
+        _append_unique(mismatch, "required_receipts_invalid")
+    elif not expected:
+        _append_unique(missing, "required_receipts_missing")
+    else:
+        checked = VerifyPrerequisites(
+            items, candidate_id=cid, requirements=expected, project=proj, version=version
+        )
+        if set(checked.requirements) != requirement_set:
+            _append_unique(mismatch, "required_receipts_mismatch")
+        missing.extend(checked.missing)
+        mismatch.extend(checked.mismatch)
+        stale.extend(checked.stale)
+
     seen_requirements: set[str] = set()
     for index, item in enumerate(items):
         if not isinstance(item, PrerequisiteEvidence):
@@ -952,8 +992,6 @@ def _validate_ok_prerequisite_verdict(
         label = rid or f"evidence[{index}]"
         if not rid:
             _append_unique(missing, "requirement_id_missing")
-        elif rid in seen_requirements:
-            _append_unique(mismatch, f"{rid}:duplicate_evidence")
         else:
             seen_requirements.add(rid)
         if item.matched is not True:

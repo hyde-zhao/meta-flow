@@ -390,6 +390,7 @@ def test_both_hosts_second_host_failure_does_not_authorize(
     assert first.status == "pending_host_evidence", first.mismatches
     agents_file = root / "AGENTS.md"
     original_agents = agents_file.read_bytes()
+    original_mode = agents_file.stat().st_mode & 0o777
     agents_file.unlink()
     _write_session_anchor(root, session_id="fail-codex", role="worker", host="codex")
     failed = service.verify_reload_from_disk(
@@ -409,6 +410,7 @@ def test_both_hosts_second_host_failure_does_not_authorize(
     assert hosts["claude-code"]["reason"] == "directory_integrity_drift"
 
     agents_file.write_bytes(original_agents)
+    agents_file.chmod(original_mode)
     _write_session_anchor(
         root, session_id="fail-claude-2", role="worker", host="claude-code"
     )

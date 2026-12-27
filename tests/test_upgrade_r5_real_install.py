@@ -60,8 +60,7 @@ MANAGED_BODY_END = "<!-- mf:managed:end id=body -->"
 def _write(path: Path, text: str, mode: int | None = None) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
-    if mode is not None:
-        os.chmod(path, mode)
+    os.chmod(path, 0o644 if mode is None else mode)
     return path
 
 

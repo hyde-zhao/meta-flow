@@ -45,8 +45,7 @@ from meta_flow.upgrade_r5.models import TARGET_VERSION
 def _write(path: Path, text: str, mode: int | None = None) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
-    if mode is not None:
-        path.chmod(mode)
+    path.chmod(0o644 if mode is None else mode)
     return path
 
 

@@ -97,7 +97,7 @@ def legacy(tmp_path, monkeypatch, capsys, request):
     after = run("sess-manager", "state", "info")
     candidate = run("sess-manager", "state", "inspect-first")["candidate"]
     directory = local_control.ROOT / sha256_hex(ws.project_id)
-    directory.mkdir(parents=True, exist_ok=True)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     audit = {
         "candidate": candidate,
         "verifier": "custodian",
@@ -113,6 +113,7 @@ def legacy(tmp_path, monkeypatch, capsys, request):
         "ledger": b"test ledger: checked all operations, no unresolved effects",
     }.items():
         (directory / f"{name}.raw").write_bytes(raw)
+        (directory / f"{name}.raw").chmod(0o600)
         audit["digests"][name] = sha256_hex(raw)
     for name, value in {
         "before": before,
@@ -137,6 +138,7 @@ def legacy(tmp_path, monkeypatch, capsys, request):
     }.items():
         raw = json.dumps(value).encode()
         (directory / f"{name}.json").write_bytes(raw)
+        (directory / f"{name}.json").chmod(0o600)
         audit["digests"][name] = sha256_hex(raw)
     if old:
         audit["format"] = "1.3.6"
@@ -208,9 +210,10 @@ def legacy(tmp_path, monkeypatch, capsys, request):
         }
         for name, value in historical.items():
             path = directory / name
-            path.parent.mkdir(exist_ok=True)
+            path.parent.mkdir(mode=0o700, exist_ok=True)
             raw = value if isinstance(value, bytes) else json.dumps(value).encode()
             path.write_bytes(raw)
+            path.chmod(0o600)
             audit["digests"][name] = sha256_hex(raw)
         for name in ("before", "after", "task", "resume", "pairing"):
             del audit["digests"][name]

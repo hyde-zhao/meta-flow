@@ -878,6 +878,7 @@ def test_reload(tmp_path: Path) -> None:
     # Missing readback (deleted role file) blocks; restore + retry recovers.
     role_file = root / ".claude/agents/worker.md"
     original_role_bytes = role_file.read_bytes()
+    original_mode = role_file.stat().st_mode & 0o777
     role_file.unlink()
     _write_session_anchor(
         root, session_id="reload-missing", role="worker", host="claude-code"
@@ -892,6 +893,7 @@ def test_reload(tmp_path: Path) -> None:
     assert missing.authority_granted is False and missing.block_cleared is False
     assert missing.mismatches
     role_file.write_bytes(original_role_bytes)
+    role_file.chmod(original_mode)
 
     # Stale / inactive session-start anchor blocks even with intact files.
     _write_session_anchor(

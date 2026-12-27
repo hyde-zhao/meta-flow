@@ -94,10 +94,14 @@ def _run(
     cwd: Path | None = None,
     timeout: int = 300,
     input_text: str | None = None,
+    umask: int = -1,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         cmd,
         cwd=str(cwd) if cwd is not None else None,
+        # The historical 1.3.8 baseline was installed with 0644 managed
+        # files. Reproduce that baseline only for the old installer.
+        umask=umask,
         env=env,
         input=input_text,
         capture_output=True,
@@ -233,7 +237,8 @@ def _make_project_machine(
     logs: dict[str, Any] = {}
 
     def step(label: str, args: list[str]) -> None:
-        proc = _run([str(tool.mf), *args], env=env, cwd=ws)
+        proc = _run([str(tool.mf), *args], env=env, cwd=ws,
+                    umask=0o022 if tool.version == OLD_VERSION else -1)
         logs[label] = (proc.returncode, proc.stdout, proc.stderr)
         assert proc.returncode == 0, (
             f"{label} failed: rc={proc.returncode} stderr={proc.stderr}"
@@ -455,7 +460,8 @@ def _minimal_manager_machine(
             ]
         )
     for args in steps:
-        proc = _run([str(tool.mf), *args], env=env, cwd=ws)
+        proc = _run([str(tool.mf), *args], env=env, cwd=ws,
+                    umask=0o022 if tool.version == OLD_VERSION else -1)
         assert proc.returncode == 0, f"{args} failed: rc={proc.returncode} stderr={proc.stderr}"
     contract = ws / f"{name}-contract"
     machine = ProjectMachine(

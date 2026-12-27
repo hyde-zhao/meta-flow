@@ -1533,3 +1533,43 @@ def test_legacy_compat(tmp_path):
         "op-legacy", decision, current_candidate_id=report.candidate_id
     )
     assert replay.replayed is True and replay_port.calls == []
+
+
+def test_supplemental_receipts_for_one_requirement(tmp_path):
+    from meta_flow.release_r5.prerequisites import evaluate_prerequisite_gate
+
+    first, _, _, a = _submit_real(tmp_path / "a")
+    second, _, _, b = _submit_real(tmp_path / "b", task_id="t2", file_digest="d2")
+    try:
+        _, candidate, report = _candidate_report()
+        reqs = [_requirement(record, report, req_id="REQ-0040") for record in (a, b)]
+
+        def check(reqs, records):
+            return PrecheckRelease(candidate=candidate, candidate_report=report,
+                                   requirements=reqs, records=records)
+
+        def gate(verdict):
+            return evaluate_prerequisite_gate(
+                verdict, candidate_id=report.candidate_id, project=PROJECT, require=True
+            )
+
+        for order in (reqs, reqs[::-1]):
+            result = check(order, [a, b])
+            assert result.ok, result.reasons
+            assert len(result.evidence) == 2
+            assert not gate(result.verdict)
+            assert not gate(replace(result.verdict, evidence=result.evidence[::-1]))
+            assert gate(replace(result.verdict, required_receipts=()))
+            x, y = result.evidence
+            for invalid in ((x,), (x, x), (x, y, y), (x, replace(y, receipt_id=x.receipt_id)),
+                            (x, replace(y, artifact_digest=x.artifact_digest))):
+                assert gate(replace(result.verdict, evidence=invalid))
+        assert not check(reqs, [a]).ok
+        assert not check(reqs + [reqs[0]], [a, b]).ok
+        assert not check([reqs[0], replace(reqs[0], round=None)], [a]).ok
+        assert not check([reqs[0], replace(reqs[1], artifact_digest=a.artifact_digest)], [a, b]).ok
+        assert not check(reqs, [a, replace(b, receipt_state="withdrawn")]).ok
+        assert not check(reqs, [a, b, b]).ok
+    finally:
+        first.state_store.close()
+        second.state_store.close()

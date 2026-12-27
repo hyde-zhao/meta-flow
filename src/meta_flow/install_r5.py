@@ -340,6 +340,12 @@ def merge_entry_text(
             text = _decode_user_body(raw_user)
             if text.strip():
                 parts.append(text)
+        # Reconfiguring Codex must not discard notes appended below the
+        # canonical user block. Import them once into the preserved section.
+        if preserve_arbitrary:
+            tail = current.partition(USER_END)[2]
+            if tail.strip():
+                parts.append(tail.strip("\n") + "\n")
     else:
         legacy_role_value = legacy_role or role
         outside, inner = _legacy_outside(current, legacy_role_value)

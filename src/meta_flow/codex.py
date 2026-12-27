@@ -151,6 +151,7 @@ def configure(
                 targets.append(path)
         targets.extend(item["path"] for item in registered_subprojects(contract))
     changes: dict[Path, bytes | None] = {}
+    modes: dict[Path, int] = {}
     state_updates: list[tuple[Path, dict[str, Any]]] = []
     state_sources: dict[Path, dict[str, Any]] = {}
     for path in targets:
@@ -161,6 +162,8 @@ def configure(
         if not isinstance(role, str) or role not in GUIDANCE:
             raise InstallError(f"无法识别安装角色: {path}")
         artifact = _canonical_artifact(path, manifest) if not remove else None
+        if artifact is not None:
+            modes.update({path / item.path: item.mode for item in artifact.files})
         for target in (path / "AGENTS.md", path / ".codex/hooks.json"):
             if target.is_symlink() or target.parent.is_symlink():
                 raise InstallError(f"拒绝修改符号链接: {target}")
@@ -258,8 +261,13 @@ def configure(
                 _ensure_state_for_canonical(path, state_sources[path])
         for target, content in changes.items():
             if content is not None:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(content)
+                # A new managed file must match its artifact even under umask
+                # 0002. Keep existing permissions on merged user files.
+                if target in modes and not target.exists():
+                    install_r5._write_bytes_atomic(target, content, modes[target])
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(content)
             else:
                 if target.exists():
                     target.unlink()

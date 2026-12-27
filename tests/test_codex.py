@@ -1,5 +1,6 @@
 import io
 import json
+import os
 
 import pytest
 from host_session import start_session
@@ -207,3 +208,26 @@ def test_worker_patch_lease_and_move(root, monkeypatch):
             "tool_input": {"command": "echo x > src/example.py"},
         }
     )
+
+
+@pytest.mark.parametrize("mask", [0o002, 0o022, 0o077])
+def test_new_managed_codex_files_use_declared_mode(root, mask):
+    from meta_flow.install import load_install_manifest
+
+    artifact = codex._canonical_artifact(root, load_install_manifest(root))
+    created = [item for item in artifact.files if not (root / item.path).exists()]
+    assert "AGENTS.md" in {item.path for item in created}
+    old = os.umask(mask)
+    try:
+        codex.configure(root)
+    finally:
+        os.umask(old)
+    for item in created:
+        assert (root / item.path).stat().st_mode & 0o777 == item.mode
+    entry = root / "AGENTS.md"
+    entry.chmod(0o600)
+    entry.write_text(entry.read_text() + "\nlocal note\n")
+    codex.configure(root)
+    assert entry.stat().st_mode & 0o777 == 0o600
+    assert "local note" in entry.read_text()
+    assert codex.configure(root) == []
