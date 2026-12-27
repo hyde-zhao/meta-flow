@@ -2308,3 +2308,125 @@ def test_freeze_plan_has_no_side_effects_and_scopes_ordinary_r5_tasks(env, monke
     verify.release_freeze(root, version="1.2.0", task="R2-P3-T900")
     record = yaml.safe_load((contract / "release/RELEASE-1.2.0.yaml").read_text())
     assert record["gate_relaxed"][0]["reason"] == "other_version"
+
+
+def test_requirement_scope_preview_matches_frozen_manifest(env, monkeypatch):
+    from meta_flow import req, task_links
+
+    root, contract = env
+    _setup_r2(root, contract)
+    _write_release_task(contract)
+    opts = dict(version="1.2.0", task="R2-P3-T900")
+    old = dict(id="REQ-0001", title="first", priority="must", status="accepted", roadmap="R2")
+    current = dict(old, id="REQ-0002", status="implemented")
+    future = dict(old, id="REQ-0003", status="in_design", target_version="R2/1.2.1",
+                  linked_tasks=["R2-P3-T901"])
+    path = contract / "requirements/REQUIREMENTS.yaml"
+    requirements = [old, current, future]
+    path.write_text(yaml.safe_dump({"requirements": requirements}))
+    directory = contract / "release"
+    directory.mkdir(exist_ok=True)
+    prior = directory / "RELEASE-1.1.0.yaml"
+    prior.write_text(yaml.safe_dump(dict(
+        project_version="1.1.0", roadmap="R2", status="published", published=True,
+        requirements=[old],
+    )))
+    tasks = {
+        "R2-P3-T901": dict(id="R2-P3-T901", source="r5", target_version="1.2.1",
+                           status="submitted", inputs={"requirements": []}),
+        "R2-P3-T902": dict(id="R2-P3-T902", source="r5", target_version="1.2.0",
+                           status="accepted", inputs={"requirements": [current["id"]]}),
+    }
+    monkeypatch.setattr(task_links, "task_links", lambda *_: tasks)
+    assert req.trace_requirement(contract, future["id"])["tasks"][0]["id"] == "R2-P3-T901"
+    assert not tasks["R2-P3-T901"]["inputs"]["requirements"]
+    before = prior.read_bytes(), path.read_bytes()
+    plan = verify.release_freeze(root, dry_run=True, **opts)
+    assert plan["blocking_requirements"] == [current["id"]]
+    assert [r["reason"] for r in plan["requirement_scope"]] == [
+        "already_published", "current_version", "future_version",
+    ]
+    assert (prior.read_bytes(), path.read_bytes()) == before
+    with pytest.raises(verify.VerifyError, match="1 个需求"):
+        verify.release_freeze(root, **opts)
+    assert not (directory / "RELEASE-1.2.0.yaml").exists()
+
+    current["status"] = "verified"
+    path.write_text(yaml.safe_dump({"requirements": requirements}))
+    preview = verify.release_freeze(root, dry_run=True, **opts)
+    assert preview["ok"]
+    verify.release_freeze(root, **opts)
+    frozen = yaml.safe_load((directory / "RELEASE-1.2.0.yaml").read_text())
+    assert frozen["requirement_scope"] == preview["requirement_scope"]
+    assert [r["id"] for r in frozen["requirements"]] == [current["id"]]
+    assert frozen["requirements"][0]["sha256"] == verify._requirement_digest(current)
+    assert prior.read_bytes() == before[0]
+
+
+@pytest.mark.parametrize(("target", "versions", "expected"), [
+    (None, [], "unresolved"),
+    ("R3/1.2.1", [], "unresolved"),
+    ("invalid", [], "unresolved"),
+    ("1.1.0", [], "unresolved"),
+    ("1.2.1", [], "future_version"),
+    (None, ["1.2.1"], "future_version"),
+    ("1.2.1", [None], "unresolved"),
+    ("1.2.1", ["1.2.2"], "unresolved"),
+    ("1.2.1", ["1.2.0"], "current_version"),
+    (None, ["1.2.0", "1.2.1"], "current_version"),
+])
+def test_requirement_scope_ambiguous_and_current_stay_strict(target, versions, expected):
+    item = dict(id="REQ-0001", roadmap="R2", status="accepted")
+    if target is not None:
+        item["target_version"] = target
+    tasks = [dict(id=f"R2-P3-T{i}", release_version=v, status="accepted",
+                  inputs={"requirements": [item["id"]]}) for i, v in enumerate(versions)]
+    row, = verify._requirement_scope([item], tasks, [], "R2", "1.2.0")
+    assert row["reason"] == expected
+    assert row["included"] == (expected != "future_version")
+    item["linked_tasks"] = ["R2-P3-T999"]
+    assert verify._requirement_scope([item], tasks, [], "R2", "1.2.0")[0]["included"]
+
+
+def test_requirement_scope_publication_requires_unchanged_snapshot():
+    item = dict(id="REQ-0001", roadmap="R2", status="accepted", title="title", priority="must")
+    snapshot = dict(item, sha256=verify._requirement_digest(item))
+    data = dict(published=True, status="published", requirements=[snapshot])
+    entry = dict(data=data, version="1.2.0", manifest="RELEASE-1.2.0.yaml")
+
+    def included(req, tasks=()):
+        return verify._requirement_scope([req], tasks, [entry], "R2", "1.2.1")[0]["included"]
+
+    assert not included(item)
+    assert included(dict(item, description="new work"))
+    assert included(dict(item, status="in_design"))
+    task = dict(id="R2-P4-T001", inputs={"requirements": [item["id"]]}, status="accepted")
+    assert included(item, [task])
+    assert included(item, [dict(task, release_version="1.2.1")])
+    data.update(published=False, status="frozen")
+    assert included(item)
+    data.update(published=True, status="published")
+    entry.update(version="1.2.0-rc1", manifest="RELEASE-1.2.0-rc1.yaml")
+    assert included(item)
+
+
+def test_freeze_early_preflight_recovery_preserves_check_gate(env):
+    root, contract = env
+    _setup_r2(root, contract)
+    _write_release_task(contract)
+    opts = dict(version="1.2.0", task="R2-P3-T900", require_preflight=True)
+    assert not verify.release_preflight(root, version="1.2.0", role="manager")["ok"]
+    record = verify.preflight_record_path(contract, "1.2.0")
+    before = record.read_bytes()
+    plan = verify.release_freeze(root, dry_run=True, **opts)
+    assert not plan["ok"]
+    assert "preflight --reset --version 1.2.0 --reason" in plan["errors"][0]
+    assert record.read_bytes() == before
+    record.write_text("[invalid")
+    with pytest.raises(verify.VerifyError, match="--reset"):
+        verify.release_freeze(root, **opts)
+    verify.release_preflight_reset(root, version="1.2.0", reason="wrong order", role="maintainer")
+    assert verify.release_freeze(root, dry_run=True, **opts)["ok"]
+    verify.release_freeze(root, **opts)
+    assert verify._preflight_gate_error(contract, "1.2.0")
+    assert "release.preflight.reset" in (contract / "state/ledger.ndjson").read_text()

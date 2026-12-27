@@ -41,8 +41,9 @@
 - 非 JSON 输出只对失败项打印修复命令，“修复顺序”固定为：`mf dev install`
   → `mf bootstrap` → `mf upgrade`（根/contract/maintainer/子项目）→
   doctor/skill validate → 角色/授权 → preflight。
-- 失败 preflight 记录阻止 freeze/check 时，修复后可直接重跑；也可用
-  `--reset` 删除失败记录（见上）。
+- 常规预检需要冻结清单。若提前预检留下失败记录，核实原因后用
+  `--reset` 带理由恢复，再预演并冻结。清单生成后取得发布授权，运行
+  `mf release preflight`，通过后再运行 `mf release check`。
 - 记录边界：preflight 记录是发布状态新鲜度门，**不是防篡改安全边界**；
   信任边界为同一 OS 用户。CLI 默认 `require_preflight=True`；API 默认
   `False` 属内部语义（调用方承担门禁责任）。签名/密钥锚留 R4，不在

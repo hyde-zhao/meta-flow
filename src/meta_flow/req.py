@@ -208,7 +208,7 @@ def show_requirement(project: str | Path, req_id: str) -> dict[str, Any]:
     contract = resolve_contract(project)
     _, item = _find(contract, req_id)
     result = dict(item)
-    result["trace"] = trace_requirement(contract, req_id)
+    result["trace"] = trace_requirement(contract, req_id, requirement=item)
     return result
 
 
@@ -354,6 +354,7 @@ def trace_requirement(
     *,
     roadmap: str | None = None,
     include_archive: bool = False,
+    requirement: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """追踪单个需求；默认只扫当前/活跃路标，不读 archive（BUG-0012）。"""
     task_paths: list[Path] = []
@@ -365,10 +366,15 @@ def trace_requirement(
         task_paths.extend((contract / "roadmap").glob("*/phases/*/tasks/T*/TASK.yaml"))
     if include_archive:
         task_paths.extend((contract / "archive").glob("*/phases/*/tasks/T*/TASK.yaml"))
-    from .task_links import task_links
+    from .task_links import requirement_task_ids, task_links
+
     linked = task_links(contract, roadmap)
+    if requirement is None:
+        requirement = next((r for r in _load(contract)["requirements"] if r.get("id") == req_id), {})
+    references = requirement_task_ids(requirement) or []
     tasks = [{"id": key, "status": task["status"], "risk": None, "source": "r5"}
-             for key, task in sorted(linked.items()) if req_id in task["inputs"]["requirements"]]
+             for key, task in sorted(linked.items())
+             if req_id in task["inputs"]["requirements"] or key in references]
     evidence: list[str] = []
     for path in sorted(task_paths):
         try:
@@ -378,7 +384,7 @@ def trace_requirement(
         if not isinstance(data, dict):
             continue
         refs = ((data.get("inputs") or {}).get("requirements")) or []
-        if req_id in refs and data.get("id") not in linked:
+        if (req_id in refs or data.get("id") in references) and data.get("id") not in linked:
             task_id = str(data.get("id") or "")
             tasks.append(
                 {
@@ -471,7 +477,7 @@ def trace(
             req_id: {
                 "title": item.get("title"),
                 **trace_requirement(
-                    contract, req_id, roadmap=roadmap, include_archive=include_archive
+                    contract, req_id, roadmap=roadmap, include_archive=include_archive, requirement=item
                 ),
             }
         }
@@ -483,7 +489,7 @@ def trace(
         result[rid] = {
             "title": item.get("title"),
             **trace_requirement(
-                contract, rid, roadmap=roadmap, include_archive=include_archive
+                contract, rid, roadmap=roadmap, include_archive=include_archive, requirement=item
             ),
         }
     write_trace_file(contract, result)
@@ -583,7 +589,7 @@ def orphans(contract: Path, *, roadmap: str | None = None) -> list[str]:
             continue
         if status in {"deferred", "rejected", "proposed", "accepted"}:
             continue
-        entry = trace_requirement(contract, req_id, roadmap=roadmap)
+        entry = trace_requirement(contract, req_id, roadmap=roadmap, requirement=item)
         if not entry["specs"]:
             issues.append(f"{req_id} 无 SPEC 关联")
         if not entry["tasks"]:

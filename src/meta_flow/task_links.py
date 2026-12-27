@@ -14,6 +14,16 @@ def valid_task_version(value):
     ))
 
 
+def requirement_task_ids(req):
+    """Requirement-side trace references never grant execution or release rights."""
+    keys = req.get("linked_tasks", [])
+    if not isinstance(keys, list) or not all(
+        isinstance(key, str) and key.startswith(str(req.get("roadmap")) + "-") for key in keys
+    ):
+        return None
+    return keys
+
+
 def task_links(contract, roadmap=None):
     from .runtime_r5 import R5RuntimeError, resolve_paths
 

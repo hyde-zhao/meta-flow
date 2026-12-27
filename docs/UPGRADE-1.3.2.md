@@ -123,7 +123,7 @@ preflight 结果写入 `<workspace>/.meta-flow/release-preflight/<v>.yaml`
 （24 小时有效，含 manifest digest 与 tool 版本）。`mf release check` 默认
 要求该记录存在且未过期；记录缺失、失败、过期或 manifest 在 preflight 后
 变更时 fail-closed。已存在**失败** preflight 记录时，`mf release freeze`
-也会拒绝，直到修复后重新运行 preflight；恢复方式见 §6.3。
+也会拒绝。按是否已有清单选择 §6.3 的恢复步骤。
 
 **记录边界（MFP-0126 R2）**：preflight 记录是“发布状态新鲜度/防误操作门”，
 **不是防篡改安全边界**。信任边界为**同一 OS 用户**：同一用户既能修改
@@ -228,9 +228,10 @@ $ mf release check --version 0.0.4 --source-dir /home/user/projects/ptm-team/ptm
 
 ### 6.3 preflight 失败记录恢复（MFP-0126 R3）
 
-失败 preflight 记录会阻止 `mf release freeze`/`mf release check`。修复失败项
-后可以直接重新运行 preflight 覆盖记录；如需显式清除失败状态（例如记录损坏
-或需要审计轮换），使用：
+常规发布顺序为先冻结生成清单，再取得发布授权，由 Maintainer 运行
+`mf release preflight` 和 `mf release check`。没有预检记录时可以冻结。
+已有清单时，修复失败项后直接重跑常规预检。若在冻结前误跑预检而留下失败记录，
+或记录损坏，先核实原因并保留回执，再按实际原因重置。
 
 ```text
 mf release preflight --reset --version <v> --reason "<重置原因>"
@@ -240,8 +241,8 @@ mf release preflight --reset --version <v> --reason "<重置原因>"
   无法解析**记录，并写 ledger 事件 `release.preflight.reset`（含版本、路径、
   原因、角色与旧记录错误摘要）；
 - **不改变** `release/RELEASE-<v>.yaml` 清单、`state/current.json`、git
-  tag 或其他发布门禁；重置后必须重新运行 `mf release preflight`，否则
-  freeze/check 仍会因记录缺失而失败；
+  tag 或其他发布门禁。尚无清单时先预演并冻结。清单生成后仍须按授权重新运行
+  `mf release preflight`，缺少通过记录时 `mf release check` 拒绝放行。
 - 通过状态的记录不允许用 `--reset` 删除（提示直接重跑 preflight）；
 - 记录本身不是防篡改安全边界（见 §6 记录边界），reset 只是可审计的本地
   状态恢复入口。

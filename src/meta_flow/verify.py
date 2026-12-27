@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -1289,7 +1290,7 @@ def _preflight_gate_error(contract: Path, version: str) -> str | None:
         return f"preflight 记录无法解析: {path}"
     if str(data.get("version") or "") != version:
         return "preflight 记录版本与校验版本不一致"
-    if not data.get("ok"):
+    if data.get("ok") is not True:
         return "preflight 存在失败记录；修复后重新运行 mf release preflight"
     if str(data.get("tool_version") or "") != __version__:
         return (
@@ -1682,7 +1683,7 @@ def release_preflight_reset(
         data = _load_yaml(path)
     except VerifyError:
         data = {}
-    if data and data.get("ok"):
+    if data.get("ok") is True:
         raise VerifyError(
             f"版本 {version} 的 preflight 记录为通过状态，无需重置；"
             "如需重新检查请直接重新运行 mf release preflight"
@@ -1955,6 +1956,102 @@ def _git_observation(path: Path | None) -> dict[str, Any]:
     }
 
 
+def _freeze_task_version(item):
+    if item.get("source") == "r5":
+        return item.get("release_version") or item.get("target_version")
+    return item.get("release_version")
+
+
+def _requirement_digest(req):
+    payload = json.dumps(req, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _published_requirements(existing, version):
+    """Only the latest earlier publication of each requirement is evidence."""
+    history = {}
+    for entry in existing:  # release_manifests sorts by version and filters by roadmap
+        prior = entry["version"]
+        data = entry["data"]
+        if (
+            data.get("published") is not True or data.get("status") != "published"
+            or _is_prerelease(prior) or _version_parts(prior) >= _version_parts(version)
+            or Path(entry["manifest"]).name != f"RELEASE-{prior}.yaml"
+        ):
+            continue
+        for snapshot in data.get("requirements") or []:
+            if isinstance(snapshot, dict) and snapshot.get("id"):
+                history[snapshot["id"]] = (prior, snapshot)
+    return history
+
+
+def _requirement_scope(requirements, tasks, existing, roadmap, version):
+    """Use structured links only. Unresolved ownership stays inside the gate."""
+    from .task_links import requirement_task_ids, valid_task_version
+
+    history = _published_requirements(existing, version)
+    by_id = {task["id"]: task for task in tasks if task.get("id")}
+    inputs = {}
+    for key, task in by_id.items():
+        for ref in (task.get("inputs") or {}).get("requirements") or []:
+            if isinstance(ref, str):
+                inputs.setdefault(ref, set()).add(key)
+    scope = []
+    for req in requirements:
+        rid = req["id"]
+        links = requirement_task_ids(req)
+        ambiguous = links is None
+        ids = set(links or []).union(inputs.get(rid, ()))
+        versions = set()
+        target = req.get("target_version")
+        if isinstance(target, str):
+            target = target.removeprefix(roadmap + "/")
+        if valid_task_version(target):
+            versions.add(target)
+        elif "target_version" in req:
+            ambiguous = True
+        active = {}
+        for key in sorted(ids):
+            task = by_id.get(key)
+            if not task or task.get("status") == "cancelled" or (
+                task.get("_exclusion") or {}
+            ).get("state") == "superseded":
+                ambiguous |= key in (links or [])
+                continue
+            bound = _freeze_task_version(task)
+            active[key] = bound
+            if valid_task_version(bound):
+                versions.add(bound)
+            else:
+                ambiguous = True
+
+        prior, snapshot = history.get(rid, (None, {}))
+        matches = prior and all(
+            field in snapshot and snapshot[field] == req.get(field)
+            for field in ("title", "status", "priority")
+        )
+        if "sha256" in snapshot:
+            matches = matches and snapshot["sha256"] == _requirement_digest(req)
+
+        reason = "unresolved"
+        if version in versions:
+            reason = "current_version"
+        elif not ambiguous and len(versions) <= 1:
+            bound = next(iter(versions), None)
+            if bound and _version_parts(bound) > _version_parts(version):
+                reason = "future_version"
+            elif matches and (not versions or versions == {prior}):
+                reason = "already_published"
+            elif prior and not matches:
+                reason = "changed_since_publication"
+        scope.append({
+            "id": rid, "status": req.get("status"), "reason": reason,
+            "included": reason not in {"future_version", "already_published"},
+            "target_version": target, "tasks": active, "published_version": prior,
+        })
+    return scope
+
+
 def release_freeze(
     project: str | Path,
     *,
@@ -2000,16 +2097,11 @@ def release_freeze(
     if version_match is None:
         raise VerifyError(f"版本必须形如 x.y.z[-pre]: {version}")
     tasks = _tasks(contract, roadmap_id)
-    def task_version(item):
-        if item.get("source") == "r5":
-            return item.get("release_version") or item.get("target_version")
-        return item.get("release_version")
-
     for item in tasks:
         relation = item.get("_exclusion")
         if not relation:
             continue
-        bound = task_version(item)
+        bound = _freeze_task_version(item)
         in_scope = not bound or bound == version
         if item.get("id") == task or (
             relation["state"] == "unverified" and in_scope and item.get("status") != "cancelled"
@@ -2019,13 +2111,21 @@ def release_freeze(
         # MFP-0118 N7：已存在失败 preflight 记录时禁止继续冻结；
         # 无记录时允许（正常顺序为 freeze -> preflight -> check/发布）。
         record_file = preflight_record_path(contract, str(version))
-        record_data = _load_yaml(record_file) if record_file is not None else {}
-        if record_data and not record_data.get("ok"):
-            gate_error(
-                f"版本 {version} 存在失败的发布 preflight 记录；"
-                f"先修复 preflight 输出项并重新运行 "
-                f"mf release preflight --version {version}，再冻结"
-            )
+        if record_file is not None and record_file.is_file():
+            try:
+                record_data = _load_yaml(record_file)
+            except VerifyError:
+                record_data = {}
+            if record_data.get("ok") is not True:
+                if (contract / "release" / f"RELEASE-{version}.yaml").is_file():
+                    recovery = f"核实已有清单，修复后重跑 mf release preflight --version {version}"
+                else:
+                    recovery = (
+                        "尚无冻结清单。核实失败原因，若因提前预检或记录损坏，执行 "
+                        f'mf release preflight --reset --version {version} --reason "<实际原因>"，'
+                        "再预演和冻结。冻结后取得发布授权，重新执行 mf release preflight 和 check"
+                    )
+                gate_error(f"版本 {version} 存在失败的发布 preflight 记录或记录损坏，{recovery}")
     version_major = int(version_match.group(1))
     version_minor = int(version_match.group(2))
     version_patch = int(version_match.group(3))
@@ -2220,7 +2320,12 @@ def release_freeze(
         }
 
     requirements = _requirements(contract)
-    scoped_reqs = [req for req in requirements if req.get("roadmap") == roadmap_id]
+    roadmap_reqs = [req for req in requirements if req.get("roadmap") == roadmap_id]
+    requirement_scope = _requirement_scope(roadmap_reqs, tasks, existing, roadmap_id, version)
+    scoped_reqs = [
+        req for req, decision in zip(roadmap_reqs, requirement_scope, strict=True)
+        if decision["included"]
+    ]
     bad_reqs = [req for req in scoped_reqs if req.get("status") not in RELEASE_STATUSES]
     bugs = _bugs(contract)
     blockers = [
@@ -2263,7 +2368,7 @@ def release_freeze(
                 {"task": item_id, "status": status, "reason": "manager_card"}
             )
             continue
-        item_version = str(task_version(item) or "")
+        item_version = str(_freeze_task_version(item) or "")
         if item_version and item_version != str(version):
             gate_relaxed.append(
                 {"task": item_id, "status": status, "reason": "other_version"}
@@ -2354,13 +2459,14 @@ def release_freeze(
             "roadmap": roadmap_id, "version": version, "release_task": linked_id,
             "tasks": [
                 {"id": row["id"], "status": row.get("status"),
-                 "version": task_version(row),
+                 "version": _freeze_task_version(row),
                  "included": row["id"] not in excluded,
                  "reason": excluded.get(row["id"]) or ("unfinished" if row in unfinished else "in_scope")}
                 for row in tasks
             ],
             "unfinished": [row["id"] for row in unfinished],
             "blocking_bugs": [row["id"] for row in blockers],
+            "requirement_scope": requirement_scope,
             "blocking_requirements": [row["id"] for row in bad_reqs],
         }
 
@@ -2382,8 +2488,10 @@ def release_freeze(
         "published": False,
         "contract": contract_evidence,
         "note": note or "冻结不等于发布；发布需另行授权",
+        "requirement_scope": requirement_scope,
         "requirements": [
             {
+                "sha256": _requirement_digest(req),
                 "id": req.get("id"),
                 "title": req.get("title"),
                 "status": req.get("status"),
