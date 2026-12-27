@@ -443,3 +443,53 @@ def test_external_flow_still_requires_user_confirmation(bug_env):
     )
     assert closed["status"] == "closed"
     assert closed["confirmation"]["confirmed_by"] == "user-hyde"
+
+
+def test_sparse_numbers_and_staged_deletion(tmp_path):
+    import subprocess
+
+    contract = tmp_path / "contract"
+    contract.mkdir()
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=contract, check=True, capture_output=True)
+
+    git("init", "-q")
+    for rel in ("bugs/BUG-0024.yaml", "roadmap/R3/bugs/BUG-0035.yaml",
+                "archive/R2/bugs/BUG-0043.yaml"):
+        path = contract / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("history")
+    git("add", ".")
+    assert bug._next_id(contract) == "BUG-0044"
+    git("-c", "user.name=Tests", "-c", "user.email=test@localhost", "commit", "-qm", "base")
+    git("sparse-checkout", "set", "--no-cone", "/bugs/BUG-0024.yaml")
+    assert not (contract / "archive/R2/bugs/BUG-0043.yaml").exists()
+    assert bug._next_id(contract) == "BUG-0044"
+    git("rm", "--sparse", "--cached", "archive/R2/bugs/BUG-0043.yaml")
+    assert bug._next_id(contract) == "BUG-0044"
+    (contract / "bugs/BUG-0044.yaml").write_text("working")
+    assert bug._next_id(contract) == "BUG-0045"
+    assert (contract / "bugs/BUG-0024.yaml").read_text() == "history"
+
+
+def test_concurrent_bug_creators_preserve_both(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    import yaml
+
+    def create(n):
+        return bug._create_bug(tmp_path, {"title": str(n)})
+
+    with ThreadPoolExecutor(4) as pool:
+        ids = list(pool.map(create, range(8)))
+    assert len(set(ids)) == 8
+    for n, ident in enumerate(ids):
+        data = yaml.safe_load((tmp_path / "bugs" / f"{ident}.yaml").read_text())
+        assert data["id"] == ident and data["title"] == str(n)
+
+
+def test_unreadable_git_cannot_allocate(tmp_path):
+    (tmp_path / ".git").write_text("gitdir: missing")
+    with pytest.raises(bug.BugError, match="Git"):
+        bug._next_id(tmp_path)

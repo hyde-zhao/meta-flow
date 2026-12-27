@@ -221,7 +221,7 @@ def test_submit_rejects_stale_revision_expired_revoked_and_old_session_lease():
         "rework",
         "need another round",
         task_key=("A", "t1"),
-        actor=reviewer(),
+        actor=manager("A"),
         new_session_id="sess-w2",
         now=at(minutes=5),
     )
@@ -440,7 +440,7 @@ def test_submit_file_ownership_mfp0155_includes_rework_untracked_and_isolates_ot
         "rework",
         "add missing change",
         task_key=("A", "t1"),
-        actor=reviewer(),
+        actor=manager("A"),
         now=at(minutes=1),
     )
     task = flow.task("A", "t1")

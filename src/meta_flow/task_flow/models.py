@@ -767,6 +767,7 @@ class TaskState:
     superseded_by: str | None = None
 
     review_waiver: str | None = field(default=None, metadata={"omit_default":True})
+    target_version: str | None = field(default=None, metadata={"omit_default": True})
     release_version: str | None = field(default=None, metadata={"omit_default": True})
     path_base: str = field(default="auto", metadata={"omit_default":True})
     requirements: tuple[str, ...] = field(default=(), metadata={"omit_default":True})
@@ -830,6 +831,7 @@ class TaskState:
             "obligations": list(self.obligations),
             "scope_paths": list(self.scope_paths),
             **({"review_waiver": self.review_waiver} if self.review_waiver else {}),
+            **({"target_version": self.target_version} if self.target_version else {}),
             **({"release_version": self.release_version} if self.release_version else {}),
             **({"path_base": self.path_base} if self.path_base != "auto" else {}),
             **({"requirements": list(self.requirements)} if self.requirements else {}),

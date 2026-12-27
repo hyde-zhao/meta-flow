@@ -8,7 +8,6 @@ from test_task_flow_support import (
     make_task,
     manager,
     review_and_accept,
-    reviewer,
     submit_ready,
     worker,
     write,
@@ -93,7 +92,7 @@ def test_result_and_closure_are_separate_fields():
         "rework",
         "needs another round",
         task_key=("A", "t1"),
-        actor=reviewer(),
+        actor=manager("A"),
         now=at(minutes=10),
     )
     assert receipt.open is True

@@ -44,7 +44,6 @@ from test_task_flow_support import evidence as evidence_ref
 from test_task_flow_support import (
     make_task,
     manager,
-    reviewer,
     worker,
     write,
 )
@@ -503,7 +502,7 @@ def test_stale(tmp_path):
             "negative matrix missing",
             remaining=["add negative matrix tests"],
             task_key=(PROJECT, "t-rew"),
-            actor=reviewer(PROJECT, "rev-1", "sess-r1"),
+            actor=manager(PROJECT, "manager1", "sess-mgr"),
             request_id="rework-1",
             new_session_id=SESSION_R2,
             now=clock2.now(),

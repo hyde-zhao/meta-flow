@@ -328,7 +328,34 @@ def test_designer_chain(tmp_path, monkeypatch, capsys, anonymous):
     task(*withdraw, sid="design-two", deny=True)
     task(*withdraw)
     task(*submit, "--lease-id", lease["lease_id"], deny=True)
-    task(*submit, "--request-id", "resubmitted")
+    current = task(*submit, "--request-id", "resubmitted")["task"]
+    version = ("assign-version", "D", "--target-version", "1.5.2", "--reason", "plan",
+               "--expected-rev", str(current["rev"]))
+    task(*version, sid="review", owner="reviewer-a", deny=True)
+    annotated = manager(*version)["task"]
+    assert annotated == dict(current, rev=current["rev"] + 1, target_version="1.5.2")
+    manager(*version, deny=True)
+    manager(*version[:-1], str(annotated["rev"]), deny=True)
+    current = annotated
+    from meta_flow.cli_task_r5 import dispatch_prompt
+    prompt = dispatch_prompt(current)
+    assert "NEEDS_REWORK" in prompt and "preflight" not in prompt
+    opinion = ("resolve", "D", "--result", "NEEDS_REWORK", "--stage", "S2",
+               "--revision", str(current["rev"]), "--basis", "missing comparison",
+               "--verdict", "NEEDS_REWORK")
+    task(*opinion, sid="self-review", deny=True)
+    task(*opinion, "--new-session-id", "design-two", sid="review", owner="reviewer-a", deny=True)
+    reviewed = task(*opinion, sid="review", owner="reviewer-a")
+    assert reviewed["receipt"]["status"] == "review_needs_rework"
+    pending = reviewed["task"]
+    assert pending["current_lease"] is None and pending["current_round"] == 0
+    assert pending["next_action"] == "manager-rework" and pending["owner_role"] == "manager"
+    assert pending["stages"][-1]["verdict"] == "NEEDS_REWORK"
+    assert pending["submissions"][-1]["review_claimed_session"] == "review"
+    task(*opinion, sid="review", owner="reviewer-a", deny=True)
+    manager("resolve", "D", "--result", "accept", "--basis", "not yet", deny=True)
+    task("resolve", "D", "--result", "rework", "--basis", "change", "--new-session-id",
+         "design-two", sid="review", owner="reviewer-a", deny=True)
     rework = ("resolve", "D", "--result", "rework", "--basis", "correct scope", "--new-session-id")
     manager(*rework, "sess-worker", deny=True)
     manager(*rework, "design-one", deny=True)

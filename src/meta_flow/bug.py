@@ -16,6 +16,10 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import subprocess
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -131,11 +135,72 @@ def _find(contract: Path, bug_id: str) -> tuple[Path, dict[str, Any]]:
     raise BugError(f"缺陷不存在: {bug_id}")
 
 
+def _tracked_bug_names(contract: Path) -> set[str]:
+    """Include sparse entries and staged deletions, even in a nested contract."""
+    root = contract.resolve()
+    if not any((base / ".git").exists() or (base / ".git").is_symlink()
+               for base in (root, *root.parents)):
+        return set()
+    env = {k: v for k, v in os.environ.items() if k not in {
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"
+    }}
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1")
+
+    def git(*args: str, missing_ok: bool = False) -> bytes | None:
+        try:
+            result = subprocess.run(["git", *args], cwd=root, env=env, capture_output=True,
+                                    timeout=15, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise BugError("无法核实 Git 中的缺陷编号，已停止新增") from exc
+        if missing_ok and result.returncode == 1:
+            return None
+        if result.returncode:
+            raise BugError("无法核实 Git 中的缺陷编号，已停止新增")
+        return result.stdout
+
+    paths = ("--", "bugs", "roadmap", "archive")
+    index = git("ls-files", "-z", "--cached", *paths)
+    head = git("rev-parse", "--quiet", "--verify", "HEAD", missing_ok=True)
+    tree = b""
+    if head:
+        tree = git("ls-tree", "-rz", "--name-only", "HEAD", *paths)
+    else:
+        # A freshly initialised repository can have a staged index and no commit.
+        ref = git("symbolic-ref", "--quiet", "HEAD")
+        if git("show-ref", "--verify", "--quiet", ref.decode().strip(), missing_ok=True) is not None:
+            raise BugError("无法读取 HEAD，已停止新增")
+    return {os.fsdecode(name) for name in (index + tree).split(b"\0")
+            if re.fullmatch(rb"(?:(?:roadmap|archive)/[^/]+/)?bugs/BUG-[0-9]+\.yaml", name)}
+
+
 def _next_id(contract: Path) -> str:
-    numbers = [
-        int(path.stem[4:]) for path in _paths(contract) if path.stem[4:].isdigit()
-    ]
+    names = {path.stem for path in _paths(contract)}
+    names.update(Path(path).stem for path in _tracked_bug_names(contract))
+    numbers = [int(name[4:]) for name in names if name[4:].isdigit()]
     return f"BUG-{max(numbers, default=0) + 1:04d}"
+
+
+def _create_bug(contract: Path, item: dict[str, Any]) -> str:
+    """Publish complete YAML without replacing another writer's allocation."""
+    folder = contract / "bugs"
+    folder.mkdir(parents=True, exist_ok=True)
+    for _ in range(16):
+        bug_id = item["id"] = _next_id(contract)
+        item["updated_at"] = _now()
+        with tempfile.NamedTemporaryFile(dir=folder, mode="w", encoding="utf-8",
+                                         delete=False) as temp:
+            try:
+                yaml.safe_dump(item, temp, sort_keys=False, allow_unicode=True)
+                temp.close()
+                os.link(temp.name, folder / f"{bug_id}.yaml")
+                return bug_id
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                raise BugError("无法安全创建缺陷文件，未覆盖已有记录") from exc
+            finally:
+                Path(temp.name).unlink(missing_ok=True)
+    raise BugError("缺陷编号分配冲突，请重试")
 
 
 def _status_allowed(flow: str, status: str) -> bool:
@@ -475,9 +540,8 @@ def add_bug(
             raise BugError("verification BUG 的 scope 必须是 same_subproject（跨项目请升级 external）")
     state = read_current(contract)
     phase = phase or str(state.get("phase") or "P1")
-    bug_id = _next_id(contract)
     item = {
-        "id": bug_id,
+        "id": None,
         "title": title.strip(),
         "severity": severity,
         "status": "open",
@@ -513,7 +577,7 @@ def add_bug(
         "created_at": _now(),
         "updated_at": _now(),
     }
-    _save(contract / "bugs" / f"{bug_id}.yaml", item)
+    bug_id = _create_bug(contract, item)
     refresh_current(contract)
     ledger_append(
         contract,

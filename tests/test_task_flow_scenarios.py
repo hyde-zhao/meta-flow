@@ -180,7 +180,7 @@ def test_s01_resume_normal_and_rework_with_full_or_missing_single_input():
         "t2 rework needed",
         remaining=["fix t2 branch coverage"],
         task_key=("A", "t2"),
-        actor=reviewer(),
+        actor=manager("A"),
         new_session_id="sess-t2-2",
         now=at(minutes=3),
     )
@@ -375,7 +375,7 @@ def test_s10_t107_t121_rework_and_t118_rework_untracked_edit_again():
             "review round 0 needs fixes",
             remaining=["fix round 0 findings"],
             task_key=("A", task_id),
-            actor=reviewer(),
+            actor=manager("A"),
             new_session_id=session,
             now=at(minutes=1),
         )
@@ -441,7 +441,7 @@ def test_s10_t107_t121_rework_and_t118_rework_untracked_edit_again():
         "edit the new untracked file again",
         remaining=["edit again"],
         task_key=("A", "T118"),
-        actor=reviewer(),
+        actor=manager("A"),
         new_session_id="sess-118-2",
         now=at(minutes=1),
     )
@@ -708,7 +708,7 @@ def test_r2_r5_mixed_rework_old_heartbeat_rejection_and_one_time_close():
         "round 0 needs changes",
         remaining=["edit hidden file"],
         task_key=("A", "t2"),
-        actor=reviewer(),
+        actor=manager("A"),
         new_session_id="sess-r2-1",
         now=at(minutes=1),
     )
@@ -751,7 +751,7 @@ def test_r2_r5_mixed_rework_old_heartbeat_rejection_and_one_time_close():
         "round 1 still needs changes",
         remaining=["fix hidden file"],
         task_key=("A", "t2"),
-        actor=reviewer(subject="rev2", session_id="sess-r2-rev"),
+        actor=manager("A"),
         new_session_id="sess-r2-2",
         now=at(minutes=3),
     )
@@ -1008,7 +1008,7 @@ def test_mfp0156_verified_replacement_decided_rejection_pending_and_real_blocker
         "rejection still pending work",
         remaining=["complete rejection work"],
         task_key=("A", "rejected-pending"),
-        actor=reviewer(),
+        actor=manager("A"),
         new_session_id="sess-pending",
         now=at(minutes=4),
     )

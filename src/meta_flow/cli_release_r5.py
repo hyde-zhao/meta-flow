@@ -959,11 +959,12 @@ def _load_task_records(
             link = links.get(requirement.task_id)
             if not link:
                 continue  # PrecheckRelease reports the missing receipt.
-            if link["release_version"] and link["release_version"] != version:
+            bound_version = link["release_version"] or link.get("target_version")
+            if bound_version and bound_version != version:
                 raise ReleaseCliError(
                     "INPUT_GAP", "发布任务与候选版本不一致", obj=requirement.task_id,
                     rule="release_version", alternative="核对当前版本的正式任务",
-                    evidence=link["release_version"],
+                    evidence=bound_version,
                 )
             ref = requirement.requirement_id
             if (link["waived"] or (ref.startswith("REQ-")

@@ -1,10 +1,17 @@
 """Read the active project's structured TaskFlow links without creating a store."""
 
 import json
+import re
 import sqlite3
 from contextlib import closing
 
 from .workspace import WorkspaceError, find_workspace_root, resolve_contract
+
+
+def valid_task_version(value):
+    return isinstance(value, str) and bool(re.fullmatch(
+        r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:[-+][0-9A-Za-z.-]+)?", value
+    ))
 
 
 def task_links(contract, roadmap=None):
@@ -46,6 +53,11 @@ def index_tasks(project, rows, roadmap=None):
         refs = raw.get("requirements", [])
         if not isinstance(refs, list) or not all(isinstance(r, str) for r in refs):
             raise ValueError("需求关联无效")
+        target = raw.get("target_version")
+        if target is not None and not valid_task_version(target):
+            raise ValueError("任务归属版本无效")
+        if target and raw.get("release_version"):
+            raise ValueError("任务归属与正式发布绑定不能并存")
         review = [s for s in raw.get("stages", ()) if s["kind"] == "review"]
         submitted = [s for s in raw.get("submissions", ()) if not s.get("withdrawn")]
         result[ident] = {
@@ -53,6 +65,7 @@ def index_tasks(project, rows, roadmap=None):
             "status": raw["result"],
             "source": "r5",
             "release_version": raw.get("release_version"),
+            "target_version": target,
             "release_ready": bool(
                 raw.get("open") is False and raw["result"] == "accepted" and raw.get("close")
                 and not raw.get("in_flight") and not raw.get("pending_exception")

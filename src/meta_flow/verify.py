@@ -1966,6 +1966,7 @@ def release_freeze(
     source_dir: str | Path | None = None,
     task: str | None = None,
     require_preflight: bool = False,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """冻结发布版本并写 release 清单（MFP-0028/0118）。
 
@@ -1976,6 +1977,15 @@ def release_freeze(
     信任边界=同一 OS 用户。CLI 默认 ``require_preflight=True``；本 API 默认
     ``False`` 属内部语义，调用方负责门禁。签名/密钥锚留 R4。
     """
+    if dry_run and force:
+        raise VerifyError("只读预演不接受 --force")
+    errors: list[str] = []
+
+    def gate_error(message):
+        if not dry_run:
+            raise VerifyError(message)
+        errors.append(message)
+
     contract = resolve_contract(project)
     state = read_current(contract)
     roadmap_id = str(state.get("roadmap") or "R1")
@@ -1990,11 +2000,17 @@ def release_freeze(
     if version_match is None:
         raise VerifyError(f"版本必须形如 x.y.z[-pre]: {version}")
     tasks = _tasks(contract, roadmap_id)
+    def task_version(item):
+        if item.get("source") == "r5":
+            return item.get("release_version") or item.get("target_version")
+        return item.get("release_version")
+
     for item in tasks:
         relation = item.get("_exclusion")
         if not relation:
             continue
-        in_scope = not item.get("release_version") or item["release_version"] == version
+        bound = task_version(item)
+        in_scope = not bound or bound == version
         if item.get("id") == task or (
             relation["state"] == "unverified" and in_scope and item.get("status") != "cancelled"
         ):
@@ -2005,7 +2021,7 @@ def release_freeze(
         record_file = preflight_record_path(contract, str(version))
         record_data = _load_yaml(record_file) if record_file is not None else {}
         if record_data and not record_data.get("ok"):
-            raise VerifyError(
+            gate_error(
                 f"版本 {version} 存在失败的发布 preflight 记录；"
                 f"先修复 preflight 输出项并重新运行 "
                 f"mf release preflight --version {version}，再冻结"
@@ -2154,20 +2170,21 @@ def release_freeze(
                 "P5 使用维护分支时必须先 mf roadmap branch --use ... --approved-by <user>"
             )
         if branch_error:
-            ledger_append(
-                contract,
-                {
-                    "event": "release.branch.deny",
-                    "roadmap": roadmap_id,
-                    "version": version,
-                    "branch": branch,
-                    "expected": maintenance_branch or "main",
-                    "reason": branch_error,
-                },
-            )
+            if not dry_run:
+                ledger_append(
+                    contract,
+                    {
+                        "event": "release.branch.deny",
+                        "roadmap": roadmap_id,
+                        "version": version,
+                        "branch": branch,
+                        "expected": maintenance_branch or "main",
+                        "reason": branch_error,
+                    },
+                )
             if not force:
-                raise VerifyError(branch_error)
-            if not reason or not approved_by:
+                gate_error(branch_error)
+            if force and (not reason or not approved_by):
                 raise VerifyError(
                     branch_error + "；--force 冻结分支例外必须记录 --reason 与 --approved-by"
                 )
@@ -2186,7 +2203,7 @@ def release_freeze(
     if task is not None:
         task_error = _release_task_error(contract, roadmap_id, str(task), version)
         if task_error:
-            raise VerifyError(task_error)
+            gate_error(task_error)
     elif structured and kind != "prerelease":
         message = (
             f"R2+ 正式发布必须用 --task <release-task> 链接发布任务；"
@@ -2246,7 +2263,7 @@ def release_freeze(
                 {"task": item_id, "status": status, "reason": "manager_card"}
             )
             continue
-        item_version = str(item.get("release_version") or "")
+        item_version = str(task_version(item) or "")
         if item_version and item_version != str(version):
             gate_relaxed.append(
                 {"task": item_id, "status": status, "reason": "other_version"}
@@ -2270,7 +2287,6 @@ def release_freeze(
                 + ", ".join(str(item.get("id")) for item in conflicts)
                 + "；先核实替代关系并用 mf task supersede 处置后重试，不得拆分发布授权"
             )
-    errors = []
     if bad_reqs:
         errors.append(f"{len(bad_reqs)} 个需求未达到 verified/released/deferred/rejected")
     if blockers:
@@ -2285,7 +2301,7 @@ def release_freeze(
             "发布聚合门放宽（不阻断，需审计）: "
             f"{item['task']} status={item['status']} reason={item['reason']}"
         )
-    if errors and not force:
+    if errors and not force and not dry_run:
         raise VerifyError("；".join(errors) + "；确认后用 --force")
 
     vr = [
@@ -2321,8 +2337,8 @@ def release_freeze(
             "（未找到 workspace.yaml 或 workspace manifest）"
         )
         if not force:
-            raise VerifyError(message + "；确认后用 --force --reason ... --approved-by ...")
-        if not reason or not approved_by:
+            gate_error(message + "；确认后用 --force --reason ... --approved-by ...")
+        if force and (not reason or not approved_by):
             raise VerifyError(message + "；--force 例外必须记录 --reason 与 --approved-by")
         contract_override = {"reason": reason, "approved_by": approved_by, "at": _now()}
     elif contract_observed["dirty"]:
@@ -2330,6 +2346,23 @@ def release_freeze(
             "contract 工作树 dirty：发布前先 mf upgrade 同步并 commit"
             "（release 记录未提交状态）"
         )
+
+    if dry_run:
+        excluded = {row["task"]: row["reason"] for row in gate_relaxed}
+        return {
+            "dry_run": True, "ok": not errors, "errors": errors, "warnings": warnings,
+            "roadmap": roadmap_id, "version": version, "release_task": linked_id,
+            "tasks": [
+                {"id": row["id"], "status": row.get("status"),
+                 "version": task_version(row),
+                 "included": row["id"] not in excluded,
+                 "reason": excluded.get(row["id"]) or ("unfinished" if row in unfinished else "in_scope")}
+                for row in tasks
+            ],
+            "unfinished": [row["id"] for row in unfinished],
+            "blocking_bugs": [row["id"] for row in blockers],
+            "blocking_requirements": [row["id"] for row in bad_reqs],
+        }
 
     manifest = {
         "schema": 2,

@@ -2280,3 +2280,31 @@ def test_release_preflight_single_release_authorization(env, tmp_path):
         result, "push_guard"
     )
 
+
+
+def test_freeze_plan_has_no_side_effects_and_scopes_ordinary_r5_tasks(env, monkeypatch):
+    root, contract = env
+    _setup_r2(root, contract)
+    _write_release_task(contract, status="submitted")
+    from meta_flow import task_links
+
+    row = dict(id="R2-P3-T901", source="r5", status="submitted", target_version=None)
+    monkeypatch.setattr(task_links, "task_links", lambda *_: {row["id"]: row})
+    opts = dict(version="1.2.0", task="R2-P3-T900", dry_run=True)
+
+    def snapshot():
+        return {p: p.read_bytes() for p in contract.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    blocked = verify.release_freeze(root, **opts)
+    assert not blocked["ok"] and blocked["unfinished"] == [row["id"]]
+    row["target_version"] = "1.2.0"
+    assert not verify.release_freeze(root, **opts)["ok"]
+    row["target_version"] = "1.2.1"
+    preview = verify.release_freeze(root, **opts)
+    assert preview["ok"] and not preview["unfinished"]
+    assert next(t for t in preview["tasks"] if t["id"] == row["id"])["reason"] == "other_version"
+    assert snapshot() == before
+    verify.release_freeze(root, version="1.2.0", task="R2-P3-T900")
+    record = yaml.safe_load((contract / "release/RELEASE-1.2.0.yaml").read_text())
+    assert record["gate_relaxed"][0]["reason"] == "other_version"

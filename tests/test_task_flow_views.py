@@ -103,7 +103,7 @@ def build_customer_scenario():
         "补测 needs more cases",
         remaining=["add cases"],
         task_key=("A", "retest"),
-        actor=reviewer(),
+        actor=manager("A"),
         new_session_id="sess-retest-2",
         now=at(minutes=3),
     )

@@ -345,7 +345,7 @@ def test_third_rework_escalates_and_stops_automatic_loop():
             f"round {round_no} needs work",
             remaining=[f"fix-{round_no}"],
             task_key=("A", "t1"),
-            actor=reviewer(),
+            actor=manager("A"),
             new_session_id=round_owner_session,
             now=at(minutes=round_no + 1),
         )
@@ -458,7 +458,7 @@ def test_new_requirements_are_not_stuffed_into_rework():
             "add extra new feature",
             new_requirements=["new dashboard feature"],
             task_key=("A", "t1"),
-            actor=reviewer(),
+            actor=manager("A"),
             now=at(minutes=1),
         ),
         "CONFLICT",
@@ -1065,3 +1065,22 @@ def test_successor_failure_prefers_open_successor_blocked_and_remedy_is_unique()
         "TASK_CLOSED",
         "closed_rejects_commands",
     )
+
+
+def test_review_opinion_does_not_issue_execution_lease():
+    flow = make_flow([make_task("t1")])
+    submit_ready(flow, files=[write("src/a/x.py", digest="d1", previous_digest="d0")])
+    task = flow.task("A", "t1")
+    opts = dict(task_key=task.key(), actor=reviewer(), now=at(minutes=1))
+    _expect_error(lambda: flow.Resolve(task.rev, "rework", "fix", **opts), "DENIED", "rework_role")
+    record = flow.Resolve(task.rev, "NEEDS_REWORK", "missing input", **opts)
+    assert record.lease is None and record.next_owner == "manager" and record.open
+    stored = flow.task("A", "t1")
+    assert stored.current_round == 0 and stored.current_lease is None
+    assert stored.current_submission().rejected_reason == "missing input"
+    _expect_error(lambda: flow.Resolve(stored.rev, "PASS", "changed", **opts),
+                  "CONFLICT", "review_single_result")
+    new = flow.Resolve(stored.rev, "rework", "review confirmed", task_key=task.key(),
+                       actor=manager("A"), new_session_id="next", now=at(minutes=2))
+    assert new.lease.round == 1
+    assert flow.task("A", "t1").submissions[0].rejected_reason == "missing input"

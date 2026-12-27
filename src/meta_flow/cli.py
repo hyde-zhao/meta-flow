@@ -3489,7 +3489,11 @@ def _cmd_release_freeze(args: argparse.Namespace) -> int:
         source_dir=args.source_dir,
         task=getattr(args, "task", None),
         require_preflight=True,
+        dry_run=args.dry_run,
     )
+    if args.dry_run:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result["ok"] else 1
     print(f"已冻结: {result['version']} ({result['roadmap']}, {result.get('kind') or '-'})")
     stage = result.get("stage") or {}
     if stage:
@@ -5323,6 +5327,7 @@ def build_parser() -> argparse.ArgumentParser:
             "workspace 注册表解析，多候选时需显式指定）"
         ),
     )
+    release_freeze.add_argument("--dry-run", action="store_true", help="只读列出冻结范围和阻断项（JSON）")
     release_freeze.add_argument("--force", action="store_true")
     release_freeze.add_argument("--reason", help="--force 的可审计原因")
     release_freeze.add_argument("--approved-by", dest="approved_by", help="--force 的批准人/记录")

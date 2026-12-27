@@ -1434,10 +1434,16 @@ class TaskFlow:
             "review_rework",
             "review-rework",
         ):
-            result_norm = "rework"
+            result_norm = "review_rework"
+            if verdict not in (None, "NEEDS_REWORK") or new_session_id or manager_override or (
+                remaining or new_requirements or risk_accepted_by
+            ):
+                raise conflict("评审意见不能指定租约、变更范围或代办处置",
+                               target=task.task_id, rule="review_opinion_only")
+            verdict_final = "NEEDS_REWORK"
         elif raw.lower() in ("accept", "accepted"):
             result_norm = "accept"
-        elif raw.lower() in ("rework", "reject_pending_rework", "needs_rework"):
+        elif raw.lower() in ("rework", "reject_pending_rework"):
             result_norm = "rework"
         elif raw.lower() in ("final_reject", "final-reject", "final_rejected"):
             result_norm = "final_reject"
@@ -1541,9 +1547,10 @@ class TaskFlow:
                     alternative="Manager chooses transfer/termination or explicitly authorizes another round",
                 )
 
-        # ---------------- review_pass --------------------------------
-        if result_norm == "review_pass":
-            if verdict_final not in ("PASS", "PASS_WITH_RISK"):
+        # Both review outcomes consume the submission without granting write access.
+        if result_norm in ("review_pass", "review_rework"):
+            negative = result_norm == "review_rework"
+            if not negative and verdict_final not in ("PASS", "PASS_WITH_RISK"):
                 raise TaskFlowError(
                     "INPUT_GAP",
                     "review verdict must be PASS or PASS_WITH_RISK",
@@ -1562,6 +1569,15 @@ class TaskFlow:
             validate_reviewer_independence(actor, task, sub)
             check_stage_round(task, stage, round_no)
             stage_obj = task.stage_state(task.stage)
+            if negative and (
+                not stage_obj or stage_obj.kind != "review" or stage_obj.round != task.current_round
+                or stage_obj.status != StageStatus.READY.value or task.result != "submitted"
+                or task.review_waiver or task.in_flight or sub.round != task.current_round
+                or task.current_lease is not None
+                or sub.review_claimed_by or sub.rejected_round
+            ):
+                raise conflict("需要本轮尚未处理的待复核提交", target=task.task_id,
+                               rule="review_current_submission")
             review_stage = (
                 stage_obj
                 if stage_obj is not None and stage_obj.kind == "review"
@@ -1606,7 +1622,11 @@ class TaskFlow:
             new_task.result = ResultKind.SUBMITTED.value
             new_task.owner = "manager"
             new_task.owner_role = "manager"
-            new_task.next_action = "manager-accept"
+            if negative:
+                new_sub.rejected_round = True
+                new_sub.rejected_reason = str(basis)
+                new_task.rejection_reason = str(basis)
+            new_task.next_action = "manager-rework" if negative else "manager-accept"
             new_task.rev = task.rev + 1
             events = [
                 (
@@ -1637,10 +1657,10 @@ class TaskFlow:
                 task_id=task.task_id,
                 new_rev=new_task.rev,
                 open=True,
-                status="review_passed",
+                status="review_needs_rework" if negative else "review_passed",
                 result=ResultKind.SUBMITTED.value,
                 next_owner="manager",
-                next_action="manager-accept",
+                next_action=new_task.next_action,
                 evidence_refs=tuple(task.evidence_refs),
                 actor=actor.subject,
                 time=now,
@@ -1662,13 +1682,13 @@ class TaskFlow:
 
         # ---------------- rework --------------------------------------
         if result_norm == "rework":
-            if actor.role not in ("reviewer", "manager", "maintainer"):
+            if actor.role not in ("manager", "maintainer"):
                 raise TaskFlowError(
                     "DENIED",
                     f"role {actor.role!r} cannot require rework",
                     target=task.task_id,
                     rule="rework_role",
-                    alternative="independent reviewer or Manager records the rework requirement",
+                    alternative="Reviewer 用 NEEDS_REWORK 登记意见，Manager 另用 rework 启动新轮次",
                 )
             sub = task.current_submission() or task.latest_submission()
             if sub is None or sub.withdrawn:
@@ -1678,19 +1698,6 @@ class TaskFlow:
                     rule="submission_exists",
                     alternative="worker must submit before review/acceptance",
                 )
-            if actor.role == "reviewer":
-                validate_reviewer_independence(actor, task, sub)
-                stage_obj = task.stage_state(task.stage)
-                if stage_obj is None or stage_obj.kind != "review":
-                    review_stage_any = next(
-                        (s for s in task.stages if s.kind == "review"), None
-                    )
-                    if review_stage_any is None:
-                        raise conflict(
-                            "no review stage declared for reviewer rework",
-                            target=task.task_id,
-                            rule="review_stage_exists",
-                        )
             check_stage_round(task, stage, round_no)
             if not (basis and str(basis).strip()):
                 raise conflict(
@@ -1732,8 +1739,8 @@ class TaskFlow:
                 s for s in new_task.submissions if s.submission_id == sub.submission_id
             )
             new_sub.rejected_round = True
-            new_sub.rejected_reason = str(basis)
-            new_task.rejection_reason = str(basis)
+            new_sub.rejected_reason = new_sub.rejected_reason or str(basis)
+            new_task.rejection_reason = new_sub.rejected_reason
             new_task.obligations = remaining_after
             override = task.result == "escalated" and manager_override and actor.role in ("manager", "maintainer")
             if escalation_required(task) and not override:
@@ -1834,6 +1841,7 @@ class TaskFlow:
                     review_stage_any.verdict = None
                     review_stage_any.round = new_round
                     review_stage_any.completed_at = None
+                    review_stage_any.evidence = review_stage_any.gate_evidence = ()
             else:
                 new_task.stage = sub.stage
                 new_task.stage_id = sub.stage

@@ -191,3 +191,35 @@ python scripts/build_candidate.py --output "$OUTPUT" --env-dir "$ENV_DIR" \
 ```
 
 脚本独立构建两次，在构建目录生成同源内嵌规则，安装后从 Wheel 实际提取副本，并与发行入口逐项核对。交接时保留 flags.json、manifest.json、inputs.json、dependencies.json、environment.json、两份 Wheel 及 check 和 preflight 的回执。缺少已批准的要求集时可以省略 --requirements，预检应报告缺口。要求集中的产物摘要须独立核准，不得根据待验回执自填。脚本返回预检退出码，不执行冻结、标签、推送或发布。
+
+## 独立评审要求返工
+
+Reviewer 在独立会话核对本轮提交、阶段、轮次和摘要。评审不领取实施写权，不执行 start 或心跳。通过与返工意见均走 resolve，依据应指明本轮待改内容及验证方法。以下变量取自当前任务和会话，命令按角色分别执行。
+
+```bash
+mf r5 task show "$TASK" --json
+mf r5 task resolve "$TASK" --result NEEDS_REWORK --stage "$STAGE" --revision "$REV" --basis "$FINDINGS" --json
+```
+
+系统记录评审者、本轮提交、意见和证据，保持任务开放并交 Manager。此时不得撤回、验收或复用旧提交作为发布回执。Manager 核对后，另行指定原执行者已启动的新会话。第三次返工先升级为管理决策。
+
+```bash
+mf r5 task resolve "$TASK" --result rework --revision "$CURRENT_REV" --basis "$DECISION" --new-session-id "$NEW_SESSION" --json
+```
+
+新轮次的写权在办理返工时签发，原 Designer 或 Worker 核对回执后修改、重提，再由独立 Reviewer 复核。只有 Manager 或获授权的 Maintainer 可以办理新轮次。通过结论用 PASS 或 PASS_WITH_RISK，最终验收仍由负责人办理。
+
+## 版本归属与只读冻结预演
+
+普通任务在创建或首次领取前用 --target-version 指定归属。正式发布卡用 --release-version，二者互斥。开放任务已有提交而未登记归属时，Manager 或 Maintainer 核对计划与交付物后可补登记一次。操作需要当前修订号、依据，且不得存在活动写权、未回收租约、冻结或在途责任。原提交、范围、角色和评审状态保持不变。归属变更记入事件，重新读取修订号后再办理评审。
+
+```bash
+mf r5 task assign-version "$TASK" --expected-rev "$REV" --target-version "$VERSION" --reason "$BASIS" --json
+mf release freeze --dry-run --project-dir "$WORKSPACE" --source-dir "$SOURCE" --version "$RELEASE_VERSION" --task "$RELEASE_TASK"
+```
+
+预演复用正式校验，不写清单、状态或冻结日志。明确属于其他版本的开放任务按 other_version 排除，未标版本的同路标未完成任务仍参与检查。版本归属不会自动验收需求、消除缺陷、清除失败预检或赋予发布权限。
+
+## 稀疏检出下的缺陷编号
+
+新编号核对契约目录、路标和归档中的工作区文件，以及 Git 索引与 HEAD，包括未检出的路径。无法读取已有仓库时停止分配。新文件以独占方式创建，遇到并发占用重新计算。旧记录若有同名冲突，先以提交、路标、标题和创建时间区分对象，分别备份并核实新编号。保留原始流水及已验收交付物，另存迁移对照和当前可编辑的引用。

@@ -27,14 +27,26 @@ RECOVERY = {
 }
 
 
+def _set_version(task, version, *, release=False):
+    from ..task_links import valid_task_version
+
+    if not valid_task_version(version):
+        raise TaskFlowError("INPUT_GAP", "版本格式无效", rule="release_version")
+    _require(not task.release_version and not task.target_version, "已有版本归属，不能重复绑定或覆盖")
+    if release:
+        task.release_version = version
+    else:
+        task.target_version = version
+
+
 def configure(task, args):
     """Add explicit references. No grants are derived from the title or obligations."""
     version = getattr(args, "release_version", None)
-    if version is not None:
-        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?", version):
-            raise TaskFlowError("INPUT_GAP", "发布版本格式无效", rule="release_version")
-        _require(task.release_version in (None, version), "不能覆盖已有发布版本绑定")
-        task.release_version = version
+    if version is not None and task.release_version != version:
+        _set_version(task, version, release=True)
+    target = getattr(args, "target_version", None)
+    if target is not None and task.target_version != target:
+        _set_version(task, target)
     if args.path_base:
         task.path_base = args.path_base
     if task.path_base not in ("workspace", "project", "auto"):
@@ -147,12 +159,19 @@ def change(runtime, args):
             and stage.status == "ready",
             "只能修改待领取的实施阶段",
         )
-    if action == "configure":
+    if action == "assign-version":
+        _require(task.result in ("submitted", "in_progress") and args.reason.strip(),
+                 "需开放待处理的任务及可核实的版本归属依据")
+        _set_version(task, args.target_version)
+        detail.update(target_version=task.target_version, reason=args.reason.strip(),
+                      actor_session=actor.session_id)
+    elif action == "configure":
         _require(not task.submissions, "已有提交历史，不能追改本轮输入")
         configure(task, args)
         _require(task.to_dict() != before, "未提供新关联或范围")
         detail.update(
             requirements=task.requirements, release_version=task.release_version,
+            target_version=task.target_version,
             path_base=task.path_base,
             inputs={s.stage_id: s.read_paths for s in task.stages},
         )

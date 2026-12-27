@@ -92,7 +92,8 @@ def _register_task(subparsers: Any) -> None:
     create_p.add_argument("--scope-path", action="append", default=None)
     create_p.add_argument("--verify-scope", action="append", default=None)
     create_p.add_argument("--verify-command", action="append", default=None)
-    create_p.add_argument("--release-version")
+    create_p.add_argument("--release-version", help="正式发布卡绑定版本")
+    create_p.add_argument("--target-version", help="普通任务所属版本")
     create_p.add_argument("--path-base", choices=("workspace", "project", "auto"), default="auto")
     create_p.add_argument("--read-path", action="append", default=[])
     create_p.add_argument("--review-read-path", action="append", default=[])
@@ -105,6 +106,7 @@ def _register_task(subparsers: Any) -> None:
 
     from .task_flow.maintenance import IMPACTS
     for command, help_text in [("configure", "登记未领取任务的需求和只读输入"),
+                               ("assign-version", "为未标版本的开放任务补登记归属，保留提交和评审"),
                                ("intervene", "Maintainer 流程例外，先返回 AskUser 确认信息")]:
         parser = task_sub.add_parser(command, help=help_text)
         _add_task_common(parser)
@@ -113,9 +115,14 @@ def _register_task(subparsers: Any) -> None:
         if command == "configure":
             parser.set_defaults(operation="configure")
             parser.add_argument("--release-version")
+            parser.add_argument("--target-version")
             parser.add_argument("--path-base", choices=("workspace", "project"))
             for option in ("--read-path", "--review-read-path", "--requirement"):
                 parser.add_argument(option, action="append", default=[])
+        elif command == "assign-version":
+            parser.set_defaults(operation="assign-version")
+            parser.add_argument("--target-version", required=True)
+            parser.add_argument("--reason", required=True)
         else:
             parser.add_argument("--operation", required=True, choices=tuple(IMPACTS))
             parser.add_argument("--reason", required=True)
@@ -183,7 +190,10 @@ def _register_task(subparsers: Any) -> None:
     resolve_p = task_sub.add_parser("resolve", help="评审/Manager 结果与关闭处置")
     _add_task_common(resolve_p)
     resolve_p.add_argument("task_id")
-    resolve_p.add_argument("--result", required=True)
+    resolve_p.add_argument("--result", required=True, help=(
+        "Reviewer 以 PASS、PASS_WITH_RISK 或 NEEDS_REWORK 登记本轮意见，"
+        "带 --stage、--revision 和 --basis。Manager 另用 rework 启动新轮次"
+    ))
     resolve_p.add_argument("--revision", type=int, default=None)
     resolve_p.add_argument("--basis", default=None)
     resolve_p.add_argument("--remaining", action="append", default=None)
@@ -743,7 +753,7 @@ def _prepare_card_home(runtime: R5Runtime) -> None:
 
 def _task_change(args):
     from .task_flow.maintenance import change
-    required = ("manager", "maintainer") if args.operation == "configure" else ("maintainer",)
+    required = ("manager", "maintainer") if args.operation in ("configure", "assign-version") else ("maintainer",)
     with runtime_session(args, required_roles=required) as runtime:
         return change(runtime, args)
 
@@ -995,13 +1005,9 @@ def _normalize_resolve_result(value: str) -> str:
         return "review_pass"
     if lower in ("review_pass", "review-pass"):
         return "review_pass"
-    if upper == "NEEDS_REWORK" or lower in (
-        "review_rework",
-        "review-rework",
-        "rework",
-        "reject_pending_rework",
-        "needs_rework",
-    ):
+    if upper == "NEEDS_REWORK" or lower in ("review_rework", "review-rework"):
+        return "review_rework"
+    if lower in ("rework", "reject_pending_rework"):
         return "rework"
     if lower in ("accept", "accepted"):
         return "accept"
@@ -1053,6 +1059,12 @@ def _validate_resolve_args(
     binding: Any,
     result_norm: str,
 ) -> None:
+    if result_norm == "review_rework":
+        if args.revision is None or not args.stage:
+            raise R5RuntimeError("INPUT_GAP", "需绑定当前评审阶段和修订号",
+                                 rule="review_revision", alternative="核实 --stage 和 --revision")
+        if args.verdict not in (None, "NEEDS_REWORK") or args.remaining or args.new_requirement:
+            raise _resolve_option_mismatch("verdict/remaining/new-requirement", result_norm)
     if args.manager_override:
         if result_norm != "rework":
             raise _resolve_option_mismatch("--manager-override", result_norm)
@@ -1212,11 +1224,11 @@ def _validate_resolve_args(
             if not _rework_will_escalate(task, args):
                 raise R5RuntimeError(
                     "INPUT_GAP",
-                    "rework 需要 --new-session-id 为目标 worker 会话签发新轮次租约",
+                    "rework 需要 --new-session-id 为原执行者的新会话签发新轮次租约",
                     target="new_session_id",
                     rule="new_session_required",
                     alternative=(
-                        "提供存在真实 SessionStart 锚点的目标 worker 会话 ID（--new-session-id）；"
+                        "提供存在真实 SessionStart 锚点的原执行者的新会话 ID（--new-session-id）；"
                         "不接受自报角色，旧轮/旧会话不可复用"
                     ),
                 )
@@ -1259,7 +1271,7 @@ def _task_resolve(args: argparse.Namespace) -> dict[str, Any]:
     with runtime_session(args, required_roles=required, extra_bindings=extra_bindings) as runtime:
         task = runtime.flow.task(runtime.project_id, args.task_id)
         _validate_resolve_args(args, task, runtime.binding, result_norm)
-        if result_norm == "review_pass":
+        if result_norm in ("review_pass", "review_rework"):
             from .task_access import verify_review
             verify_review(runtime, task)
         revision = args.revision if args.revision is not None else task.rev
@@ -1507,6 +1519,7 @@ def dispatch_prompt(card: dict[str, Any]) -> str:
         f'{task_id} {card["title"]}',
         f'阶段 {card["stage"]} · {stage.get("status", card["result"])} · '
         f'next_owner={card["owner_role"]} · {card["next_action"]}',
+        *([f'任务归属版本 {card["target_version"]}'] if card.get("target_version") else []),
         *([f'发布版本 {card["release_version"]}'] if card.get("release_version") else []),
         f'范围 {json.dumps(stage.get("allowed_paths", []), ensure_ascii=False)}',
         f'只读输入 {json.dumps(stage.get("read_paths", []), ensure_ascii=False)}',
@@ -1515,7 +1528,18 @@ def dispatch_prompt(card: dict[str, Any]) -> str:
         f'复核范围 {json.dumps(stage.get("review_scope", []), ensure_ascii=False)}',
         f'核对 mf r5 task show {task_id}',
     ]
-    if card["open"] and not card["frozen"]:
+    if card["open"] and not card["frozen"] and stage.get("kind") == "review":
+        if stage.get("status") != "completed":
+            lines.append(
+                f"只读复核，无需领取实施租约或心跳。核对本轮提交后用 mf r5 task resolve {task_id} "
+                f"--stage {card['stage']} --revision {card['rev']} --result <结论> --basis <依据>。"
+                "结论可为 PASS、PASS_WITH_RISK 或 NEEDS_REWORK。交 Manager 续办。"
+            )
+        elif stage.get("verdict") == "NEEDS_REWORK":
+            lines.append("Manager 核实返工意见后用 resolve --result rework 为原执行者的新会话办理返工。")
+        else:
+            lines.append("评审结束，由 Manager 核对结论和后续处置。")
+    elif card["open"] and not card["frozen"]:
         lines.append(f"在对应角色的新会话运行 mf r5 task preflight {task_id}，"
                      "核对资格与租约后再操作。提交后停写，复核须不同 owner。")
     else:
