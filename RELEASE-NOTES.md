@@ -2,6 +2,8 @@
 
 ## 1.5.2（待发布）
 
+- R5 旧库与新版不兼容时，可用 `mf recovery inspect` 和 `mf recovery plan --mode open-only` 只读核对未完成事项。能继续使用原库的项目无需切换。
+- 需要切换时，先停用旧客户端并备份。经独立签名批准后，Manager 可用 `mf recovery apply` 封存旧库并切换到空库。请按新版流程重新建卡，用 `mf recovery verify` 核对待办与需求覆盖情况。旧租约、审批和评审结论不会转到新卡。若操作中断，先运行 `verify` 核实状态，详见[切换与续办指南](docs/LOCAL-RECOVERY-R5.md#升级时只保留未完成的工作)。
 - [旧版本机恢复](docs/LOCAL-RECOVERY-R5.md)现可识别两种历史续办凭据。主库序号和记录数均为 3 时，视图序号可以是 3，也可以是导入任务后产生的 4。后者须通过原始快照和同一张开放任务卡重放核验。请保留原凭据，无需手工改写序号。
 - 修复 BUG-0048。独立 Reviewer 在 S2 可直接读取本轮已提交且摘要一致的复核对象和明确授权的输入，也可用 `mf context expand requirements/REQ-0041.md --reason packet_missing` 这类契约相对路径分段读取。无需重新绑定会话或领取实施租约。
 - 复核需要参考 Designer 的标准技能时，任务须在复核阶段的 `read_paths` 中逐项列出对应的 `SKILL.md`。目录和通配符不会授予技能读取权限。项目拒绝策略、写入限制和跨项目隔离继续生效。
