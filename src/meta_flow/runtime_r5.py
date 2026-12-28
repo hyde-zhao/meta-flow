@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import json
 import platform
+import re
 import socket
 import sqlite3
 from collections.abc import Iterator, Mapping, Sequence
@@ -32,9 +34,10 @@ import yaml
 from . import identity, roles
 from .artifact_store import ArtifactStore, default_store_root, project_home
 from .authority import Clock, SystemClock, TrustedBinding
-from .authority.first_home import check_local_home
+from .authority.first_home import check_local_home, home_index
 from .authority.local_control import MissingAssignment, session_actor, session_request
-from .authority.registry import registry_db_path
+from .authority.models import canonical_json
+from .authority.registry import ProtectedRegistry, registry_db_path
 from .state_store import StateStore
 from .task_flow import (
     ProductionTaskFlow,
@@ -157,6 +160,40 @@ def local_machine_id() -> str:
     return name.strip() or "local-machine"
 
 
+def current_state_dir(home: Path, project_id: str) -> Path:
+    """Only a verified per-account pin can select a new private generation."""
+    default = home / R5_STATE_DIR
+    pin = home_index(project_id)
+    if not pin.exists() and not pin.is_symlink():
+        return default
+    try:
+        if pin.resolve() != pin or not pin.is_file():
+            raise ValueError("unsafe home index")
+        saved = json.loads(pin.read_bytes())
+        physical = saved["home"]
+        db = Path(physical["db"])
+        if db.parent.name == R5_STATE_DIR:
+            return default
+        protected = home / R5_PROTECTED_DIR
+        if (not re.fullmatch(r"state-[0-9a-f]{64}", db.parent.name)
+                or db.parent.parent != home or db.name != R5_TASK_FLOW_DB
+                or db.resolve() != db or not db.is_file() or db.stat().st_nlink != 1):
+            raise ValueError("invalid recovery target")
+        registry = ProtectedRegistry(project_id, protected, local_machine_id(), existing_only=True)
+        if (physical["project"] != project_id
+                or physical["registry"] != str(registry.db_path)
+                or not registry.verify_signature(canonical_json(physical).encode(), saved["signature"])):
+            raise ValueError("invalid recovery signature")
+        for file, key in ((db, "dbIdentity"), (registry.db_path, "registryIdentity")):
+            stat = file.stat()
+            if [stat.st_dev, stat.st_ino] != physical[key]:
+                raise ValueError("replaced recovery file")
+        return db.parent
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        raise R5RuntimeError("UNCERTAIN", "无法核验本机写点索引或恢复目标",
+                             rule="recovery_home", alternative="保留原件并检查恢复回执") from exc
+
+
 def resolve_paths(
     project_dir: str | Path,
     *,
@@ -200,7 +237,7 @@ def resolve_paths(
         else default_store_root().expanduser().resolve()
     )
     home = project_home(root, project_id)
-    state_dir = home / R5_STATE_DIR
+    state_dir = current_state_dir(home, project_id)
     protected_dir = home / R5_PROTECTED_DIR
     artifacts_dir = home / R5_ARTIFACTS_DIR
     if _is_within(home, start):
@@ -661,6 +698,9 @@ def open_runtime(
             execution_roles=execution_roles,
         )
         try:
+            if production.state_store.phase == "sealed" and production.state_store._has_meta("open_only_seal"):
+                raise R5RuntimeError("SEALED", "原业务库已封存", rule="open_only_sealed",
+                                     alternative="核对写点索引，未完成切换时按原计划重试")
             registry = production.authority.registry
             with registry.transaction(immediate=False) as conn:
                 meta = registry.meta(conn)

@@ -46,12 +46,16 @@ def _identity(paths):
     return identity
 
 
+def home_index(project: str) -> Path:
+    return Path.home() / ".meta-flow" / "writer-homes" / (sha256_hex(project) + ".json")
+
+
 def check_local_home(
     paths, registry=None, *, reserve: bool = False, required: bool = False
 ) -> None:
     """Pin one private database pair per local account, independent of --store-root."""
     base = Path.home() / ".meta-flow"
-    pin = base / "writer-homes" / (sha256_hex(paths.project_id) + ".json")
+    pin = home_index(paths.project_id)
     registered = registry_db_path(paths.project_id, paths.protected_dir)
     default = registry_db_path(
         paths.project_id, base / "projects" / paths.project_home.name / "protected"
