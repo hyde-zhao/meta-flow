@@ -93,13 +93,22 @@ def test_contract_worker(layout, capsys):
     assert access("Edit", file)
 
 
-def test_configure_inputs_and_review(layout, capsys, monkeypatch):
+@pytest.mark.parametrize("host,skills", [("codex", ".agents"), ("claude-code", ".claude")])
+def test_configure_inputs_and_review(layout, capsys, monkeypatch, host, skills):
     import yaml
     from test_cli_r5_rework import _anchor_file, _fail, _run
 
     from meta_flow.req import trace_requirement
 
     ws, call, access = layout
+    skill = f"contract/{skills}/skills/design-option-compare/SKILL.md"
+    (ws.root / skill).parent.mkdir(parents=True)
+    (ws.root / skill).write_text("design method")
+    sibling = skill.replace("design-option-compare", "requirement-mapping")
+    (ws.root / sibling).parent.mkdir(parents=True)
+    (ws.root / sibling).write_text("other skill")
+    private = f"contract/{skills}/settings.json"
+    (ws.root / private).write_text("{}")
     call(
         "manager",
         "create",
@@ -125,6 +134,12 @@ def test_configure_inputs_and_review(layout, capsys, monkeypatch):
         INPUT,
         "--review-read-path",
         INPUT,
+        "--review-read-path",
+        skill,
+        "--review-read-path",
+        f"contract/{skills}/skills/*/SKILL.md",
+        "--review-read-path",
+        private,
         "--requirement",
         "REQ-0040",
         "--release-version",
@@ -216,11 +231,14 @@ def test_configure_inputs_and_review(layout, capsys, monkeypatch):
         {
             **yaml.safe_load(path.read_text()),
             "agent_type": "reviewer",
-            "host": "claude-code",
+            "host": host,
             "actor_id": "independent",
         },
     )
     ws.use(monkeypatch, "review")
+    if host == "codex":
+        monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+        monkeypatch.setenv("CODEX_THREAD_ID", "review")
 
     def check(tool, target):
         return guard.pretool_decision(
@@ -228,13 +246,41 @@ def test_configure_inputs_and_review(layout, capsys, monkeypatch):
                 tool_name=tool,
                 session_id="review",
                 cwd=str(ws.project),
-                tool_input={"file_path": str(target)},
+                tool_input={"command" if tool == "Bash" else "file_path": str(target)},
             )
         )
 
-    for target in [ws.root / OUTPUT, ws.root / INPUT]:
+    def expand(name, *options):
+        return _run(capsys, [
+            "context", "expand", name.removeprefix("contract/"),
+            "--reason", "packet_missing", *options,
+        ])
+
+    for name, content in [(OUTPUT, "doc"), (INPUT, "input"), (skill, "design method")]:
+        target = ws.root / name
         assert not check("Read", target)
         assert check("Write", target)
+        code, out, err = expand(name)
+        assert code == 0 and out.endswith(content + "\n"), (out, err)
+    batch = f"wc -l ../{OUTPUT} ../{INPUT} ../{skill}"
+    assert not check("Bash", batch)
+    assert check("Bash", batch + f" ../{sibling}")
+    for denied in (sibling, private):
+        assert check("Read", ws.root / denied)
+        assert expand(denied)[0] != 0
+    (ws.root / skill).rename(ws.root / (skill + ".bak"))
+    (ws.root / skill).symlink_to(ws.root / sibling)
+    assert check("Read", ws.root / skill)
+    assert expand(skill)[0] != 0
+    assert expand(sibling, "--actor", "manager")[0] != 0
+    assert expand(INPUT, "--max-bytes", "2")[1].endswith("in\n")
+    policy = ws.root / ".meta-flow/policy.yaml"
+    _write_yaml(policy, {"deny": [
+        dict(id="blocked", subject="reviewer", operation="file.read", object=INPUT),
+    ]})
+    assert check("Read", ws.root / INPUT)
+    assert expand(INPUT)[0] != 0
+    policy.unlink()
     assert check("Read", ws.root / OUTPUT.replace("1.5.1", "1.5.2"))
     review = _args(
         ws,
@@ -252,9 +298,12 @@ def test_configure_inputs_and_review(layout, capsys, monkeypatch):
         "checked",
     )
     (ws.root / OUTPUT).write_text("drift")
+    assert check("Read", ws.root / OUTPUT)
+    assert expand(OUTPUT)[0] != 0
     _fail(capsys, review, rule="submission_digest")
     (ws.root / OUTPUT).write_text("doc")
     assert _ok(capsys, review)["task"]["stages"][-1]["verdict"] == "PASS"
+    assert expand(INPUT)[0] != 0
     assert not call("manager", "resolve", CARD, "--result", "accept", "--basis", "reviewed")[
         "task"
     ]["open"]

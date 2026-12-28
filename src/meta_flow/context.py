@@ -14,6 +14,7 @@ from typing import Any
 
 import yaml
 
+from . import project_access, roles, task_access
 from .state import read_current, tail_lines
 from .workspace import detect_role, resolve_contract
 
@@ -349,6 +350,34 @@ def _resolve_expand_target(
     raise ContextError(f"只能读取 contract 或当前交付库内文件: {target}")
 
 
+def _review_expand(root: Path, contract: Path, target: Path, anchor: dict) -> str:
+    """R5 review is read-only and never falls back to another task's legacy scope."""
+    from .runtime_r5 import R5RuntimeError
+
+    sid = roles.current_session_id()
+    if (
+        not sid
+        or anchor["session_id"] != sid
+        or anchor["root"] != root
+        or anchor["host"] != roles.current_host()
+        or anchor["source"] != "session-start"
+    ):
+        raise ContextError("复核会话与交付根绑定不符")
+    error = project_access.read_error(
+        target, "worker", anchor["project_id"], Path(anchor["workspace_root"]), anchor, sid
+    )
+    if error:
+        raise ContextError(error)
+    try:
+        task_access.check_policy(root, "reviewer", target, write=False)
+    except R5RuntimeError as exc:
+        raise ContextError(f"项目策略拒绝复核读取: {target}") from exc
+    access = task_access.current(root, contract, sid)
+    if not access.allows(target, write=False):
+        raise ContextError(access.error or "复核读取须匹配本轮提交摘要与 review_scope 或显式 read_paths")
+    return access.selected
+
+
 def expand(
     project: str | Path,
     relative_path: str,
@@ -366,7 +395,9 @@ def expand(
     for name, value in (("start", start), ("end", end), ("max_bytes", max_bytes)):
         if value is not None and (not isinstance(value, int) or value < 0):
             raise ContextError(f"--{name.replace('_', '-')} 必须是非负整数")
-    role, actor_id = _actor(actor)
+    anchor = roles.read_anchor(Path.cwd()) or {}
+    reviewer = anchor.get("agent_type") == "reviewer"
+    role, actor_id = ("worker", "reviewer") if reviewer else _actor(actor)
     worker_root: Path | None = None
     tasks: list[dict[str, Any]] = []
     if role == "worker":
@@ -379,14 +410,18 @@ def expand(
         delivery = _worker_delivery(worker_root)
         if not delivery:
             raise ContextError(f"交付库缺少 delivery.yaml，无法确定作用域: {worker_root}")
-        tasks = _current_tasks(_in_progress_tasks(contract, delivery))
+        if not reviewer:
+            tasks = _current_tasks(_in_progress_tasks(contract, delivery))
     target, display = _resolve_expand_target(project_path, contract, relative_path)
     if _impl_wt_path(target):
         raise ContextError(
             "旧 .impl-wt 工作副本路径不可读（fail-closed）；"
             "请使用当前交付库路径"
         )
-    if target.is_relative_to(contract):
+    review_task = None
+    if reviewer and worker_root is not None:
+        review_task = _review_expand(worker_root, contract, target, anchor)
+    elif target.is_relative_to(contract):
         relative = target.relative_to(contract).as_posix()
         if relative.startswith("archive/") and role != "maintainer":
             raise ContextError(
@@ -477,6 +512,7 @@ def expand(
         contract,
         {
             "event": "context.expand",
+            **({"task": review_task} if review_task else {}),
             "actor": actor_id,
             "role": role,
             "path": display,

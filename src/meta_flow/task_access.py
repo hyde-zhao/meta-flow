@@ -29,7 +29,24 @@ class Location:
     card: str
 
 
-def locate(root, contract, path, task):
+def _review_skill(local, name, stage):
+    """A contract skill is review material only when named literally by the stage."""
+    from .host_adapter.role_skills import SKILL_ROOTS, role_triggers, skill_path
+
+    return (
+        stage is not None
+        and stage.kind == "review"
+        and name in stage.read_paths
+        and not path_allowed(name, stage.review_scope)
+        and any(
+            local == skill_path(host, skill)
+            for host in SKILL_ROOTS
+            for skill in role_triggers("designer").values()
+        )
+    )
+
+
+def locate(root, contract, path, task, *, review_input=False):
     """Map an actual path to exactly one spelling. Never try both roots for a grant."""
     root, contract = root.resolve(), contract.resolve()
     workspace = find_workspace_root(root)
@@ -39,7 +56,7 @@ def locate(root, contract, path, task):
     if not path.is_relative_to(repo) or path.resolve() != path:
         return None
     local = path.relative_to(repo)
-    if not local.parts or PROTECTED.intersection(local.parts):
+    if not local.parts:
         return None
     if in_contract and (
         local.parts[0] in {"archive", "state"}
@@ -79,6 +96,13 @@ def locate(root, contract, path, task):
     if qualified and (not workspace or not path.is_relative_to(workspace)):
         return None
     name = path.relative_to(workspace) if qualified else local
+    if PROTECTED.intersection(local.parts) and not (
+        review_input
+        and in_contract
+        and _review_skill(local.as_posix(), name.as_posix(), task.stage_state())
+        and path.is_file()
+    ):
+        return None
     return Location(repo, local.as_posix(), name.as_posix())
 
 
@@ -219,14 +243,14 @@ class Access:
     def allows(self, path, *, write):
         matches = []
         for task, _lease, sub in self.grants:
-            loc = locate(self.root, self.contract, path, task)
+            if sub and write:
+                continue
+            loc = locate(self.root, self.contract, path, task, review_input=bool(sub))
             if not loc:
                 continue
             stage = task.stage_state()
             name = loc.card
             if sub:
-                if write:
-                    continue
                 output = next((f for f in sub.files if f.path == name), None)
                 if output and scope_matches(loc, stage.review_scope, task) and intact(path, output):
                     matches.append(task.task_id)
