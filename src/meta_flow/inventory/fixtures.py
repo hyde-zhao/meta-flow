@@ -627,6 +627,9 @@ def support_matrix(
             # Fixed, tested pairs only. Do not infer support from the running version.
             {"from": "1.3.8", "to": "1.5.1", "proven": True},
             {"from": "1.5.0", "to": "1.5.1", "proven": True},
+            {"from": "1.3.8", "to": "1.5.2", "proven": True},
+            {"from": "1.5.0", "to": "1.5.2", "proven": True},
+            {"from": "1.5.1", "to": "1.5.2", "proven": True},
         ]
     if migrations is None:
         migrations = [
@@ -640,7 +643,7 @@ def support_matrix(
         ]
     return {
         "schema": "r5-support-matrix-1",
-        "measured_at": "2026-12-27T08:12:24+00:00",
+        "measured_at": "2026-12-28T03:57:52+00:00",
         "min_provable_version": min_provable_version,
         "recommended_min_version": min_provable_version,
         "hosts": list(hosts),

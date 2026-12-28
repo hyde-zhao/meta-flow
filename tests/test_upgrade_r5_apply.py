@@ -129,12 +129,44 @@ def digest_bytes_match(path: Path, expected: bytes) -> bool:
     return digest_bytes(path.read_bytes()) == digest_bytes(expected)
 
 
-def test_apply_conflicts_customized_skills_and_reviewer_preserve_all(tmp_path: Path) -> None:
+def test_upgrade_from_released_151(tmp_path: Path) -> None:
+    from meta_flow.inventory.fixtures import support_matrix
+
+    registry = builtin_registry()
+    # Measured with the v1.5.1 release wheel (a46db2b) across all roles and hosts.
+    assert registry.target_digest("1.5.1") == (
+        "sha256:6d5472f0cb03b45271f8b3052a44f67e594ff21d693729df937cc707ef4460b0"
+    )
+    assert registry.upgrade_path("1.5.1") == ("1.5.1", TARGET_VERSION)
+    assert any(
+        pair["from"] == "1.5.1" and pair["to"] == TARGET_VERSION and pair["proven"]
+        for pair in support_matrix()["direct_upgrades"]
+    )
+    directory = make_directory(
+        tmp_path, directory_id="worker-151", host="both", installed_version="1.5.1"
+    )
+    root = Path(directory.root)
+    for name in ("AGENTS.md", "CLAUDE.md"):
+        customise_user_section(root / name, f"keep {name}")
+    _, result = _plan_and_apply(
+        tmp_path,
+        make_service(tmp_path, registry),
+        make_inventory("inv-151", [directory]),
+        make_actor(),
+    )
+    assert result.status == "applied_pending_reload"
+    for name in ("AGENTS.md", "CLAUDE.md"):
+        entry = (root / name).read_text(encoding="utf-8")
+        assert f"keep {name}" in entry and TARGET_VERSION in entry
+
+
+@pytest.mark.parametrize("version", ["1.3.8", "1.5.1"])
+def test_apply_conflicts_customized_skills_and_reviewer_preserve_all(
+    tmp_path: Path, version: str
+) -> None:
     registry = builtin_registry()
     actor = make_actor()
-    directory = make_directory(
-        tmp_path, directory_id="worker-custom", installed_version="1.3.8"
-    )
+    directory = make_directory(tmp_path, directory_id="worker-custom", installed_version=version)
     root = Path(directory.root)
     customized = [
         ".claude/skills/skill-a/SKILL.md",

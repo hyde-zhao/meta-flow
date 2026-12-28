@@ -95,7 +95,7 @@ class SharedConsumer:
             return False
         if self.installed_version == target_version:
             return True
-        return self.installed_version in {"1.3.7", "1.3.8", "1.5.0", TARGET_VERSION}
+        return self.installed_version in {"1.3.7", "1.3.8", "1.5.0", "1.5.1", TARGET_VERSION}
 
     def to_dict(self) -> dict[str, Any]:
         return {

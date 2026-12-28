@@ -38,6 +38,7 @@ UPGRADE_PATHS: dict[str, tuple[str, ...]] = {
     "1.3.7": ("1.3.7", "1.3.8", TARGET_VERSION),
     "1.3.8": ("1.3.8", TARGET_VERSION),
     "1.5.0": ("1.5.0", TARGET_VERSION),
+    "1.5.1": ("1.5.1", TARGET_VERSION),
     TARGET_VERSION: (TARGET_VERSION,),
 }
 
@@ -311,7 +312,7 @@ class ManifestRegistry:
         project_kind: str,
         project_id: str,
     ) -> dict[str, FileSpec]:
-        if version == "1.5.0":
+        if version in {"1.5.0", "1.5.1"}:
             return ManifestRegistry(version)._artifact_manifest(role, host, project_kind, project_id)
         if version == TARGET_VERSION:
             return self._artifact_manifest(role, host, project_kind, project_id)
