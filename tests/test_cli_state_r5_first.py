@@ -28,7 +28,8 @@ from meta_flow.authority.registry import ProtectedRegistry, registry_db_path
 def legacy(tmp_path, monkeypatch, capsys, request):
     ws = _make_workspace(tmp_path, "first-local")
     issue = independent_signer(tmp_path, monkeypatch)
-    old = getattr(request, "param", "") == "136"
+    projected = getattr(request, "param", "") == "136-projected"
+    old = projected or getattr(request, "param", "") == "136"
     card = b"id: T\npipeline:\n  current_stage: P2\nowner_role: designer\n"
     if old:
         for name in ("manager", "worker"):
@@ -170,6 +171,11 @@ def legacy(tmp_path, monkeypatch, capsys, request):
             }
 
         audit["markerType"] = "file"
+        view_seq = 3
+        if projected:
+            view_seq = run("sess-manager", "view", "summary")["snapshot"]["seq"]
+            assert view_seq == 4
+            assert run("sess-manager", "state", "snapshot")["snapshot"]["seq"] == 3
         historical = {
             "before-resume-0426/r5-snapshot.json": snapshot(0),
             "production-snapshot.json": snapshot(3),
@@ -194,8 +200,8 @@ def legacy(tmp_path, monkeypatch, capsys, request):
                     "seq": 3,
                     "before_seq": 0,
                     "rows": 3,
-                    "view_seq": 3,
-                    "open_tasks": ["T"],
+                    "view_seq": view_seq,
+                    "open_tasks": 1 if projected else ["T"],
                     "revision": sha256_hex(card),
                     "execution_right": None,
                     "authority_state": "uninitialized",
@@ -298,7 +304,7 @@ def test_manager_queries_with_only_host_anchor(legacy, monkeypatch, capsys):
         assert _ok(capsys, ["r5", *cmd, "--store-root", str(ws.store_root)])["ok"]
 
 
-@pytest.mark.parametrize("legacy", ["136"], indirect=True)
+@pytest.mark.parametrize("legacy", ["136", "136-projected"], indirect=True)
 def test_verified_136_receipts(legacy, monkeypatch, capsys):
     ws, run, made, resume = legacy
     directory = local_control.ROOT / sha256_hex(ws.project_id)
@@ -321,6 +327,8 @@ def test_verified_136_receipts(legacy, monkeypatch, capsys):
         ("before-resume-0426/r5-snapshot.json", '"seq": 0', '"seq": 1'),
         ("production-snapshot.json", "P2-review", "wrong"),
         ("production-apply.json", '"designer"', '"worker"'),
+        ("continuation.json", '"seq": 3', '"seq": 4'),
+        ("continuation.json", '"rows": 3', '"rows": 4'),
         ("continuation.json", '"active_leases": []', '"active_leases": ["L"]'),
         ("isolation.json", '"unknown": []', '"unknown": ["old"]'),
         ("external.json", '"pending": []', '"pending": ["op"]'),
@@ -417,6 +425,35 @@ def test_verified_136_receipts(legacy, monkeypatch, capsys):
         ],
     )["lease"]
     assert lease["stage"] == "P2"
+
+
+@pytest.mark.parametrize("legacy", ["136-projected"], indirect=True)
+def test_reject_unverified_legacy_view(legacy, monkeypatch):
+    from meta_flow.goal_view import GoalView
+
+    ws, run, _, _ = legacy
+    directory = local_control.ROOT / sha256_hex(ws.project_id)
+    path = directory / "cutover.json"
+    audit = json.loads(path.read_bytes())
+    exhibit = directory / "continuation.json"
+    data = json.loads(exhibit.read_bytes())
+
+    def check_denied(value):
+        data["production"]["view_seq"] = value
+        exhibit.write_text(json.dumps(data))
+        audit["digests"][exhibit.name] = sha256_hex(exhibit.read_bytes())
+        path.write_text(json.dumps(audit))
+        run.issue(path)
+        denied = run("sess-manager", "state", "prepare-first", deny=True)
+        assert denied["rule"] == "historical_continuation"
+
+    for value in (2, 5, "4", 4.0, None):
+        check_denied(value)
+    # A signed 4 is insufficient if replay does not reproduce it.
+    monkeypatch.setattr(GoalView, "ApplyTaskFlow", lambda view, flow: view.current_snapshot())
+    check_denied(4)
+    assert run("sess-manager", "state", "info")["authority"]["state"] == "uninitialized"
+    assert not (ws.home / ".meta-flow" / "writer-homes").exists()
 
 
 def test_other_target_competes(legacy, tmp_path):

@@ -139,6 +139,37 @@ def _pristine(conn, meta):
         )
 
 
+def _matches_legacy_view(view_seq, snapshot, source, flow):
+    """Legacy receipts recorded either the store or the projected GoalView watermark."""
+    if type(view_seq) is not int or view_seq not in (3, 4):
+        return False
+    if view_seq == snapshot["seq"]:
+        return True
+
+    # Replay the two inputs of the original CLI view, without opening artifacts.
+    # TaskFlow was loaded before the lock, so bind it to the verified task first.
+    from ..goal_view import GoalView
+
+    tasks = flow.tasks()
+    if (
+        len(tasks) != 1
+        or digest_mapping(tasks[0].to_dict()) != source["taskDigest"]
+        or tasks[0].evidence_refs
+        or flow.list_outcomes()
+    ):
+        return False
+    view = GoalView(source["project"])
+    view.ApplyStateSnapshot(snapshot)
+    projected = view.ApplyTaskFlow(flow)
+    facts = view.snapshot_source(projected.snapshot_id)
+    return (
+        projected.generation == source["generation"]
+        and projected.seq == view_seq
+        and facts is not None
+        and facts.open_task_ids() == {source["taskId"]}
+    )
+
+
 def _verify_legacy(runtime, candidate, digests, marker_type):
     """Compare the historical receipts against the locked, replayed source."""
     home, source = candidate["home"], candidate["source"]
@@ -222,7 +253,8 @@ def _verify_legacy(runtime, candidate, digests, marker_type):
         and field("verified_as_of").strip()
         and field("generation") == 1
         and field("before_seq") == 0
-        and field("seq") == field("view_seq") == field("rows") == 3
+        and field("seq") == field("rows") == 3
+        and _matches_legacy_view(field("view_seq"), snapshot, source, runtime.flow)
         and single_task(field("open_tasks"))
         and (field("execution_right") is None or field("execution_right") is False)
         and field("authority_state") == "uninitialized"

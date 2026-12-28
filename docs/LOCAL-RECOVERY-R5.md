@@ -110,6 +110,8 @@ mf r5 state inspect-first --project-dir "$PWD" --store-root "$STORE" --json > "$
 |custody.raw|当前独立核证的连续保管依据，附主机和卷标识、挂载与备份记录、原路径、两库替换审计、当前设备和 inode、原标记及核验结论。核心摘要可能相同，单靠它或相同路径无法排除替换|
 |inventory.raw、ledger.raw|当前独立核验的全部写端及隔离实证、逐笔外部操作对账原据|
 
+历史续办凭据中的主库 `seq` 和 `rows` 均须为 3。`view_seq` 可记录主库序号 3，也可记录合入 TaskFlow 后的视图序号 4。后者须用原始快照和同一张开放任务卡重放验证。视图序号递增不代表主库多了一笔写入。保留原始凭据，不要手工对齐序号。
+
 核验人按主机、账户、默认及自定义根、离线副本逐项排查，检查启动项、服务、定时作业和挂载。停旧进程并阻断重启，旧卷脱机或只读封存，撤销旧端访问并从独立管理面复核。记录主机、卷、时间、停用及复查回执。可用 findmnt --target "$DB"、stat -c '%d %i %w %n' "$DB" "$REG"、lsof -- "$DB" "$REG" 辅查当前原库和登记。对每个作业和外部操作号核对完成或取消的原始回执。保持隔离持续有效。无法确认原库连续性、缺历史路径配对、无法穷尽旧端、存在在途或未知结果都停止。已登记走 MoveHome 或经核实的隔离接管，不能重建空登记。
 
 核实后分别制作 isolation.json 和 external.json。前者含 project、target（业务库绝对路径）、inventory（清点完整才填 complete）、otherWriters 和 unknown 两个实际列表。后者含 project、status（对清才填 reconciled）、pending 和 unknown 两个实际列表。任一列表非空都停止。签发人对原件真实性、路径语义、保管连续性、清单完整和持续隔离负责。程序复核两库及原标记、回放、原件摘要、配对、状态和当前签名。签发人 VERIFIER 与 Manager 分离。
