@@ -73,9 +73,9 @@ from .roadmap_exit import (
     read_persisted_dispositions,
 )
 from .runtime_r5 import (
-    R5_STATE_DIR,
     R5_TASK_FLOW_DB,
     R5RuntimeError,
+    current_state_dir,
     resolve_paths,
 )
 from .state_store import StateStore, StateStoreError
@@ -199,7 +199,7 @@ def project_state_dir(project_id: str, *, store_root: str | Path | None = None) 
     verification runs outside the project tree.
     """
 
-    return project_home(_store_root(store_root), project_id) / R5_STATE_DIR
+    return current_state_dir(project_home(_store_root(store_root), project_id), project_id)
 
 
 def task_db_path(project_id: str, *, store_root: str | Path | None = None) -> Path:

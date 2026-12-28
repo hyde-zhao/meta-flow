@@ -6024,9 +6024,10 @@ def build_parser() -> argparse.ArgumentParser:
     hook_session.set_defaults(func=_cmd_hook_session_start)
 
     # T026/CHG-0045：在全部旧命令注册后统一接入 R5 命令与可选并行组。
-    from . import cli_r5
+    from . import cli_r5, cli_recovery
 
     cli_r5.register(sub)
+    cli_recovery.register(sub)
 
     return parser
 

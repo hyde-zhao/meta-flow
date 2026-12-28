@@ -1,5 +1,95 @@
 # R5 本机首次迁入与续办
 
+## 升级时只保留未完成的工作
+
+能直接兼容时沿用现有项目。遇到不兼容时，先提取业务待办，按新版流程重新规划、建卡和验收。任务编号、阶段、负责人和拆分方式均可变化。保留源码、现行需求、设计、未提交成果和必要的业务结论。已关闭的任务不迁入，旧审批、执行权、租约、评审结果和历史证据不会变成新卡的授权或验收依据。
+
+### 1. 只读核对
+
+在对应角色目录使用本项目真实 SessionStart。以下示例使用默认私有根。若原库使用自定义根，所有 recovery 和 R5 命令都要传同一个 `--store-root`。先确认所有客户端均已更新到含 recovery 的工具。
+
+```sh
+mf role --json
+mf recovery inspect
+mf recovery plan --mode open-only
+```
+
+Manager 和 Maintainer 可执行上述检查。检查不创建库或预留写点。Manager 可以另跑 `mf recovery inspect --legacy` 读取本项目契约中活跃路标的 TASK.yaml，无需 R5 库。该清单独立返回，逐项核实 unresolved 和尚未转入 R5 的责任。旧版只存在契约任务且确认为空项目时，停旧端并核实项目绑定后可直接按第 4 步建卡，无需切换。
+
+适用范围为同一主机、账户和项目中可读的 R5 TaskFlow 库，要求原受保护登记、密钥和标记有效。原库可以尚未激活。若库损坏、租约未收回、存在未决外部动作、未完成切换、原库切换令或其他不能自动分类的业务数据，先核实对应问题。禁止删除登记、索引或切换令来消除阻塞。
+
+### 2. 独立批准一次切换
+
+只在确有必要放弃旧运行状态时继续。先停旧客户端、后台作业和其他写端，确认不会自动重启，核实无未决外部操作。保留原库、登记及工作草稿的一致备份。由 Manager 在工作区外的私有空目录 SAFE 保存计划。
+
+```sh
+set -eu
+umask 077
+mf recovery plan --mode open-only > "$SAFE/plan.json"
+jq -e '(.blockers | length) == 0 and .request != null' "$SAFE/plan.json"
+```
+
+核对 items 中每项剩余工作、依赖、待评审成果及验收目标。若有 priorItemsForReconciliation，逐项检查上次清单是否已落实。将未入库需求、缺陷、独立待决策事项和旧目录清单一并核对，避免重复或遗漏。旧卡编号仅供定位。外部清单不会自动写入新库。
+
+使用下文「独立用户批准」的固定信任库、离线私钥和只读挂载。切换仅需针对当前计划的独立签名，无需补签历史迁移材料。普通 Manager 会话可以发起本流程。签发人须独立核实真实 Manager 与启动锚点、项目、主机、原库路径、计划编号、隔离和外部动作对账。任一项不明即停。批准仅覆盖本次切换。
+
+签发人在独立可信环境核实上述事项并同意后，用专用私钥 KEY 和自己的身份 VERIFIER 对已核实的 plan.json 执行以下操作。有效期最长 30 分钟，示例 20 分钟。
+
+```sh
+set -eu
+umask 077
+jq -e --arg verifier "$VERIFIER" '
+  select(.mode=="open-only" and .blockers==[] and .request.planId==.planId
+         and .request.project==.project and .request.openCount==(.items|length))
+  | {request, verifier:$verifier, isolated:true, reconciled:true, reviewed:true,
+     issued:(now|todateiso8601), expires:(now+1200|todateiso8601)}
+' plan.json > decision.json
+cat decision.json
+ssh-keygen -Y sign -f "$KEY" -n mf-r5-recovery decision.json
+```
+
+在本机独立管理终端核实 PROJECT 和 GROUP。只带回签名文件及批准原件。事先完成下文的一次性信任配置。已有批准先核实状态，勿覆盖。
+
+```sh
+set -eu
+ssh-keygen -Y verify -f /etc/meta-flow/allowed_signers -I mf-user \
+  -n mf-r5-recovery -s decision.json.sig < decision.json
+test "$(jq -er .request.project decision.json)" = "$PROJECT"
+P=$(printf %s "$PROJECT" | sha256sum | cut -d' ' -f1)
+ID=$(jq -er '.request.planId | select(test("^[0-9a-f]{64}$"))' decision.json)
+F=/etc/meta-flow/$P/recovery-$ID.json
+test ! -e "$F" && test ! -e "$F.sig" || exit 1
+install -o root -g "$GROUP" -m 0640 decision.json "$F"
+install -o root -g "$GROUP" -m 0640 decision.json.sig "$F.sig"
+```
+
+### 3. 封存并切换
+
+Manager 在生成请求的会话中执行。
+
+```sh
+ID=$(jq -er .planId "$SAFE/plan.json")
+mf recovery apply --plan "$ID"
+mf recovery verify
+```
+
+工具在锁内重核计划及批准，建立空的新业务库，将原库标为 sealed 后原子更新本账户的写点索引。项目 ID、受保护登记、业务仓库与旧制品原件保持原位。新库只带待办摘要和切换回执。切换不派任务。原登记未激活时，新库第一次正常建卡会初始化写点。
+
+断线先 verify。已切换的同一计划重复 apply 只返回回执。若 plan 返回 pendingPublication，原库已封存，保留两库和索引，核实原计划后重试。会话或有效期改变须重新核实并签署本次请求。若签名、登记、文件身份或计划不一致，保持停写并交负责人核对。切换后有新写入时，先保留新增成果并完成独占交接，不手工改回索引。
+
+### 4. 新版重新规划
+
+Manager 按新流程自由拆分、合并、重新指定角色和验收目标。下例为一张设计卡，使用前核实真实需求、工作目录和输入范围。不要先对新空库执行 resume-open。
+
+```sh
+mf r5 task create --task-id R5-P4-T101 --title '完成设计与验收说明' \
+  --owner-role designer --allowed-path 'docs/**' --requirement REQ-0016
+mf req trace REQ-0016 --json
+mf recovery verify --map 1=R5-P4-T101
+```
+
+映射左边取 items 中的 item，右边取新卡号。重复传 --map 支持多对多，每次核对时传入完整映射。unmapped 为未覆盖项，missingRequirements 为原卡显式需求关联的差异。obligations 仅供人工核实。covered 仅说明写点已激活、清单编号覆盖且显式需求未缺失。最后在获派角色的独立会话实际预检、领取、确认 writeAuthorized 并完成提交和评审。
+
 ## 正常建卡与领取
 
 Manager 在空库执行 `mf r5 task create` 会自动初始化本机写点。Worker 和 Designer 可直接使用 `mf r5 task preflight <任务编号>` 和 `mf r5 task start <任务编号>`。预检的 `actionable` 表示可以领取，领取后再看 `writeAuthorized` 确认当前会话的写权。

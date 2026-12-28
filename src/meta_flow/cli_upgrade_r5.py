@@ -753,7 +753,9 @@ def _open_store(args: argparse.Namespace, project_id: str) -> StateStore | None:
         if root.suffix == ".sqlite" or root.suffix == ".db":
             db_path = str(root)
         else:
-            db_path = str(root / "projects" / project_id / "state" / "task_flow.sqlite")
+            from .runtime_r5 import R5_TASK_FLOW_DB, current_state_dir
+
+            db_path = current_state_dir(root / "projects" / project_id, project_id) / R5_TASK_FLOW_DB
     if not db_path:
         return None
     return StateStore(project_id, Path(db_path).expanduser().resolve())

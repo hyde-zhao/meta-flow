@@ -263,6 +263,7 @@ class ProtectedRegistry:
         project_dir: str | Path | None = None,
         busy_timeout_ms: int = 5000,
         max_retries: int = 3,
+        existing_only: bool = False,
     ) -> None:
         if not isinstance(project_id, str) or not project_id.strip():
             raise AuthorityDenied(
@@ -308,16 +309,26 @@ class ProtectedRegistry:
                 )
 
         self.base_dir = protected_root / "authority"
-        self.base_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        try:
-            os.chmod(self.base_dir, 0o700)
-        except OSError:
-            pass
+        if not existing_only:
+            self.base_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                os.chmod(self.base_dir, 0o700)
+            except OSError:
+                pass
         stem = safe_name(project_id)
         self.db_path = self.base_dir / f"{stem}.registry.sqlite3"
         self.key_path = self.base_dir / f"{stem}.secret.key"
         self.marker_path = self.base_dir / f"{stem}.registration.json"
         self.lock_path = self.base_dir / f"{stem}.writer.lock"
+        if existing_only:
+            for file in (self.db_path, self.key_path, self.marker_path):
+                if (file.resolve() != file or not file.is_file()
+                        or file.stat().st_nlink != 1 or not file.stat().st_size):
+                    raise OSError("missing or unsafe original registration")
+            self._secret = bytes.fromhex(self.key_path.read_text().strip())
+            if len(self._secret) != 32:
+                raise ValueError("invalid registry key")
+            return
         self._secret = self._load_or_create_secret()
         self._initialize()
 
