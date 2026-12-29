@@ -33,6 +33,7 @@ from meta_flow.host_adapter import (
     validate_install_artifacts,
 )
 from meta_flow.install import install_root, load_install_manifest
+from meta_flow.upgrade_r5 import builtin_registry
 from meta_flow.workspace import workspace_add_project, workspace_init
 
 
@@ -399,8 +400,13 @@ def test_custom(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     )
     mirror.write_text(old_mirror, encoding="utf-8")
 
-    skill = project / ".claude" / "skills" / "skill-a" / "SKILL.md"
-    skill_custom = skill.read_text(encoding="utf-8") + "\n<!-- 用户定制技能 -->\n"
+    # A customized file left by a previous version is outside the new install set.
+    previous = builtin_registry().target_manifest("1.5.1", "manager", "claude-code", "production", "demo")
+    rel = ".claude/skills/skill-a/SKILL.md"
+    skill = project / rel
+    assert not skill.exists()
+    skill.parent.mkdir(parents=True, exist_ok=True)
+    skill_custom = previous[rel].content.decode("utf-8") + "\n<!-- 用户定制技能 -->\n"
     skill.write_text(skill_custom, encoding="utf-8")
     reviewer = project / ".claude" / "skills" / "reviewer" / "SKILL.md"
     reviewer_custom = (

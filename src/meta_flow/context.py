@@ -350,7 +350,7 @@ def _resolve_expand_target(
     raise ContextError(f"只能读取 contract 或当前交付库内文件: {target}")
 
 
-def _review_expand(root: Path, contract: Path, target: Path, anchor: dict) -> str:
+def _review_expand(root: Path, contract: Path, target: Path, anchor: dict, review_task=None) -> str:
     """R5 review is read-only and never falls back to another task's legacy scope."""
     from .runtime_r5 import R5RuntimeError
 
@@ -373,7 +373,7 @@ def _review_expand(root: Path, contract: Path, target: Path, anchor: dict) -> st
     except R5RuntimeError as exc:
         raise ContextError(f"项目策略拒绝复核读取: {target}") from exc
     access = task_access.current(root, contract, sid)
-    if not access.allows(target, write=False):
+    if not access.allows(target, write=False, review_task=review_task):
         raise ContextError(access.error or "复核读取须匹配本轮提交摘要与 review_scope 或显式 read_paths")
     return access.selected
 
@@ -383,6 +383,7 @@ def expand(
     relative_path: str,
     *,
     reason: str,
+    review_task: str | None = None,
     actor: str | None = None,
     start: int | None = None,
     end: int | None = None,
@@ -397,6 +398,8 @@ def expand(
             raise ContextError(f"--{name.replace('_', '-')} 必须是非负整数")
     anchor = roles.read_anchor(Path.cwd()) or {}
     reviewer = anchor.get("agent_type") == "reviewer"
+    if review_task is not None and (not reviewer or not review_task.strip()):
+        raise ContextError("--review-task 需要独立复核会话和明确任务编号")
     role, actor_id = ("worker", "reviewer") if reviewer else _actor(actor)
     worker_root: Path | None = None
     tasks: list[dict[str, Any]] = []
@@ -418,9 +421,8 @@ def expand(
             "旧 .impl-wt 工作副本路径不可读（fail-closed）；"
             "请使用当前交付库路径"
         )
-    review_task = None
     if reviewer and worker_root is not None:
-        review_task = _review_expand(worker_root, contract, target, anchor)
+        review_task = _review_expand(worker_root, contract, target, anchor, review_task)
     elif target.is_relative_to(contract):
         relative = target.relative_to(contract).as_posix()
         if relative.startswith("archive/") and role != "maintainer":

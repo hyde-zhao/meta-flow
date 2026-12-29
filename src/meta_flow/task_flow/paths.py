@@ -282,6 +282,7 @@ def classify_proposed_writes(
     read_only_paths: Sequence[str] = (),
     round_registrations: Sequence[str] = (),
     stage_kind: str = "implement",
+    handoff: dict | None = None,
     require_digest: bool = True,
 ) -> WriteClassification:
     scopes = tuple(allowed_scopes)
@@ -375,7 +376,19 @@ def classify_proposed_writes(
                 "remove build outputs from proposed writes; they stay outside task ownership",
             )
             continue
-        if write.owner_task and write.owner_task != task.task_id and write.first_created_by_task != task.task_id:
+        transferred = handoff is not None and norm == handoff["path"]
+        if transferred and not (
+            not write.tracked and write.change == "modified" and write.workspace_path == norm
+            and write.owner_task == write.first_created_by_task == handoff["source"]
+            and norm in write.first_created_scope and norm in registrations
+            and write.registered_round == round_no and write.content_changed
+            and write.previous_digest in (None, handoff["digest"])
+            and write.digest and write.digest != handoff["digest"]
+        ):
+            deny("HANDOFF_MISMATCH", "交接要求本轮登记并提交原文件修改", "task_ownership",
+                 "核对交接来源、工作区路径和修改摘要")
+            continue
+        if not transferred and write.owner_task and write.owner_task != task.task_id and write.first_created_by_task != task.task_id:
             deny(
                 "OTHER_TASK_EXCLUSIVE",
                 f"path is owned by another task: {write.owner_task}",
@@ -440,7 +453,7 @@ def classify_proposed_writes(
             first_created_scope = tuple(write.first_created_scope)
             origin_round = write.first_created_round if write.first_created_round is not None else round_no
             registered_round = write.registered_round
-        elif write.first_created_by_task is not None and write.first_created_by_task != task.task_id:
+        elif not transferred and write.first_created_by_task is not None and write.first_created_by_task != task.task_id:
             deny(
                 "OTHER_TASK_EXCLUSIVE",
                 f"untracked file was first created by task {write.first_created_by_task}",
@@ -449,7 +462,7 @@ def classify_proposed_writes(
             )
             continue
         else:
-            if write.first_created_by_task == task.task_id:
+            if transferred or write.first_created_by_task == task.task_id:
                 # previously created by this task, possibly in an earlier round
                 fcs = tuple(write.first_created_scope)
                 if not fcs:
@@ -551,9 +564,9 @@ def classify_proposed_writes(
                 # still requires current-round scope check above; good
                 pass
 
-        change = _default_change_for(write, origin_round, round_no)
+        change = "modified" if transferred else _default_change_for(write, origin_round, round_no)
         digest = write.digest
-        previous_digest = write.previous_digest
+        previous_digest = handoff["digest"] if transferred else write.previous_digest
         if write.change == "deleted" and digest is None:
             digest = "deleted"
         if require_digest and change != "deleted" and not digest:

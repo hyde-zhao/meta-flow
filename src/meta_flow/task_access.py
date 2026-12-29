@@ -240,10 +240,10 @@ class Access:
     error: str = ""
     selected: str = ""
 
-    def allows(self, path, *, write):
+    def allows(self, path, *, write, review_task=None):
         matches = []
         for task, _lease, sub in self.grants:
-            if sub and write:
+            if (review_task is not None and not sub) or (sub and write):
                 continue
             loc = locate(self.root, self.contract, path, task, review_input=bool(sub))
             if not loc:
@@ -252,6 +252,11 @@ class Access:
             name = loc.card
             if sub:
                 output = next((f for f in sub.files if f.path == name), None)
+                if review_task is not None and task.task_id != review_task:
+                    # A shared input cannot hide drift in another pending submission.
+                    if output and not intact(path, output):
+                        return False
+                    continue
                 if output and scope_matches(loc, stage.review_scope, task) and intact(path, output):
                     matches.append(task.task_id)
                 elif (

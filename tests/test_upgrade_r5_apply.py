@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -129,6 +130,44 @@ def digest_bytes_match(path: Path, expected: bytes) -> bool:
     return digest_bytes(path.read_bytes()) == digest_bytes(expected)
 
 
+@pytest.mark.parametrize("change", ["rule", "skill"])
+def test_only_current_manifest_tracks_authoring_changes(monkeypatch, change):
+    from meta_flow.host_adapter.role_skills import _GUIDES
+    from meta_flow.host_adapter.rules import ROLE_BODIES, ROLE_RULES
+
+    registry = builtin_registry()
+    previous = {v: registry.target_digest(v) for v in ("1.5.0", "1.5.1", TARGET_VERSION)}
+    if change == "rule":
+        rules = ROLE_RULES["worker"]
+        monkeypatch.setitem(rules, "W1", rules["W1"] + "先核关键假设。")
+        monkeypatch.setitem(ROLE_BODIES, "worker", "\n\n".join(rules.values()))
+    else:
+        guide = _GUIDES["task-execution"]
+        updated = (*guide[:2], guide[2] + "设计偏差交 Designer。", *guide[3:])
+        monkeypatch.setitem(_GUIDES, "task-execution", updated)
+    assert registry.target_digest() != previous[TARGET_VERSION]
+    historical = ("1.5.0", "1.5.1")
+    assert {v: registry.target_digest(v) for v in historical} == {v: previous[v] for v in historical}
+
+
+def test_150_baselines_before_rule_changes():
+    from meta_flow.upgrade_r5.baselines import historical_codex_baseline, policy_baselines
+
+    # Measured on ba78e9b before changing G or any skill. The registry and the
+    # tagged release, two local policy revisions and pre-fix hooks are distinct.
+    assert builtin_registry().target_digest("1.5.0") == (
+        "sha256:252b5d4952019d2d7700907bcc2697631b589635099bcb285fb1dbc6672281bc"
+    )
+    args = ("maintainer", "both", "production", "demo")
+    versions = [*policy_baselines(*args), historical_codex_baseline(*args)]
+    assert [sha256(v[".meta-flow/install.yaml"]).hexdigest() for v in versions] == [
+        "b657fda1fe46cd56a5a7ca954c7895b158b7193aba0cc45bed3c7a2676a63e02",
+        "e83f82a4689dbee76f049db7d68ca69cbba58be238fdf2f208aa0a7833497471",
+        "d496a65fc08f0c5bd2122f121a9af99c4b943aca569088cfd186de83e086cde7",
+        "2c638b9131413882a076535409bde498e37df6202b42918626484fe49e6ff275",
+    ]
+
+
 def test_upgrade_from_released_151(tmp_path: Path) -> None:
     from meta_flow.inventory.fixtures import support_matrix
 
@@ -146,6 +185,13 @@ def test_upgrade_from_released_151(tmp_path: Path) -> None:
         tmp_path, directory_id="worker-151", host="both", installed_version="1.5.1"
     )
     root = Path(directory.root)
+    old_bytes = {
+        "AGENTS.md": "adc0c300d631036249f06fbc85a7a3e536f9108038279fcf8f56b183827396f9",
+        "CLAUDE.md": "7f4386cd3a72bdd0aa80d550fbdbecd26352fab220853cea552914d03e5b64a7",
+        ".agents/skills/task-execution/SKILL.md": "c0639d5a0f639696787fd1e3027389e1f278cc86164bb13ddb76fa1160f3fff0",
+    }
+    for path, digest in old_bytes.items():
+        assert sha256((root / path).read_bytes()).hexdigest() == digest
     for name in ("AGENTS.md", "CLAUDE.md"):
         customise_user_section(root / name, f"keep {name}")
     _, result = _plan_and_apply(
@@ -158,6 +204,12 @@ def test_upgrade_from_released_151(tmp_path: Path) -> None:
     for name in ("AGENTS.md", "CLAUDE.md"):
         entry = (root / name).read_text(encoding="utf-8")
         assert f"keep {name}" in entry and TARGET_VERSION in entry
+    target = registry.target_manifest(TARGET_VERSION, "worker", "both", "meta-flow", "meta-flow")
+    for base in (".agents", ".claude"):
+        for name in ("task-execution", "self-verification", "readonly-review"):
+            rel = f"{base}/skills/{name}/SKILL.md"
+            assert (root / rel).read_bytes() == target[rel].content
+            assert TARGET_VERSION.encode() in target[rel].content
 
 
 @pytest.mark.parametrize("version", ["1.3.8", "1.5.1"])

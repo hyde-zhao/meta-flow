@@ -534,6 +534,36 @@ class ApplyMixin:
                     "grant_write_access_or_choose_directory",
                 )
 
+        # A second host reuses both receipts without scheduling writes. Check
+        # them again here just as we recheck a receipt that will be replaced.
+        if dp.host in {"codex", "claude-code"}:
+            for rel in (".meta-flow/install.yaml", f".meta-flow/anchors/{dp.role}.json"):
+                original = dp.original_manifest.get(rel)
+                if not original or not original["exists"] or any(op.path == rel for op in ops):
+                    continue
+                try:
+                    current = read_state(safe_join(dp.root, rel))
+                except UnsafePathError as exc:
+                    return reject(errors.REJECT_PATH_UNSAFE, str(exc), "owner_decision")
+                if current.digest != original["digest"] or current.mode != original["mode"]:
+                    return reject(errors.REJECT_DRIFT, f"{rel} changed after planning", "replan")
+
+        # The shared ignore block is derived from this host's manifest and local
+        # rules. Recompute it before allowing any writes from a serialized plan.
+        ignores = [op for op in ops if op.path == ".gitignore"]
+        if ignores or ".gitignore" in dp.original_manifest:
+            native = self.registry.target_manifest(
+                dp.target_version, dp.role, dp.host, dp.project_kind, dp.project_id,
+            )
+            try:
+                original, target = self._gitignore_specs(dp, native)
+            except (OSError, ValueError, UnsafePathError) as exc:
+                return reject(errors.REJECT_DRIFT, str(exc), "replan")
+            if (not target or len(ignores) != int(original != target)
+                    or any(op.target_content != target.content or op.target_mode != target.mode
+                           or op.target_digest != target.digest for op in ignores)):
+                return reject(errors.REJECT_DRIFT, ".gitignore changed after planning", "replan")
+
         needed_bytes = 0
         for op in ops:
             try:

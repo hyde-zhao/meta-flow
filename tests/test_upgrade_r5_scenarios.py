@@ -521,9 +521,12 @@ def test_four_roles_two_hosts_manifests_and_role_files_protected() -> None:
             if "codex" in host_set:
                 assert "AGENTS.md" in manifest
                 assert ".codex/hooks.json" in manifest
-            for skill in ("skill-a", "skill-b", "skill-c"):
-                assert f".claude/skills/{skill}/SKILL.md" in manifest
-            reviewer = manifest[".claude/skills/reviewer/SKILL.md"]
-            assert reviewer.policy == "protected"
+            for tool, base in (("codex", ".agents"), ("claude-code", ".claude")):
+                reviewer = f"{base}/skills/reviewer/SKILL.md"
+                assert (reviewer in manifest) == (tool in host_set)
+                if tool in host_set:
+                    assert manifest[reviewer].policy == "protected"
+                for skill in ("skill-a", "skill-b", "skill-c"):
+                    assert f"{base}/skills/{skill}/SKILL.md" not in manifest
             assert ".meta-flow/install.yaml" in manifest
             assert f".meta-flow/anchors/{role}.json" in manifest

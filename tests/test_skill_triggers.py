@@ -18,12 +18,33 @@ NAMES = {
     "manager": ("requirements-triage", "task-orchestration", "closure-check"),
     "designer": ("design-option-compare", "requirement-mapping", "joint-verification-plan"),
     "worker": ("task-execution", "self-verification", "readonly-review"),
+    "maintainer": ("project-install-diagnosis", "project-upgrade-rehearsal", "release-candidate-check"),
 }
 HOSTS = {"codex": ".agents", "claude-code": ".claude"}
 
 
 def command(root, *args):
     return cli.main([*args, "--project-dir", str(root)])
+
+
+@pytest.mark.parametrize("role", NAMES)
+@pytest.mark.parametrize("kind", ["production", "meta-flow"])
+def test_role_guidance_reaches_both_skill_trees(role, kind):
+    expected = {
+        "manager": ("工程依据", "验证场景", "L2"),
+        "designer": ("局部重构", "取代关系", "双方实证"),
+        "worker": ("交 Designer", "生效范围", "实证风险"),
+        "maintainer": ("客户隔离", "实测", "工作安排"),
+    }
+    artifact = render_install_artifact(CURRENT_RULE_VERSION, role, "both", kind, "demo")
+    assert artifact.ok
+    assert tuple(item["skill"] for item in artifact.skill_triggers) == NAMES[role]
+    files = artifact.file_map()
+    for name, duty in zip(NAMES[role], expected[role], strict=True):
+        copies = [files[f"{base}/skills/{name}/SKILL.md"] for base in HOSTS.values()]
+        assert copies[0].content == copies[1].content
+        assert duty in copies[0].text.split("## 门禁")[0]
+        assert all(item.policy == "managed" for item in copies)
 
 
 @pytest.mark.parametrize("host", HOSTS)
@@ -113,6 +134,7 @@ def test_broken_skills(isolated_env, capsys, host):  # noqa: F811
         ("task-execution", "SKILL_MISSING"),
         ("self-verification", "SKILL_VERSION_MISMATCH"),
         ("readonly-review", "SKILL_INVALID"),
+        ("task-execution", "SKILL_INVALID"),
     ],
 )
 def test_both_hosts_check_each_copy(isolated_env, capsys, damaged, name, code):  # noqa: F811
@@ -152,6 +174,11 @@ def test_both_hosts_check_each_copy(isolated_env, capsys, damaged, name, code): 
         path.unlink()
     elif code == "SKILL_VERSION_MISMATCH":
         path.write_bytes(original.replace(CURRENT_RULE_VERSION.encode(), b"1.3.8"))
+    elif name == "task-execution":
+        # Valid metadata and matching version, but the stop condition is reversed.
+        altered = original.decode().replace("立即停写", "继续写入")
+        assert altered.encode() != original
+        path.write_text(altered)
     else:
         path.write_text(f"---\nname: [\nversion: {CURRENT_RULE_VERSION}\n---\n")
     for args in commands:

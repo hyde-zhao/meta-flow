@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from . import documents, errors, legacy_baseline
@@ -93,6 +94,118 @@ def _is_known_legacy_permission(
 
 
 class PlanningMixin:
+    @staticmethod
+    def _gitignore_specs(
+        dp: DirectoryPlan, manifest: dict[str, FileSpec],
+    ) -> tuple[FileSpec | None, FileSpec | None]:
+        """Render the installer block without writing to the selected repository."""
+        from ..install import ensure_gitignore
+        from ..install_r5 import restore_agents_text, restore_entry_text
+
+        root = Path(dp.root)
+        if not (root / ".git").exists() or ".meta-flow/install.yaml" not in manifest:
+            return None, None
+        path = safe_join(root, ".gitignore")
+        current = read_state(path)
+        if current.is_dir:
+            raise ValueError(".gitignore is a directory")
+        original = read_bytes(path) if current.exists else b""
+        # A partial mirror would make the installer append a second block.
+        markers = (b"# >>> meta-flow install mirror >>>", b"# <<< meta-flow install mirror <<<")
+        boundaries = tuple(line for line in original.splitlines() if line in markers)
+        if boundaries and boundaries != markers:
+            raise ValueError("ambiguous .gitignore managed block")
+        spec = FileSpec(
+            path=".gitignore", kind="gitignore", policy=CUSTOMIZABLE, content=original,
+            mode=current.mode if current.exists else 0o644,
+        )
+        # Old mirror blocks may hide either entry, including the peer's.
+        hooks = ".codex/hooks.json"
+        files = [{"path": rel} for rel in manifest if rel not in {"AGENTS.md", "CLAUDE.md", hooks}]
+        if hooks in manifest:
+            config = safe_join(root, hooks)
+            # A managed old template may be replaced in this very plan.
+            planned = next((op for op in dp.operations if op.path == hooks), None)
+            if planned is not None:
+                custom = planned.target_content != manifest[hooks].content
+            else:
+                custom = config.is_file() and read_bytes(config) != manifest[hooks].content
+            files.append({"path": hooks, "user_content": custom})
+        for rel, restore in (("AGENTS.md", restore_agents_text), ("CLAUDE.md", restore_entry_text)):
+            entry = safe_join(root, rel)
+            custom = entry.is_file() and bool(restore(read_bytes(entry).decode("utf-8"), dp.role))
+            if rel in manifest or custom:
+                files.append({"path": rel, "kind": "entry_doc", "user_content": custom})
+        preview = ensure_gitignore(root, role=dp.role, files=files, dry_run=True)
+        if not preview["updated"]:
+            return (spec, spec) if current.exists else (None, None)
+
+        # The public dry run reports the change but does not return its bytes.
+        # Mirror the inputs whose existing content affects installer exclusions.
+        with TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            (scratch / ".git").mkdir()
+            for rel in (
+                "AGENTS.md", "CLAUDE.md", ".codex/hooks.json", ".claude/settings.json",
+                ".meta-flow/install.yaml",
+            ):
+                source = root / rel
+                if not source.parent.is_symlink() and not source.is_symlink() and source.is_file():
+                    (scratch / rel).parent.mkdir(exist_ok=True)
+                    (scratch / rel).write_bytes(read_bytes(source))
+            target = scratch / ".gitignore"
+            if current.exists:
+                target.write_bytes(original)
+            rendered = ensure_gitignore(scratch, role=dp.role, files=files, dry_run=False)
+            if not rendered["updated"]:
+                raise ValueError(".gitignore preview and rendering differ")
+            candidate = replace(spec, content=target.read_bytes())
+        return spec if current.exists else None, candidate
+
+    def _registration_host(self, obs: InventoryDirectory, version: str) -> str:
+        """Use both only with a known dual registration, never infer it from directories."""
+        if obs.host == "both" or not obs.installed_version:
+            return obs.host
+        try:
+            installed = read_state(safe_join(obs.root, ".meta-flow/install.yaml"))
+        except UnsafePathError:
+            return obs.host  # regular scan reports the unsafe path
+        for release in dict.fromkeys((obs.installed_version, version)):
+            manifest = self.registry.baseline_manifest(
+                release, obs.role, "both", obs.project_kind, obs.project_id,
+            )
+            marker = manifest.get(".meta-flow/install.yaml")
+            if marker and installed.digest == marker.digest:
+                return "both"
+        return obs.host
+
+    @staticmethod
+    def _check_retired_skill(dp: DirectoryPlan, spec: FileSpec) -> None:
+        """Old managed samples remain in place. Never install or migrate them."""
+        try:
+            current = read_state(safe_join(dp.root, spec.path))
+        except UnsafePathError as exc:
+            dp.conflicts.append(Conflict(
+                directory_id=dp.directory_id, path=spec.path,
+                code=errors.CONFLICT_UNSAFE_PATH, message=str(exc),
+            ))
+            return
+        if not current.exists:
+            return
+        if current.digest == spec.digest and current.mode == spec.mode:
+            return
+        code = (errors.CONFLICT_PROTECTED_CUSTOMIZED if spec.policy == PROTECTED
+                else errors.CONFLICT_CUSTOMIZED)
+        if current.is_dir:
+            code = errors.CONFLICT_UNEXPECTED_TYPE
+        elif current.mode != spec.mode:
+            code = errors.CONFLICT_PERMISSION_DIFF
+        dp.conflicts.append(Conflict(
+            directory_id=dp.directory_id, path=spec.path, code=code,
+            message="旧版受管技能已更改，请保留原件并由所有者确认。",
+            baseline_digest=spec.digest, current_digest=current.digest,
+        ))
+
     @staticmethod
     def _collect_ignored_history(
         inventory: Inventory, selected: list[InventoryDirectory]
@@ -586,21 +699,36 @@ class PlanningMixin:
         if dp.blockers or path_chain is None:
             return dp
 
+        registration_host = self._registration_host(dir_obs, version)
         baseline_manifest = self.registry.baseline_manifest(
-            from_version, dir_obs.role, dir_obs.host, dir_obs.project_kind,
+            from_version, dir_obs.role, registration_host, dir_obs.project_kind,
             dir_obs.project_id,
         )
         target_manifest = self.registry.target_manifest(
             version, dir_obs.role, dir_obs.host, dir_obs.project_kind,
             dir_obs.project_id,
         )
+        registrations = {".meta-flow/install.yaml", f".meta-flow/anchors/{dir_obs.role}.json"}
+        split = registration_host != dir_obs.host
+        if split:
+            installed_target = self.registry.target_manifest(
+                version, dir_obs.role, registration_host, dir_obs.project_kind, dir_obs.project_id,
+            )
+            for rel in registrations:
+                target_manifest[rel] = installed_target[rel]
+        for rel in sorted(baseline_manifest.keys() - target_manifest.keys()):
+            spec = baseline_manifest[rel]
+            if spec.policy in {CUSTOMIZABLE, PROTECTED} and rel.startswith(".claude/skills/"):
+                if split and dir_obs.host == "codex" and spec.policy == PROTECTED:
+                    continue  # Claude's reviewer is independently managed on that side.
+                self._check_retired_skill(dp, spec)
         historical_files = {}
         previous_policy = {}
         if from_version == "1.5.0":
             # Use one coherent rendering selected by the installed receipt.
             # Leave user sections and third values to the normal merge logic.
             for previous in policy_baselines(
-                dir_obs.role, dir_obs.host, dir_obs.project_kind, dir_obs.project_id,
+                dir_obs.role, registration_host, dir_obs.project_kind, dir_obs.project_id,
             ):
                 marker = ".meta-flow/install.yaml"
                 try:
@@ -629,8 +757,25 @@ class PlanningMixin:
                 return True
             return any(rel == r or rel.startswith(r + "/") for r in asset_roots)
 
-        for rel in sorted(target_manifest):
-            candidate = target_manifest[rel]
+        # Evaluate hooks before rendering the mirror, including legacy merges.
+        for rel in [*sorted(target_manifest), ".gitignore"]:
+            if rel == ".gitignore":
+                try:
+                    original, updated = self._gitignore_specs(dp, target_manifest)
+                except (OSError, ValueError, UnsafePathError) as exc:
+                    dp.conflicts.append(Conflict(
+                        directory_id=dir_id, path=rel, message=str(exc),
+                        code=errors.CONFLICT_UNSAFE_PATH if isinstance(exc, UnsafePathError)
+                        else errors.CONFLICT_UNPARSEABLE,
+                    ))
+                    continue
+                if updated is None:
+                    continue
+                candidate = updated
+                if original:
+                    baseline_manifest = {**baseline_manifest, rel: original}
+            else:
+                candidate = target_manifest[rel]
             if collides_with_asset(rel):
                 dp.blockers.append(
                     Blocker(
@@ -758,9 +903,21 @@ class PlanningMixin:
                 "kind": candidate.kind,
                 "policy": candidate.policy,
             }
-            steps = self._file_steps(
-                path_chain, dir_obs, rel
-            )
+            if (rel in registrations and baseline_spec and current.exists
+                    and baseline_spec.digest == candidate.digest != current.digest):
+                dp.conflicts.append(Conflict(
+                    directory_id=dir_id, path=rel, code=errors.CONFLICT_SAME_SECTION,
+                    message="安装登记与已知版本不一致，请核对原件。",
+                    baseline_digest=baseline_spec.digest, current_digest=current.digest,
+                    target_digest=candidate.digest,
+                ))
+                continue
+            step_obs = dir_obs
+            if split and rel in registrations:
+                if current.digest == candidate.digest and current.mode == candidate.mode:
+                    continue
+                step_obs = replace(dir_obs, host=registration_host)
+            steps = () if rel == ".gitignore" else self._file_steps(path_chain, step_obs, rel)
             op, conflict, keep = self._evaluate_file(
                 dir_id=dir_id,
                 root=dir_obs.root,

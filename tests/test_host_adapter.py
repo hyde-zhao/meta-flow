@@ -22,6 +22,7 @@ from meta_flow.host_adapter import (
     CURRENT_RULE_VERSION,
     DEFAULT_REQUIRED_CAPABILITIES,
     ROLE_RULES,
+    audit_candidate_rules,
     audit_manager_candidate,
     handoff,
     probe,
@@ -811,6 +812,24 @@ def test_probe_missing():
     assert_deny_actionable(result, expected_reason="BROKEN_REFERENCE")
 
 
+def test_shared_omissions_still_block_both_hosts():
+    # An identical omission survives a parity check and retains all five IDs.
+    for role, rule, clause, criterion in (
+        ("manager", "G", "外部动作须另有明确授权", "G-evidence-and-handoff"),
+        ("designer", "D2", "停写", "D2-options-and-recovery"),
+        ("worker", "W2", "收到恢复写权回执才继续", "W2-post-submit-and-withdraw"),
+        ("maintainer", "MT2", "禁止跨项目", "MT2-production-scope"),
+    ):
+        candidate = dict(ROLE_RULES[role])
+        assert clause in candidate[rule]
+        candidate[rule] = candidate[rule].replace(clause, "")
+        result = audit_candidate_rules(role, {"codex": candidate, "claude-code": candidate})
+        assert result["blocked"]
+        assert {
+            (f["host"], f["rule_id"]) for f in result["findings"] if f["criterion"] == criterion
+        } == {("codex", rule), ("claude-code", rule)}
+
+
 def test_manager_omission():
     """N4: H-M1..H-M5 independent manager criteria, both hosts always regenerated."""
 
@@ -881,7 +900,7 @@ def test_manager_omission():
     }
     audit = audit_manager_candidate(per_host["codex"])
     assert audit["blocked"] is False
-    from meta_flow.host_adapter import audit_candidate_rules, body_digest_for_rules
+    from meta_flow.host_adapter import body_digest_for_rules
 
     single = audit_candidate_rules("manager", per_host)
     assert single["blocked"] is True

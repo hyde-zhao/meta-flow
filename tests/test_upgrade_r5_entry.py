@@ -989,7 +989,8 @@ def test_reload(tmp_path: Path) -> None:
     call = positive_provider_calls[0]
     assert ".claude/agents/worker.md" in call["files"]
     assert ".claude/settings.json" in call["files"]
-    assert ".claude/skills/skill-a/SKILL.md" in call["files"]
+    assert ".claude/skills/task-execution/SKILL.md" in call["files"]
+    assert ".claude/skills/reviewer/SKILL.md" in call["files"]
     assert call["selection_chain"]["default_agent"] == "worker"
     assert call["selection_chain"]["session_start_hook"] == "mf hook session-start"
     ledger = service.state.read_ledger(applied.run_id)
@@ -1409,9 +1410,6 @@ def test_install_entry_reuse_interface(tmp_path: Path) -> None:
         "design-option-compare",
         "requirement-mapping",
         "joint-verification-plan",
-        "skill-a",
-        "skill-b",
-        "skill-c",
         "reviewer",
     }
     assert all(skill["version"] == CURRENT_RULE_VERSION for skill in snap.skills)
@@ -1426,6 +1424,7 @@ def test_install_entry_reuse_interface(tmp_path: Path) -> None:
         codex_root, role="designer", host="codex", project_id=PROJECT_ID, project_kind=PROJECT_KIND
     )
     assert codex_snap.ok
+    assert {skill["name"] for skill in codex_snap.skills} == {skill["name"] for skill in snap.skills}
     assert codex_snap.selection_chain["agents_file"] == "AGENTS.md"
     assert codex_snap.selection_chain["hooks_file"] == ".codex/hooks.json"
     assert codex_snap.selection_chain["session_start_hook"] == "mf hook session-start"

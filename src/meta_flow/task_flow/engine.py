@@ -878,8 +878,21 @@ class TaskFlow:
         submission_id = (
             f"sub:{task.project}:{task.task_id}:{lease.stage}:r{task.current_round}:f{lease.fence}"
         )
+        handoff = None
+        for event in self._events.get(key, ()):
+            if event.get("kind") != "task_configure" or not event["detail"].get("handoff"):
+                continue
+            from .maintenance import handoff_record
+
+            h = event["detail"]["handoff"]
+            if h["round"] != task.current_round:
+                continue
+            handoff = handoff_record(self, task, h["path"], h["source"], h["digest"])
+            if handoff != h or sum(f.path == h["path"] for f in files) != 1:
+                raise TaskFlowError("CONFLICT", "交接记录已变化或缺少交接文件", rule="handoff")
         build = build_submission(
             task,
+            handoff=handoff,
             lease_owner=lease.owner,
             lease_owner_role=lease.owner_role,
             lease_session_id=lease.session_id,

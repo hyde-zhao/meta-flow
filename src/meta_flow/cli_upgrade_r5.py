@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import tempfile
 from collections.abc import Mapping
@@ -33,6 +34,7 @@ from .host_adapter import (
     probe_installed,
     read_install_snapshot,
 )
+from .host_adapter.disk import current_install_session
 from .inventory import compare as inventory_compare
 from .inventory import inspect as inventory_inspect
 from .inventory import resolve_session_id
@@ -63,7 +65,10 @@ def _emit(payload: Any, rc: int = 0) -> int:
     return rc
 
 
-def _fail(exc: Exception) -> int:
+_REINSTALL = "请先保留用户与 reviewer 定制，再对本项目全部重新安装最新版。"
+
+
+def _fail(exc: Exception, *, upgrade: bool = False) -> int:
     from . import cli_r5
 
     if isinstance(exc, (UpgradeError,)) or hasattr(exc, "to_dict"):
@@ -82,18 +87,25 @@ def _fail(exc: Exception) -> int:
             },
         }
         rc = 3
+    if upgrade:
+        failure["recovery"] = _REINSTALL
     print(json.dumps(failure, ensure_ascii=False, indent=2), file=sys.stderr)
     return rc
 
 
 def _handler(func):
     def wrapper(args: argparse.Namespace) -> int:
+        upgrade = getattr(args, "upgrade_action", None) in {"plan", "apply", "reload"}
         try:
+            if upgrade:
+                _bind_upgrade_session(args)
             result = func(args)
         except Exception as exc:  # noqa: BLE001 - CLI boundary fail-closed
-            return _fail(exc)
+            return _fail(exc, upgrade=upgrade)
         if isinstance(result, tuple) and len(result) == 2:
             payload, rc = result
+            if upgrade and (rc or payload.get("status") == "partial"):
+                payload["recovery"] = _REINSTALL
             return _emit(payload, rc)
         return _emit(result, 0)
 
@@ -493,6 +505,44 @@ def _register_host(subparsers: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _bind_upgrade_session(args: argparse.Namespace) -> None:
+    from . import roles
+
+    if not roles.current_session_id():
+        return  # offline inventory and explicit host selections
+    session = current_install_session(Path(args.project_dir).expanduser().resolve())
+    if not session or session.get("agent_type") == "reviewer":
+        raise UpgradeError("ANCHOR_INVALID", "请从绑定目录启动独立会话并核对 session-start 锚点")
+    host = session["host"]
+    if getattr(args, "host_filter", None) not in {None, "auto", host}:
+        raise UpgradeError("HOST_MISMATCH", "只能升级当前会话的宿主")
+    for key, value in (
+        ("actor_host", host), ("host", host), ("actor_role", session["role"]),
+        ("session_id", session["session_id"]), ("new_session_id", session["session_id"]),
+        ("project_id", session["project_id"]), ("actor_project_id", session["project_id"]),
+        ("project_kind", session["project_kind"]), ("actor_project_kind", session["project_kind"]),
+    ):
+        if value and getattr(args, key, None) not in {None, value}:
+            raise UpgradeError("ANCHOR_INVALID", f"{key} 与当前会话锚点不一致")
+        if value:
+            setattr(args, key, value)
+    args.host_filter = host
+    args.bound_session = session
+
+
+def _check_upgrade_scope(args: argparse.Namespace, directory: Any) -> None:
+    session = getattr(args, "bound_session", None)
+    if not session:
+        return
+    if directory.host != session["host"]:
+        raise UpgradeError("HOST_MISMATCH", "盘点或计划不属于当前宿主，请在本端重新预演")
+    if (directory.project_id != session["project_id"]
+            or (session["project_kind"] and directory.project_kind != session["project_kind"])
+            or directory.role != session["role"]
+            or Path(directory.root).resolve() != session["root"]):
+        raise UpgradeError("BINDING_MISMATCH", "目录、角色或项目与当前会话不一致")
+
+
 def _actor_from_args(args: argparse.Namespace, *, project_id: str, project_kind: str) -> Actor:
     return Actor(
         role=str(getattr(args, "actor_role", None) or _ACTOR_DEFAULTS["role"]),
@@ -565,6 +615,16 @@ def _auto_probe(snapshot_root: Path, workspace_rel: str, args: argparse.Namespac
         return dict(loaded) if isinstance(loaded, Mapping) else None
     running_version = getattr(args, "running_version", None)
     workspace = snapshot_root / workspace_rel if workspace_rel not in {"", "."} else snapshot_root
+    # The installed rules can be ahead of the snapshot's CLI after the
+    # first host updates the workspace root. Prefer the command's own header.
+    executable = snapshot_root / "bin" / "mf"
+    if (running_version is None and not executable.parent.is_symlink()
+            and not executable.is_symlink() and executable.is_file()):
+        with executable.open("rb") as stream:
+            header = stream.read(4096)
+        match = re.search(rb"(?m)^# meta-flow cli ([0-9][\w.+-]*)[ \t]*$", header)
+        if match:
+            running_version = match.group(1).decode("ascii")
     if running_version is None:
         for candidate in (
             workspace / ".meta-flow" / "install.yaml",
@@ -587,8 +647,6 @@ def _auto_probe(snapshot_root: Path, workspace_rel: str, args: argparse.Namespac
             if value:
                 running_version = value
                 break
-            import re
-
             match = re.search(r"rule-version:\s*([0-9][\w.+-]*)", text)
             if match:
                 running_version = match.group(1)
@@ -607,6 +665,7 @@ def _auto_probe(snapshot_root: Path, workspace_rel: str, args: argparse.Namespac
         path.is_dir()
         for path in (
             workspace / ".claude" / "skills",
+            workspace / ".agents" / "skills",
             snapshot_root / "workspace" / ".claude" / "skills",
         )
     )
@@ -622,6 +681,79 @@ def _auto_probe(snapshot_root: Path, workspace_rel: str, args: argparse.Namespac
             "inventory_command": False,
         },
     }
+
+
+def _compare_native_skills(report: dict[str, Any]) -> None:
+    """Choose effective skills in a detached comparison view of the inventory."""
+    from .host_adapter.artifacts import INSTALL_SKILLS, skill_document
+    from .host_adapter.role_skills import role_triggers
+    from .upgrade_r5.digest import digest_bytes
+
+    host = report.get("requested_host")
+    if host not in {"codex", "claude-code"}:
+        return
+    name, description, *_ = next(item for item in INSTALL_SKILLS if item[0] == "reviewer")
+    known = {
+        version: digest_bytes(skill_document(name, description, version)).removeprefix("sha256:")
+        for version in ("1.5.1", "1.5.2")
+    }
+    for directory in report["directories"]:
+        # Legacy scans can prefer a Claude project copy over the native
+        # Codex one. Preserve both observations, their digests and findings.
+        static = (directory.get("anchor") or {}).get("static_anchor") or {}
+        if static.get("host") == "both":
+            peer_tree = ".claude" if host == "codex" else ".agents"
+            peer_paths = set()
+            for skill in directory["skills"]:
+                if skill["path"].endswith(f"{peer_tree}/skills/{skill['name']}/SKILL.md"):
+                    peer_paths.add(skill["path"])
+                    skill["broken_references"] = []
+            for item in (directory, report):
+                item["findings"] = [
+                    f for f in item["findings"]
+                    if not (f["code"] == "broken_reference" and f.get("path") in peer_paths)
+                ]
+        if host == "codex" and static.get("host") == "both":
+            managed = {*role_triggers(directory["role"]).values(), name}
+            for peer in directory["skills"]:
+                if (peer["scope"] != "project" or not peer["effective"]
+                        or peer["name"] not in managed
+                        or not peer["path"].endswith(f".claude/skills/{peer['name']}/SKILL.md")):
+                    continue
+                native_path = peer["path"].replace(".claude/skills/", ".agents/skills/")
+                native = next((s for s in directory["skills"] if s["path"] == native_path
+                               and s["overridden_by"] == peer["path"]), None)
+                if native:
+                    native.update(effective=True, overridden_by=None)
+                peer["effective"] = False
+        copies = [s for s in directory["skills"] if s["name"] == name and s["host"] == host]
+        native_suffix = (".agents" if host == "codex" else ".claude") + "/skills/reviewer/SKILL.md"
+        parents = [s for s in copies if s["scope"] == "parent"]
+        if len(parents) != 1 or not parents[0]["path"].endswith(native_suffix):
+            continue
+        parent = parents[0]
+        # Codex also scans the legacy Claude project copy in dual installs.
+        # Validate every shadowed path before discounting version skew.
+        allowed = {native_suffix}
+        if host == "codex" and static.get("host") == "both":
+            allowed.add(".claude/skills/reviewer/SKILL.md")
+        children = [s for s in copies if s is not parent]
+        if (not parent["parent_shadowing"]
+                or sorted(parent["shadowed"]) != sorted(s["path"] for s in children)
+                or any(s["scope"] != "project" or s["overridden_by"] != parent["path"]
+                       or not s["path"].endswith(tuple(allowed)) for s in children)
+                or {s["version"] for s in copies} != set(known)
+                or any(s["digest"] != known[s["version"]] for s in copies)):
+            continue
+        # Compare a detached view only. These are different published versions of
+        # an unreferenced note, not a role skill or a user override.
+        parent["parent_shadowing"] = False
+        for item in (directory, report):
+            item["findings"] = [
+                f for f in item["findings"]
+                if not (f["code"] == "parent_skill_shadowing" and f.get("host") == host
+                        and f.get("role") == directory["role"] and f.get("path") == parent["path"])
+            ]
 
 
 def _resolve_reports(args: argparse.Namespace) -> tuple[Any, Any]:
@@ -684,6 +816,8 @@ def _resolve_reports(args: argparse.Namespace) -> tuple[Any, Any]:
             )
         matrix_path = getattr(args, "matrix", None)
         matrix = _load_json(matrix_path) if matrix_path else support_matrix()
+        if not inventory_path:
+            _compare_native_skills(report_plain)
         compare_report = inventory_compare(
             [report_plain], candidate, matrix, now=getattr(args, "now", None)
         )
@@ -733,8 +867,28 @@ def _cmd_upgrade_plan(args: argparse.Namespace) -> dict[str, Any]:
         target_version
     )
     dirs = getattr(args, "directory", None) or None
+    if getattr(args, "bound_session", None):
+        inventory = service._resolve_inventory(inventory_id)
+        if dirs is None:
+            dirs = [key for key, obs in inventory.directories.items() if obs.role == actor.role]
+        if not dirs:
+            raise UpgradeError("BINDING_MISMATCH", "未盘点到当前会话的绑定目录")
+        for key in dirs:
+            if key not in inventory.directories:
+                raise UpgradeError("UNKNOWN_DIRECTORY", f"当前盘点中没有目录 {key}")
+            _check_upgrade_scope(args, inventory.directories[key])
     plan = service.plan(inventory_id, target_digest, dirs=dirs, actor=actor)
     payload = plan.to_dict()
+    # Keep cross-version reviewer shadowing visible even when both copies
+    # were recognized as the unmodified protected note during comparison.
+    if getattr(args, "host_filter", None) in {"codex", "claude-code"}:
+        findings = [f for f in report_plain.get("findings", [])
+                    if f.get("code") == "parent_skill_shadowing"
+                    and any(dp.role == f.get("role") for dp in plan.directories.values())]
+        if findings:
+            payload["inventory_findings"] = findings
+    if any(dp.is_blocked for dp in plan.directories.values()):
+        payload["recovery"] = _REINSTALL
     payload["ok"] = True
     return payload
 
@@ -790,6 +944,20 @@ def _cmd_upgrade_apply(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             directories=tuple(args.scope_directory) if args.scope_directory else None,
             paths=tuple(args.scope_path) if args.scope_path else None,
         )
+    if getattr(args, "bound_session", None):
+        from .upgrade_r5.models import compute_plan_id
+
+        if compute_plan_id(plan.to_dict(include_plan_id=False)) != plan.plan_id:
+            raise UpgradeError("PLAN_STALE", "计划内容已变化，请在当前端重新预演")
+        for dp in plan.directories.values():
+            _check_upgrade_scope(args, dp)
+            native = service.registry.target_manifest(
+                dp.target_version, dp.role, dp.host, dp.project_kind, dp.project_id,
+            )
+            if any((op.path not in native and op.path != ".gitignore")
+                   or op.directory_id != dp.directory_id
+                   or Path(op.abs_path) != Path(dp.root) / op.path for op in dp.operations):
+                raise UpgradeError("HOST_MISMATCH", "操作路径不属于当前端的安装清单")
     result = service.apply(
         plan.plan_id,
         plan.expected_manifest_digest,
@@ -798,8 +966,8 @@ def _cmd_upgrade_apply(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         plan=plan,
     )
     payload = result.to_dict()
-    payload["ok"] = result.status not in {"blocked", "stale"}
-    rc = 0 if result.status not in {"blocked", "stale"} else 4
+    payload["ok"] = result.status not in {"blocked", "stale", "partial"}
+    rc = 0 if payload["ok"] else 4
     return payload, rc
 
 

@@ -1055,6 +1055,9 @@ def workspace_init(
 
     _git_init(contract)
     _git_remote_add(contract, contract_remote)
+    from .install import ensure_gitignore
+
+    ensure_gitignore(contract, contract=True)
     # workspace init 会重写根 CLAUDE.md（改为 @ 导入），必须同步安装记录 digest，
     # 否则 uninstall 会把 CLAUDE.md 误判为 modified（BUG-0007）
     from .identity import backfill_identity
@@ -1266,11 +1269,12 @@ def workspace_attach(
     _dump_yaml(install_manifest, install_data)
 
     from .identity import backfill_identity
-    from .install import canonicalize_install_after_init, refresh_install_files
+    from .install import canonicalize_install_after_init, ensure_gitignore, refresh_install_files
 
     backfill_identity(root, project_id, project_kind)
     refresh_install_files(root)
     canonicalize_install_after_init(root)
+    ensure_gitignore(contract, contract=True)
     workspace_state = ensure_workspace_state(
         root,
         contract_rel=str(contract.relative_to(root)),

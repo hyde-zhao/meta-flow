@@ -3647,6 +3647,7 @@ def _cmd_context_expand(args: argparse.Namespace) -> int:
     data = context.expand(
         args.project_dir,
         args.path,
+        review_task=args.review_task,
         reason=args.reason,
         actor=args.actor,
         start=args.start,
@@ -5405,6 +5406,7 @@ def build_parser() -> argparse.ArgumentParser:
     context_expand.add_argument("--project-dir", default=".")
     context_expand.add_argument("--reason", choices=list(context.REASONS), required=True)
     context_expand.add_argument("--actor", help="默认从当前目录/MF_ROLE 推导")
+    context_expand.add_argument("--review-task", help="独立复核时限定一张当前可复核的任务")
     context_expand.add_argument(
         "--start", type=int, default=None, help="分段读取起始字节偏移（0 基）"
     )

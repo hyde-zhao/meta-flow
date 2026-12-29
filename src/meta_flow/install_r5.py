@@ -724,6 +724,7 @@ def install_artifact_files(
     recorded_digests: Mapping[str, str] | None = None,
     legacy_baseline: Mapping[str, bytes] | None = None,
     preserve_user_content: bool = True,
+    manage_gitignore: bool = True,
 ) -> dict[str, Any]:
     """Write (or plan) artifact files with customisation protection."""
     base = Path(root).expanduser().resolve()
@@ -952,6 +953,15 @@ def install_artifact_files(
                 updated.append(rel)
             continue
 
+        # Git 只能按整文件忽略。合并后仍有用户配置/正文的文件应保持可见。
+        if action == "kept-customized" or (
+            item.kind in {"settings", "hooks"} and final_bytes != target_bytes
+        ):
+            info["user_content"] = True
+        if item.kind == "entry_doc" and final_bytes != target_bytes:
+            restore = restore_agents_text if rel == "AGENTS.md" else restore_entry_text
+            if restore(final_bytes.decode("utf-8"), artifact.role):
+                info["user_content"] = True
         if final_bytes == current and (target_path.exists() or current is not None):
             info.update({"action": "unchanged", "template_status": template_status})
             if st_mode := _mode_of(stat_result):
@@ -966,7 +976,11 @@ def install_artifact_files(
                 ) and item.kind in {"entry_doc", "role_rule"} and not force
                 else "template_newer"
             )
-            if item.kind in {"entry_doc", "role_rule"} and info["template_status"] == "customized":
+            if (
+                item.kind in {"entry_doc", "role_rule", "settings"}
+                and info["template_status"] == "customized"
+                and not (base / (rel + ".new")).exists()
+            ):
                 info["sidecar"] = rel + ".new"
         if action == "create" and current is not None:
             action = "update"
@@ -992,7 +1006,14 @@ def install_artifact_files(
             updated.append(rel)
         infos.append(info)
 
+    # 完整安装按实际产物维护规则。上层组合安装另有辅助代理，汇总后统一写一次。
+    gitignore = None
+    if manage_gitignore and only is None and not skip and not conflicts:
+        from .install import ensure_gitignore
+
+        gitignore = ensure_gitignore(base, role=artifact.role, files=infos, dry_run=dry_run)
     return {
+        "gitignore": gitignore,
         "files": infos,
         "by_path": {item["path"]: item for item in infos},
         "updated": updated,

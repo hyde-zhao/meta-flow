@@ -7,7 +7,7 @@ from copy import deepcopy
 
 from .errors import TaskFlowError
 from .models import stable_digest
-from .paths import is_safe_relative_path
+from .paths import is_safe_relative_path, path_allowed
 
 IMPACTS = {
     "release": "终止现有租约，当前执行者将失去写权，须重新领取",
@@ -66,6 +66,50 @@ def configure(task, args):
 def _require(valid, reason):
     if not valid:
         raise TaskFlowError("CONFLICT", reason, rule="maintenance_state")
+
+
+def handoff_record(flow, task, path, source_id, digest):
+    """Bind a single untracked modification to its accepted, immutable baseline."""
+    source = flow.task(task.project, source_id)
+    sub = source.current_submission()
+    _require(
+        not source.open and source.result == "accepted" and source.close
+        and source.close.category == "accepted" and not source.superseded_by
+        and not source.review_waiver and sub and not sub.rejected_round
+        and source.target_version and source.target_version == task.target_version
+        and source.path_base == task.path_base == "workspace"
+        and task.review_required and task.review_mode == "independent",
+        "需要同版本、同工作区的正常验收来源和独立复核目标",
+    )
+    stage = task.stage_state()
+    _require(
+        stage and path in stage.allowed_paths and not path_allowed(path, stage.read_paths)
+        and is_safe_relative_path(path) and not any(c in path for c in "*?["),
+        "交接必须逐文件列入当前阶段写集且不与只读输入重叠",
+    )
+    files = [f for f in sub.files if f.path == path and f.workspace_path == path]
+    _require(
+        len(files) == 1 and not files[0].tracked and files[0].change == "added"
+        and files[0].origin_round == task.current_round == 0
+        and path in files[0].first_created_scope and files[0].digest == digest
+        and re.fullmatch(r"sha256:[0-9a-f]{64}", digest),
+        "首次创建范围或原件摘要不符",
+    )
+    for other in flow.tasks():
+        if other.task_id in (task.task_id, source_id) or other.project != task.project:
+            continue
+        _require(not any(
+            f.workspace_path == path or f.path == path
+            for submission in other.submissions for f in submission.files
+        ), "存在其他任务的文件记录，不能确定唯一来源")
+        if other.open:
+            _require(not any(
+                e["kind"] == "task_configure"
+                and e["detail"].get("handoff", {}).get("path") == path
+                for e in flow.events(*other.key())
+            ), "该文件已交接给其他开放任务")
+    return dict(path=path, source=source_id, digest=digest, submission=sub.submission_id,
+                source_rev=source.rev, stage=task.stage, round=task.current_round)
 
 
 def _confirm(args, binding, task, lease):
@@ -168,7 +212,22 @@ def change(runtime, args):
     elif action == "configure":
         _require(not task.submissions, "已有提交历史，不能追改本轮输入")
         configure(task, args)
-        _require(task.to_dict() != before, "未提供新关联或范围")
+        directory = getattr(args, "drop_read_dir", None)
+        if directory is not None:
+            _require(
+                directory in stage.read_paths and directory not in args.read_path
+                and not any(c in p for p in stage.allowed_paths for c in "*?[")
+                and any(p.startswith(directory + "/") for p in stage.allowed_paths),
+                "只能移除覆盖明确产出的只读父目录",
+            )
+            stage.read_paths = tuple(p for p in stage.read_paths if p != directory)
+            detail["removed_read_dir"] = directory
+        handoff = getattr(args, "handoff_untracked", None)
+        if handoff:
+            _require(not any(e["detail"].get("handoff") for e in flow.events(*key)),
+                     "已有交接登记，请先核对原回执")
+            detail["handoff"] = handoff_record(flow, task, *handoff)
+        _require(task.to_dict() != before or handoff, "未提供新关联或范围")
         detail.update(
             requirements=task.requirements, release_version=task.release_version,
             target_version=task.target_version,

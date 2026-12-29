@@ -17,6 +17,10 @@ import re
 from pathlib import Path
 from typing import Any
 
+import yaml
+
+from .. import identity
+from ..host_adapter.artifacts import INSTALL_SKILLS, lstat_no_symlinks
 from .fsutil import (
     extract_header_version,
     extract_rule_version,
@@ -77,7 +81,7 @@ def _authorized(path: Path, allowed: list[Path]) -> bool:
 def _rel(path: Path, root: Path) -> str:
     try:
         return path.resolve().relative_to(root.resolve()).as_posix()
-    except (ValueError, OSError):
+    except (ValueError, OSError, RuntimeError):
         try:
             return path.relative_to(root).as_posix()
         except ValueError:
@@ -94,26 +98,148 @@ def _exists(path: Path, allowed: list[Path]) -> bool:
     return _authorized(path, allowed) and (path.exists() or path.is_symlink())
 
 
+def hosts_from_evidence(
+    role_dir: Path, role: str, allowed: list[Path], *registrations: object
+) -> list[str]:
+    """Keep registered hosts even after total entry loss, and retain partial peers."""
+    # Older Codex distributions also shipped .claude/skills. It is not an entry.
+    return [
+        host
+        for host, specs in ENTRY_SPEC.items()
+        if any(value in (host, "both") for value in registrations)
+        or any(_exists(role_dir / template.format(role=role), allowed) for _, template, _ in specs)
+    ]
+
+
+def _registration(role_dir: Path, rel: str, allowed: list[Path]) -> dict[str, Any]:
+    """Read only local, authorized records. Never infer a host from YAML fragments."""
+    if not _authorized(role_dir, allowed) or role_dir.is_symlink():
+        return {}
+    path, st, _, error = lstat_no_symlinks(role_dir, Path(rel).parts)
+    if error or st is None or not _authorized(path, allowed) or not path.is_file():
+        return {}
+    try:
+        data = read_json(path) if path.suffix == ".json" else yaml.safe_load(path.read_bytes())
+    except (OSError, ValueError, yaml.YAMLError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _project_id_text(value: object) -> str:
+    """Compare decoded YAML scalars without treating zero or false as absent."""
+    if isinstance(value, bool):
+        return str(value).lower()
+    if isinstance(value, (int, float)):
+        return str(value)
+    return str(value or "")
+
+
+def _project_ids_differ(left: object, right: object) -> bool:
+    # Keep strict registration checks for IDs that project_mismatch skips.
+    a, b = _project_id_text(left).strip(), _project_id_text(right).strip()
+    if a in ("", identity.PENDING) or b in ("", identity.PENDING):
+        return left != right
+    return identity.project_mismatch({"project_id": a}, {"project_id": b}) is not None
+
+
+def workspace_project_conflict(role_dir: Path, allowed: list[Path], project_id: object) -> bool:
+    """Only a known project at this authorized root can contradict a registration."""
+    if not _project_id_text(project_id).strip():
+        return False
+    workspace = _registration(role_dir, ".meta-flow/workspace.yaml", allowed)
+    known = workspace.get("project_id")
+    if _project_id_text(known).strip() in ("", identity.PENDING):
+        return False
+    return _project_ids_differ(known, project_id)
+
+
+def legacy_claude_digests(manifest: dict[str, Any], role: str) -> dict[str, str]:
+    """Recognize the hostless 1.3.8 registration independently of surviving files."""
+    claude = manifest.get("claude")
+    settings = manifest.get("settings")
+    files = manifest.get("files")
+    if not (
+        str(manifest.get("schema")) == "1"
+        and manifest.get("tool_version") == "1.3.8"
+        and not manifest.get("host")
+        and manifest.get("role") == role
+        and manifest.get("project_id")
+        and manifest.get("project_kind")
+        and isinstance(claude, dict)
+        and claude.get("path") == "CLAUDE.md"
+        and claude.get("managed_role") == role
+        and isinstance(settings, dict)
+        and settings.get("path") == ".claude/settings.json"
+        and settings.get("agent") == role
+        and isinstance(files, list)
+    ):
+        return {}
+    digests = {}
+    for rel in ("CLAUDE.md", f".claude/agents/{role}.md"):
+        values = [
+            item.get("digest") for item in files
+            if isinstance(item, dict) and item.get("path") == rel
+        ]
+        if len(values) != 1 or not isinstance(values[0], str) or not values[0]:
+            return {}
+        digests[rel] = values[0]
+    return digests
+
+
+def _expected_hosts(role_dir: Path, role: str, allowed: list[Path]) -> list[str]:
+    """Combine installation evidence with the actual host-specific entries."""
+    if not ROLE_PATTERN.fullmatch(role):
+        return []
+
+    def local_registration(rel: str) -> dict[str, Any]:
+        # Only matching records can set the project or suppress state fallback.
+        data = _registration(role_dir, rel, allowed)
+        if data.get("role") != role:
+            return {}
+        if workspace_project_conflict(role_dir, allowed, data.get("project_id")):
+            return {}
+        return data
+
+    manifest = local_registration(".meta-flow/install.yaml")
+    # Local state may still name the original host after adding a second one.
+    state = {}
+    host = manifest.get("host")
+    if host is None or (isinstance(host, str) and not host.strip()):
+        state = local_registration(".meta-flow/install-state.yaml")
+    anchor = local_registration(f".meta-flow/anchors/{role}.json")
+    # A surviving role anchor can disprove the local state's project even
+    # when the manifest is gone. A directory name cannot establish identity.
+    project_id = manifest.get("project_id")
+    if not _project_id_text(project_id):
+        project_id = anchor.get("project_id")
+
+    def registered_host(data: dict[str, Any]) -> str | None:
+        if _project_id_text(project_id) and _project_ids_differ(project_id, data.get("project_id")):
+            return None
+        if legacy_claude_digests(data, role):
+            return "claude-code"
+        return data.get("host")
+
+    return hosts_from_evidence(
+        role_dir, role, allowed, registered_host(manifest), registered_host(state),
+        registered_host(anchor),
+    )
+
+
+def _registration_only(
+    hosts: list[str], role_dir: Path, role: str, allowed: list[Path]
+) -> bool:
+    if len(hosts) != 1 or hosts_from_evidence(role_dir, role, allowed):
+        return False
+    directory = role_dir / (".claude" if hosts[0] == "claude-code" else ".codex")
+    return directory.is_symlink() or not _authorized(directory, allowed) or not directory.is_dir()
+
+
 def detect_hosts(role_dir: Path, role: str, allowed: list[Path]) -> list[str]:
-    """Detect which hosts have any installed artifact in a role directory."""
-    hosts: list[str] = []
-    claude_markers = (
-        role_dir / "CLAUDE.md",
-        role_dir / ".claude" / "agents" / f"{role}.md",
-        role_dir / ".claude" / "settings.json",
-        role_dir / ".claude",
-    )
-    codex_markers = (
-        role_dir / "AGENTS.md",
-        role_dir / ".codex" / "hooks.json",
-        role_dir / ".codex" / "config.toml",
-        role_dir / "AGENTS.override.md",
-        role_dir / ".codex",
-    )
-    if any(_exists(path, allowed) for path in claude_markers):
-        hosts.append("claude-code")
-    if any(_exists(path, allowed) for path in codex_markers):
-        hosts.append("codex")
+    """An empty single-host registration is diagnostic evidence only."""
+    hosts = _expected_hosts(role_dir, role, allowed)
+    if _registration_only(hosts, role_dir, role, allowed):
+        return []
     return hosts
 
 
@@ -315,7 +441,8 @@ def scan_entries(
     manifest_files = manifest_files or {}
     findings: list[Finding] = []
     entries: list[EntryObservation] = []
-    hosts = detect_hosts(role_dir, role, allowed)
+    hosts = _expected_hosts(role_dir, role, allowed)
+    registration_only = _registration_only(hosts, role_dir, role, allowed)
     if hosts_filter not in ("auto", "any", None):
         hosts = [h for h in hosts if h == hosts_filter]
 
@@ -338,7 +465,8 @@ def scan_entries(
             if not present:
                 entry.confidence = MISSING
                 if required:
-                    entries.append(entry)
+                    if not registration_only:
+                        entries.append(entry)
                     _entry_findings(
                         findings,
                         entry,
@@ -644,10 +772,6 @@ def _skill_roots(
         if role_dir != workspace_root:
             roots.append(("parent", workspace_root / ".claude" / "skills", "dirs"))
     else:
-        # Canonical dual-host installs share the rendered skill files under
-        # the role's ``.claude/skills`` directory (codex.py copies them with
-        # metadata); keep native codex skill roots as well.
-        roots.append(("project", role_dir / ".claude" / "skills", "dirs"))
         roots.append(("project", role_dir / ".agents" / "skills", "dirs"))
         roots.append(("project", role_dir / ".codex" / "skills", "dirs"))
         if role_dir != workspace_root:
@@ -712,6 +836,20 @@ def _observe_skill_file(
     )
 
 
+def _legacy_codex_skills(role: str, role_dir: Path, allowed: list[Path]) -> bool:
+    """A split upgrade can advance the shared manifest before AGENTS.md."""
+    manifest = _registration(role_dir, ".meta-flow/install.yaml", allowed)
+    if (
+        manifest.get("role") != role
+        or manifest.get("host") not in ("codex", "both")
+        or workspace_project_conflict(role_dir, allowed, manifest.get("project_id"))
+    ):
+        return False
+    entry = _read(role_dir / "AGENTS.md", allowed)
+    version = extract_rule_version(entry) if entry else manifest.get("version")
+    return version in ("1.3.7", "1.3.8", "1.5.0", "1.5.1")
+
+
 def _scan_skill_candidates(
     role: str,
     role_dir: Path,
@@ -727,7 +865,7 @@ def _scan_skill_candidates(
     template_layout: str = "legacy_mirror",
 ) -> list[SkillObservation]:
     observations: list[SkillObservation] = []
-    for scope, base, mode in _skill_roots(
+    roots = _skill_roots(
         host,
         role_dir,
         workspace_root,
@@ -735,7 +873,10 @@ def _scan_skill_candidates(
         global_templates_dir,
         template_home=template_home,
         template_layout=template_layout,
-    ):
+    )
+    if host == "codex" and _legacy_codex_skills(role, role_dir, allowed):
+        roots.append(("project", role_dir / ".claude" / "skills", "legacy_shared"))
+    for scope, base, mode in roots:
         if not _exists(base, allowed) or not base.is_dir():
             continue
         if mode == "flat":
@@ -765,10 +906,21 @@ def _scan_skill_candidates(
                     )
                 )
             continue
-        try:
-            children = sorted(child for child in base.iterdir() if child.is_dir())
-        except OSError:
-            continue
+        if mode == "legacy_shared":
+            # Only the four historically distributed names were shared.
+            # A native copy wins even when its peer has a different digest.
+            native = {
+                item.name for item in observations if item.scope == "project" and item.present
+            }
+            children = [
+                base / name for name, *_ in INSTALL_SKILLS
+                if name not in native and _exists(base / name, allowed)
+            ]
+        else:
+            try:
+                children = sorted(child for child in base.iterdir() if child.is_dir())
+            except OSError:
+                continue
         for child in children:
             name = child.name
             skill_file = child / "SKILL.md"

@@ -155,6 +155,10 @@ class ReloadMixin(ReloadHostEvidenceMixin):
             "project_id": dir_ctx.get("project_id"),
             "project_kind": dir_ctx.get("project_kind"),
         }
+        if (kind == "install" and fields.get("host") == "both"
+                and dir_ctx.get("host") in {"codex", "claude-code"}):
+            # The ledger digest above still authenticates the shared registration.
+            expected_fields["host"] = "both"
         mismatched = {
             key: {"expected": value, "actual": fields.get(key)}
             for key, value in expected_fields.items()
@@ -1207,6 +1211,7 @@ class ReloadMixin(ReloadHostEvidenceMixin):
                     host=current_host,
                     project_id=dir_ctx.get("project_id"),
                     project_kind=dir_ctx.get("project_kind"),
+                    check_peer=configured_host == "both",
                 )
                 session = self._disk_session_for(
                     session_anchors,
@@ -1222,6 +1227,7 @@ class ReloadMixin(ReloadHostEvidenceMixin):
                     role=role,
                     host=current_host,
                     session=session,
+                    check_peer=configured_host == "both",
                     expected_rule_version=expected_rule_version,
                 )
                 fixture = None

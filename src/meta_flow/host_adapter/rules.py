@@ -44,7 +44,8 @@ COMMON_RULE_TEXT = (
     "只做当前授权动作。按下列触发条件读取匹配项目与版本的技能，"
     "缺规则、能力或身份冲突时暂停相关动作并交负责人。"
     "技能、角色名和旧会话不能授予权限。证据按项目留存，交接仅含开放责任，"
-    "外部动作须另有明确授权。"
+    "外部动作须另有明确授权。与用户讨论时，用熟悉的操作说明建议和代价。"
+    "前提不变就沿用已有结论，只问影响选择的未决问题。"
 )
 
 ROLE_RULE_TEXTS: dict[str, tuple[tuple[str, str], ...]] = {
@@ -59,6 +60,7 @@ ROLE_RULE_TEXTS: dict[str, tuple[tuple[str, str], ...]] = {
         (
             "M2",
             "目标与计划触发需求梳理，派发触发任务编排，收尾触发关闭核对。"
+            "明确谁在什么环境做什么、范围、成功结果和失败损失。"
             "登记请求、实际领取、心跳与提交回执，失联先查权利和在途，禁止重复派发。",
         ),
         (
@@ -66,11 +68,12 @@ ROLE_RULE_TEXTS: dict[str, tuple[tuple[str, str], ...]] = {
             "禁止自审。独立复核须由未参与产出的不同 owner 在新会话中执行，"
             "任一条件不满足即停止并转交。按 P1–P6 及获准的提前退出路径管理。"
             "待验证明列缺口，独立复核后按证据验收。只展示开放任务，"
-            "异常关闭逐项取用户确认，路标可从当前阶段结束。",
+            "异常关闭逐项取用户确认，路标可从当前阶段结束。"
+            "据证处理阻断，普通扩展建议不触发返工，重大新风险升级。",
         ),
         (
             "M4",
-            "交付目标、差距、证据、待决和下一负责人。D2 留据，D0/D1 集中交用户，"
+            "交付目标、差距、证据、待决和下一负责人。D0/D1 集中交用户，D2/D3 在授权内处理，D2 留据。"
             "发布与关闭各自取授权。外部动作先用 AskUserQuestion 或宿主等价工具询问，"
             "同意后由助手记录 dialog 授权再执行，拒绝或未答即停。",
         ),
@@ -84,11 +87,13 @@ ROLE_RULE_TEXTS: dict[str, tuple[tuple[str, str], ...]] = {
         (
             "D2",
             "设计触发方案比较，规格触发需求映射，跨项目变化触发联合验证规划。"
+            "从旧流程走通成功、必要失败和恢复路径，核实判断时机与依据。"
             "列最低可用、推荐、增强的代价、迁移、停写和恢复。",
         ),
         (
             "D3",
             "逐项关联需求、模块、接口、规格包、证据和验证边界。"
+            "从变更接口反查原调用者及兼容影响。"
             "缺输入报阻塞，不改生产、需求、路标或验收标准，不自审自验。",
         ),
         (
@@ -101,12 +106,14 @@ ROLE_RULE_TEXTS: dict[str, tuple[tuple[str, str], ...]] = {
         (
             "W1",
             "仅领本项目本阶段任务，核权限、租约和必要只读输入，按白名单实现，"
-            "保持心跳，自测留证。独立评审须不同 owner 和新会话，只读出具结论。",
+            "保持心跳，自测留证。先核关键假设，设计冲突带复现和影响交 Designer。"
+            "独立评审须不同 owner 和新会话，只读出具结论。",
         ),
         (
             "W2",
             "领取触发任务执行，提交前触发验证，评审触发只读复核。提交后停写，"
-            "仅下游尚未处理时可申请撤回，收到恢复写权回执才继续。",
+            "仅下游尚未处理时可申请撤回，收到恢复写权回执才继续。"
+            "复核重走成功与必要失败路径，按可复现的后果区分阻断与建议。",
         ),
         (
             "W3",
@@ -129,11 +136,11 @@ ROLE_RULE_TEXTS: dict[str, tuple[tuple[str, str], ...]] = {
             "MT2",
             "生产项目仅诊断和维护本项目安装、升级及改进分片，"
             "禁止跨项目、写工具源码或全局。盘点触发诊断，升级触发预演与恢复，"
-            "候选触发分发核对。",
+            "候选触发分发核对。按暴露面、数据损失和恢复成本说明环境风险。",
         ),
         (
             "MT3",
-            "保护定制和 reviewer，冲突按目录暂停。推送、发布、部署各核项目、目标、候选"
+            "保护定制和 reviewer，冲突按目录暂停。工作安排不授予执行权限。推送、发布、部署各核项目、目标、候选"
             "和用户明确授权，缺项拒绝，部分成功先核回执。"
             "用 AskUserQuestion 或宿主等价工具询问，同意后由助手记录 dialog 授权再执行，拒绝或未答即停。",
         ),
@@ -534,7 +541,10 @@ def _obligations_designer() -> list[dict[str, Any]]:
             "D2-options-and-recovery",
             rule_id="D2",
             description="列最低可用、推荐、增强的代价、迁移、停写和恢复",
-            check=lambda text, clauses: _contains_all(text, ("最低可用", "推荐", "增强", "代价", "迁移", "停写", "恢复")),
+            check=lambda text, clauses: any(
+                _contains_all(clause, ("最低可用", "推荐", "增强", "代价", "迁移", "停写", "恢复"))
+                for clause in clauses
+            ),
         ),
         _obligation(
             "D3-traceability",
@@ -652,7 +662,10 @@ def _obligations_maintainer() -> list[dict[str, Any]]:
             "MT4-report-and-upstream",
             rule_id="MT4",
             description="交项目负责人来源、影响、差异、恢复点和实际结果；外部反馈先取授权，工具修复交工具项目，其他项目独立决定升级",
-            check=lambda text, clauses: _contains_all(text, ("项目负责人", "来源", "影响", "差异", "恢复点", "实际结果", "外部反馈先取授权", "工具修复交工具项目", "其他项目独立决定升级")),
+            check=lambda text, clauses: any(
+                _contains_all(clause, ("项目负责人", "来源", "影响", "差异", "恢复点", "实际结果"))
+                for clause in clauses
+            ) and _contains_all(text, ("外部反馈先取授权", "工具修复交工具项目", "其他项目独立决定升级")),
         ),
     ]
 
@@ -789,7 +802,13 @@ def audit_rules_for_role(
     text = _normalize_text(combined)
     clauses = _clauses(combined)
     for obligation in obligations_for_role(role):
-        if obligation["check"](text, clauses):
+        # Keep the comparison and handoff lists local to their own rule.
+        rule_id = obligation["rule_id"]
+        check_text, check_clauses = text, clauses
+        if isinstance(rules, Mapping) and rule_id in ("D2", "MT4"):
+            body = rule_map.get(rule_id, "")
+            check_text, check_clauses = _normalize_text(body), _clauses(body)
+        if obligation["check"](check_text, check_clauses):
             continue
         findings.append(
             {

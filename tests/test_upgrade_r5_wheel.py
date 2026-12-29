@@ -38,6 +38,7 @@ from meta_flow.host_adapter import (
     render_install_artifact,
     validate_install_artifacts,
 )
+from meta_flow.host_adapter.role_skills import role_triggers
 from meta_flow.identity import ROLE_SCOPES
 from meta_flow.upgrade_r5 import legacy_baseline
 from meta_flow.upgrade_r5.models import FileSpec
@@ -630,8 +631,9 @@ def _assert_canonical_role(
     )
     assert settings.get("agent") == role
     assert "permissions" not in settings and "grants" not in settings
-    assert (role_dir / ".claude" / "skills" / "skill-a" / "SKILL.md").is_file()
-    assert (role_dir / ".claude" / "skills" / "reviewer" / "SKILL.md").is_file()
+    for base in (".claude", ".agents"):
+        for name in (*role_triggers(role).values(), "reviewer"):
+            assert (role_dir / base / "skills" / name / "SKILL.md").is_file()
 
 
 def _legacy_target_file(role: str, host: str, path: str, project_id: str, project_kind: str) -> FileSpec:

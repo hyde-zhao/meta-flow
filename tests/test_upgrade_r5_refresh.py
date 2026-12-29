@@ -27,6 +27,27 @@ PATHS = (
     ".codex/hooks.json",
 )
 
+# The clean 1.3.8 dual-host Worker has only the Claude reviewer and samples.
+# In 1.5.2 each host gets its own skills, while the old samples stay in place.
+PRESERVED = {f".claude/skills/skill-{name}/SKILL.md" for name in ("a", "b", "c")}
+REPLACED = {
+    *PATHS,
+    ".meta-flow/install.yaml",
+    ".meta-flow/anchors/worker.json",
+    ".claude/skills/reviewer/SKILL.md",
+}
+CREATED = {
+    f"{base}/skills/{name}/SKILL.md"
+    for base in (".agents", ".claude")
+    for name in ("task-execution", "self-verification", "readonly-review")
+} | {".agents/skills/reviewer/SKILL.md"}
+
+
+def assert_worker_upgrade(directory, root: Path) -> None:
+    expected = [(p, "replace") for p in REPLACED] + [(p, "create") for p in CREATED]
+    assert sorted((op.path, op.action) for op in directory.operations) == sorted(expected)
+    assert sorted(directory.expected_write_set) == sorted(str(root / p) for p, _ in expected)
+
 
 @pytest.mark.parametrize("source", ["register", "provider"])
 @pytest.mark.parametrize("form", ["object", "mapping"])
@@ -75,14 +96,9 @@ def test_refresh_before_apply(tmp_path: Path, source, form, change, path) -> Non
     before = {key: snapshot(root) for key, root in roots.items()}
     original = service.plan("refresh", target, actor=actor)
     assert not original.has_conflicts_or_blockers
-    native_skills = {
-        f"{base}/skills/{name}/SKILL.md"
-        for base in (".agents", ".claude")
-        for name in ("task-execution", "self-verification", "readonly-review")
-    }
-    for directory in original.directories.values():
-        assert len(directory.operations) == 11 + len(native_skills)
-        assert native_skills <= {op.path for op in directory.operations}
+    assert original.directories.keys() == roots.keys()
+    for key, root in roots.items():
+        assert_worker_upgrade(original.directories[key], root)
 
     case = change.removesuffix("_pair")
     if case in ("unknown", "conflict", "needs_migration"):
@@ -110,7 +126,9 @@ def test_refresh_before_apply(tmp_path: Path, source, form, change, path) -> Non
     after = {key: snapshot(root) for key, root in roots.items()}
     changed = {
         key: [
-            name for name, info in tree["files"].items() if before[key]["files"].get(name) != info
+            name
+            for name in before[key]["files"].keys() | tree["files"].keys()
+            if before[key]["files"].get(name) != tree["files"].get(name)
         ]
         for key, tree in after.items()
     }
@@ -143,8 +161,14 @@ def test_refresh_before_apply(tmp_path: Path, source, form, change, path) -> Non
             assert not service.state_dir.exists()
 
     assert result.applied_directories == allowed
+    for key in allowed:
+        assert_worker_upgrade(fresh.directories[key], roots[key])
+    for key in roots:
+        for sample in PRESERVED:
+            assert after[key]["files"][sample] == before[key]["files"][sample]
     expected = sorted(p for k in allowed for p in original.directories[k].expected_write_set)
     assert sorted(result.write_set_actual) == expected
+    assert not result.write_set_outside
     assert sorted(str(roots[k] / p) for k in roots for p in changed[k]) == expected
     allowed_ops = {op.op_id for k in allowed for op in original.directories[k].operations}
     assert {op_id for _, op_id in recorder.calls} == allowed_ops

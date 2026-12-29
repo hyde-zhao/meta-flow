@@ -13,7 +13,7 @@ import yaml
 
 from . import global_store
 from .host_adapter.artifacts import parse_flat_yaml
-from .host_adapter.disk import read_install_snapshot
+from .host_adapter.disk import current_install_session, read_install_snapshot
 from .host_adapter.role_skills import SKILL_ROOTS, role_document, role_triggers, skill_path
 from .host_adapter.rules import CURRENT_RULE_VERSION
 from .workspace import WorkspaceError, resolve_contract
@@ -92,15 +92,19 @@ def _installed_skills(project: str | Path) -> list[dict[str, Any]]:
     if host not in (*SKILL_ROOTS, "both"):
         raise SkillError(f"{manifest} {role} 的宿主不可解析: {host}")
     results = []
+    session = current_install_session(root)
+    if session:
+        if (host not in {"both", session["host"]} or role != session["role"]
+                or metadata.get("project_id") != session["project_id"]):
+            raise SkillError(f"{manifest} 安装身份与当前会话不匹配")
+        host = session["host"]
     for selected in SKILL_ROOTS if host == "both" else (host,):
-        snapshot = read_install_snapshot(root, role=role, host=selected)
+        snapshot = read_install_snapshot(root, role=role, host=selected, check_peer=False)
         for trigger, name in triggers.items():
             path = root / skill_path(selected, name)
             errors = [
                 f["message"]
                 for f in snapshot.findings
-                # Both snapshots check both copies. Attribute each error only
-                # to its own host's row, keeping host-independent findings.
                 if f.get("host", selected) == selected
                 and (f.get("name") == name or f.get("name") not in triggers.values())
             ]

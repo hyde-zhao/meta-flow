@@ -10,9 +10,35 @@ from typing import Any
 
 import yaml
 
-from . import guard, install_r5, policy, roles
-from .host_adapter.rules import ROLE_RULE_IDS, ROLE_RULES
-from .install import InstallError, _write_manifest, load_install_manifest
+from . import guard, install, install_r5, policy, roles
+from .host_adapter.artifacts import (
+    INSTALL_YAML_SCHEMA,
+    InstallArtifact,
+    default_agent_from_settings,
+    managed_entry_text,
+    parse_rule_paragraphs,
+    settings_document,
+    valid_agent_header,
+)
+from .host_adapter.disk import _check_role_skills, _instruction_entry
+from .host_adapter.rules import CURRENT_RULE_VERSION, ROLE_RULE_IDS, ROLE_RULES
+from .install import (
+    InstallError,
+    _digest_file,
+    _managed_block_body,
+    _write_manifest,
+    load_install_manifest,
+)
+from .inventory.entries import (
+    ENTRY_SPEC,
+    _project_id_text,
+    _project_ids_differ,
+    _registration,
+    hosts_from_evidence,
+    legacy_claude_digests,
+    workspace_project_conflict,
+)
+from .inventory.fsutil import read_json
 from .workspace import registered_subprojects, resolve_contract
 
 START = "<!-- meta-flow:codex:start -->"
@@ -111,29 +137,189 @@ def _hooks(text: str, remove: bool) -> str:
     return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
 
 
+def _valid_claude_hooks(events: Any, role: str, *, legacy: bool) -> bool:
+    if not isinstance(events, dict):
+        return False
+    expected = json.loads(settings_document(role, ""))["hooks"]
+    for event in ("SessionStart", "PreToolUse"):
+        groups = events.get(event)
+        if not isinstance(groups, list):
+            return False
+        required = expected[event][0]
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                continue
+            if required["hooks"][0] not in group["hooks"]:
+                continue
+            matcher = group.get("matcher")
+            if not isinstance(matcher, str) or not matcher:
+                continue
+            if event == "SessionStart":
+                try:
+                    if re.fullmatch(matcher, "startup"):
+                        break
+                except (re.error, OverflowError, RecursionError):
+                    continue
+            elif matcher == required["matcher"] or (
+                legacy and matcher == "Read|Write|Edit|MultiEdit|NotebookEdit|Grep|Glob|Bash"
+            ):
+                break
+        else:
+            return False
+    return True
+
+
+def _check_claude_entries(path: Path, role: str, legacy: dict[str, str]) -> None:
+    """Validate the existing selection chain without replacing user content."""
+    instructions = []
+    marker_versions = {}
+    for kind, template, required in ENTRY_SPEC["claude-code"]:
+        if not required:
+            continue
+        rel = template.format(role=role)
+        entry, _ = install_r5._target_path(path, rel)
+        if not entry.is_file():
+            raise InstallError(f"Claude Code 入口缺失: {entry}")
+        if kind == "settings":
+            settings = read_json(entry)
+            if (
+                not isinstance(settings, dict)
+                or settings.get("agent") != role
+                or default_agent_from_settings(settings) != role
+                or not _valid_claude_hooks(settings.get("hooks"), role, legacy=bool(legacy))
+            ):
+                raise InstallError(f"Claude Code 设置选择链无效: {entry}")
+            continue
+        try:
+            text = entry.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise InstallError(f"Claude Code 入口不可读: {entry}") from exc
+        if legacy:
+            if _digest_file(entry) != legacy[rel] or (
+                kind == "instructions" and not _managed_block_body(text, role)
+            ):
+                raise InstallError(f"旧版 Claude Code 入口与登记不符: {entry}")
+            continue
+        _, marker, terminated = managed_entry_text(text)
+        if (
+            not terminated
+            or not marker
+            or marker.get("role") != role
+            or marker.get("host") != "claude-code"
+            or (kind == "agent" and not valid_agent_header(text, role))
+            or not set(ROLE_RULE_IDS[role]).issubset(parse_rule_paragraphs(text, role))
+        ):
+            raise InstallError(f"Claude Code 入口角色或正文无效: {entry}")
+        marker_versions[rel] = marker["version"]
+        instructions.append(
+            _instruction_entry(
+                rel, host="claude-code", kind="role-file" if kind == "agent" else "claude-md",
+                role=role, text=text,
+            )
+        )
+
+    if legacy:
+        return
+    # Skills may still be pending installation. Only the two existing entry
+    # documents must pass the disk reader's trigger and version checks here.
+    findings: list[dict[str, Any]] = []
+    _check_role_skills(instructions, [], role, "claude-code", findings)
+    for finding in findings:
+        if finding["code"] in {"SKILL_TRIGGER_INVALID", "OLD_RULE_VERSION", "UNKNOWN_RULE_VERSION"}:
+            raise InstallError(f"{finding['code']}: {finding['message']}")
+    # A separate header must not mask a malformed inner marker.
+    for rel, version in marker_versions.items():
+        if version != CURRENT_RULE_VERSION:
+            raise InstallError(f"Claude Code 入口规则版本 {version} 与 {CURRENT_RULE_VERSION} 不符: {rel}")
+
+
 def _canonical_artifact(path: Path, manifest: dict[str, Any]):
     role = str(manifest.get("role") or "")
     if role not in install_r5.ROLE_IDS:
         return None
     project_id, project_kind = install_r5.manifest_identity(manifest)
+    canonical = str(manifest.get("schema")) == str(INSTALL_YAML_SCHEMA)
     if not install_r5.canonical_ready(project_id, project_kind):
+        if canonical:
+            raise InstallError(f"安装记录项目身份不完整: {path}")
         return None
-    recorded_host = str(manifest.get("host") or "")
-    has_claude = (
-        recorded_host in {"claude-code", "both"}
-        or (path / ".claude").exists()
-        or (path / "CLAUDE.md").exists()
+    recorded = manifest.get("host")
+    if ("host" in manifest or canonical) and recorded not in install_r5.CANONICAL_HOSTS:
+        raise InstallError(f"安装记录宿主不可解析: {path}")
+    legacy = legacy_claude_digests(manifest, role)
+    if (
+        str(manifest.get("schema")) == "1"
+        and manifest.get("tool_version") == "1.3.8"
+        and not recorded
+        and not legacy
+    ):
+        raise InstallError(f"旧版 Claude Code 登记不完整: {path}")
+    anchor, st = install_r5._target_path(path, f".meta-flow/anchors/{role}.json")
+    if st:
+        data = read_json(anchor)
+        if not isinstance(data, dict):
+            raise InstallError(f"安装锚点不可读: {anchor}")
+        if (
+            data.get("role") != role
+            or data.get("project_id") != project_id
+            or data.get("host") not in install_r5.CANONICAL_HOSTS
+            or (recorded and recorded != data["host"])
+        ):
+            raise InstallError(f"安装锚点与安装记录冲突: {anchor}")
+        recorded = data["host"]
+    hosts = hosts_from_evidence(path, role, [path], recorded, "claude-code" if legacy else None)
+    host = "both" if "claude-code" in hosts else "codex"
+    if host == "both":
+        # Adding Codex cannot supply missing Claude entries. Do not register a
+        # broken peer as a working second installation.
+        _check_claude_entries(path, role, legacy)
+    return install_r5.render_artifact(role, host, project_id, project_kind)
+
+
+def _plan_gitignore(
+    path: Path, role: str, artifact: InstallArtifact | None, changes: dict[Path, bytes | None]
+) -> tuple[Path, list[dict[str, Any]]] | None:
+    """Preview the owning repository's block using the final, merged files."""
+    repo = install._mirror_root(path)
+    if not install._is_git_repo(repo):
+        return None
+    target, st = install_r5._target_path(repo, ".gitignore")
+    if st:
+        if not target.is_file():
+            raise InstallError(f"Git 忽略规则不是普通文件: {target}")
+        try:
+            lines = target.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError) as exc:
+            raise InstallError(f"Git 忽略规则不可读: {target}") from exc
+        markers = [install.GITIGNORE_BLOCK_START, install.GITIGNORE_BLOCK_END]
+        if [line for line in lines if line in markers] not in ([], markers):
+            raise InstallError(f"Git 忽略规则受管标记损坏或重复: {target}")
+
+    expected = (
+        {item.path: item.content for item in artifact.files}
+        if artifact else {
+            "AGENTS.md": _instructions("", role, False).encode(),
+            ".codex/hooks.json": _hooks("", False).encode(),
+        }
     )
-    host = "both" if has_claude else "codex"
-    artifact = install_r5.render_artifact(role, host, project_id, project_kind)
-    return artifact
-
-
-def _ensure_state_for_canonical(path: Path, manifest: dict[str, Any]) -> None:
-    if install_r5.load_legacy_state(path) is not None:
-        return
-    if (path / install_r5.MANIFEST_REL).is_file():
-        install_r5.write_legacy_state(path, manifest)
+    files = []
+    for rel, content in expected.items():
+        entry = path / rel
+        actual = changes[entry] if entry in changes else entry.read_bytes()
+        custom = actual != content
+        if custom and rel == "CLAUDE.md" and actual:
+            # The workspace's generated import belongs to the installation.
+            generated = install._workspace_claude_import(path)
+            if generated:
+                imported = install_r5.merge_entry_text(
+                    generated, content.decode(), role, preserve_arbitrary=True
+                )
+                custom = actual != imported.encode()
+        files.append({"path": rel, "user_content": custom,
+                      "kind": artifact.file_map()[rel].kind if artifact else None})
+    if install.ensure_gitignore(path, role=role, files=files, dry_run=True)["updated"]:
+        return target, files
+    return None
 
 
 def configure(
@@ -151,22 +337,48 @@ def configure(
                 targets.append(path)
         targets.extend(item["path"] for item in registered_subprojects(contract))
     changes: dict[Path, bytes | None] = {}
+    mirrors: dict[Path, list[tuple[Path, str, list[dict[str, Any]]]]] = {}
     modes: dict[Path, int] = {}
     state_updates: list[tuple[Path, dict[str, Any]]] = []
-    state_sources: dict[Path, dict[str, Any]] = {}
+    state_creations: dict[Path, dict[str, Any]] = {}
     for path in targets:
         if not path.resolve().is_relative_to(root):
             raise InstallError(f"工作区外的目录需单独指定 --project-dir: {path}")
-        manifest = load_install_manifest(path)
+        for rel in (install_r5.MANIFEST_REL, install_r5.LEGACY_STATE_REL):
+            record, st = install_r5._target_path(path, rel.as_posix())
+            if st and not record.is_file():
+                raise InstallError(f"安装记录不是普通文件: {record}")
+        # Compare independent records before merging can mask a scalar project ID.
+        raw_manifest = _registration(path, install_r5.MANIFEST_REL.as_posix(), [path])
+        state = _registration(path, install_r5.LEGACY_STATE_REL.as_posix(), [path])
+        raw_role = raw_manifest.get("role") or state.get("role")
+        if isinstance(raw_role, str) and raw_role in GUIDANCE:
+            records = (raw_manifest, state,
+                       _registration(path, f".meta-flow/anchors/{raw_role}.json", [path]))
+            projects = [
+                record.get("project_id") for record in records
+                if record.get("role") == raw_role and _project_id_text(record.get("project_id")).strip()
+            ]
+            if any(workspace_project_conflict(path, [path], pid)
+                   or _project_ids_differ(projects[0], pid) for pid in projects):
+                raise InstallError(f"工作区与安装记录的项目身份冲突: {path}")
+        try:
+            manifest = load_install_manifest(path)
+        except UnicodeError as exc:
+            raise InstallError(f"安装记录编码无效: {path}") from exc
         role = manifest.get("role")
         if not isinstance(role, str) or role not in GUIDANCE:
             raise InstallError(f"无法识别安装角色: {path}")
+        if workspace_project_conflict(path, [path], manifest.get("project_id")):
+            raise InstallError(f"工作区与安装记录的项目身份冲突: {path}")
         artifact = _canonical_artifact(path, manifest) if not remove else None
         if artifact is not None:
             modes.update({path / item.path: item.mode for item in artifact.files})
         for target in (path / "AGENTS.md", path / ".codex/hooks.json"):
             if target.is_symlink() or target.parent.is_symlink():
                 raise InstallError(f"拒绝修改符号链接: {target}")
+            if target.parent.exists() and not target.parent.is_dir():
+                raise InstallError(f"配置文件父路径不是目录: {target.parent}")
             old_bytes = target.read_bytes() if target.exists() else b""
             old = old_bytes.decode("utf-8", errors="replace") if old_bytes else ""
             new_bytes: bytes | None
@@ -179,6 +391,16 @@ def configure(
                         target_text = artifact.file_map()["AGENTS.md"].text
                         merged = install_r5.merge_agents_text(old, target_text, role)
                         new_bytes = merged.encode("utf-8")
+                        # Merge validates the markers, but rebuilding an already
+                        # current entry would move or drop notes outside the user block.
+                        generated = target_text.partition(install_r5.USER_START)[0]
+                        before, marker, _ = old.partition(install_r5.USER_START)
+                        if (
+                            marker and generated in before
+                            and managed_entry_text(old) == managed_entry_text(target_text)
+                            and install_r5.CODEX_START not in old
+                        ):
+                            new_bytes = old_bytes
                 elif remove and (
                     "<!-- mf:managed:start role=" in old
                     or "<!-- mf:user:start id=custom -->" in old
@@ -208,6 +430,25 @@ def configure(
             if new_bytes != old_bytes:
                 changes[target] = new_bytes
         if artifact is not None and not remove:
+            # A new dual-host manifest requires readable native entries on both
+            # hosts. Only migrate the digest-checked 1.3.8 templates.
+            if legacy_claude_digests(manifest, role):
+                files = artifact.file_map()
+                for kind, template, _ in ENTRY_SPEC["claude-code"]:
+                    rel = template.format(role=role)
+                    target, _ = install_r5._target_path(path, rel)
+                    current = target.read_bytes()
+                    content = files[rel].content
+                    if kind == "instructions":
+                        content = install_r5.merge_entry_text(
+                            current.decode("utf-8"), files[rel].text, role
+                        ).encode("utf-8")
+                    elif kind == "settings":
+                        content = install_r5.merge_settings(
+                            current.decode("utf-8"), content, role
+                        )["content"]
+                    if current != content:
+                        changes[target] = content
             # Include native project skills for each selected host. Never
             # replace a local reviewer or a customised skill during setup.
             for item in artifact.files:
@@ -224,9 +465,18 @@ def configure(
                     continue
                 if old_bytes != item.content:
                     changes[target] = item.content
-            host_value = artifact.host
-            state_sources[path] = dict(manifest)
-            state_updates.append((path, {"host": host_value}))
+            # Preserve the original local binding before replacing the manifest.
+            # The rendered manifest already carries the selected host.
+            if (
+                not install_r5.legacy_state_path(path).exists()
+                and (path / install_r5.MANIFEST_REL).is_file()
+            ):
+                state_creations[path] = manifest
+        if not remove:
+            plan = _plan_gitignore(path, role, artifact, changes)
+            if plan:
+                target, files = plan
+                mirrors.setdefault(target, []).append((path, role, files))
         if remove:
             has_claude = (path / ".claude").exists() or (path / "CLAUDE.md").exists()
             mf_host = str(manifest.get("host") or "")
@@ -256,9 +506,11 @@ def configure(
             }:
                 state_updates.append((path, {"host": None}))
     if not dry_run:
-        for path, fields in state_updates:
-            if fields.get("host") in {"both", "codex"} and path in state_sources:
-                _ensure_state_for_canonical(path, state_sources[path])
+        for plans in mirrors.values():
+            for path, role, files in plans:
+                install.ensure_gitignore(path, role=role, files=files)
+        for path, source in state_creations.items():
+            install_r5.write_legacy_state(path, source)
         for target, content in changes.items():
             if content is not None:
                 # A new managed file must match its artifact even under umask
@@ -287,7 +539,7 @@ def configure(
                     install_r5.write_legacy_state(path, manifest)
                 else:
                     _write_manifest(path, manifest)
-    return list(changes)
+    return [*(install_r5.legacy_state_path(path) for path in state_creations), *changes, *mirrors]
 
 
 def _patch_paths(command: str) -> list[str]:

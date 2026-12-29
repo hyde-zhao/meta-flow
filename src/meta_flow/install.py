@@ -30,9 +30,6 @@ GITIGNORE_REL = Path(".gitignore")
 GITIGNORE_BLOCK_START = "# >>> meta-flow install mirror >>>"
 GITIGNORE_BLOCK_END = "# <<< meta-flow install mirror <<<"
 GITIGNORE_PATTERNS = (
-    "CLAUDE.md",
-    ".claude/",
-    ".meta-flow/",
     "__pycache__/",
     "*.py[cod]",
     ".pytest_cache/",
@@ -761,8 +758,14 @@ def _write_manifest(project: Path, data: dict[str, Any]) -> Path:
     return _write_canonical_unsafe(project, data)
 
 
-def _gitignore_block() -> str:
-    lines = [GITIGNORE_BLOCK_START, *GITIGNORE_PATTERNS, GITIGNORE_BLOCK_END]
+_MIRROR_BLOCK = re.compile(
+    rf"^{re.escape(GITIGNORE_BLOCK_START)}\r?\n(.*?)^{re.escape(GITIGNORE_BLOCK_END)}(?:\r?\n|\Z)",
+    re.MULTILINE | re.DOTALL,
+)
+
+
+def _gitignore_block(paths: set[str]) -> str:
+    lines = [GITIGNORE_BLOCK_START, *sorted(paths), *GITIGNORE_PATTERNS, GITIGNORE_BLOCK_END]
     return "\n".join(lines) + "\n"
 
 
@@ -770,26 +773,159 @@ def _is_git_repo(project: Path) -> bool:
     return (project / ".git").exists()
 
 
-def _apply_gitignore_block(text: str) -> str:
-    block = _gitignore_block()
-    if GITIGNORE_BLOCK_START in text and GITIGNORE_BLOCK_END in text:
-        before, rest = text.split(GITIGNORE_BLOCK_START, 1)
-        _, after = rest.split(GITIGNORE_BLOCK_END, 1)
-        after = after[1:] if after.startswith("\n") else after
-        return before + block + after
-    if not text.strip():
+def _apply_gitignore_block(text: str, paths: set[str]) -> str:
+    block = _gitignore_block(paths)
+    match = _MIRROR_BLOCK.search(text)
+    if match:
+        return text[:match.start()] + block + text[match.end():]
+    if not text:
         return block
     prefix = text if text.endswith("\n") else text + "\n"
-    return prefix + "\n" + block
+    return prefix + block
 
 
-def ensure_gitignore(project: Path, *, dry_run: bool = False) -> dict[str, Any]:
-    """git 仓库维护安装镜像忽略块；非 git 仓库跳过。"""
-    if not _is_git_repo(project):
+def _mirror_root(project: Path) -> Path:
+    if project.parts[-2:] == (".meta-flow", "maintainer") and not _is_git_repo(project):
+        return project.parent.parent
+    return project
+
+
+def _add_install_paths(
+    paths: set[str], project: Path, role: str, files: list[dict[str, Any]]
+) -> None:
+    """只从安装器收到路径。保留另一端和独立角色已登记的精确规则。"""
+    prefix = "/" if project == _mirror_root(project) else "/.meta-flow/maintainer/"
+    local = prefix + ".meta-flow/"
+    paths.update(local + name for name in (
+        "install.yaml", "install-state.yaml", "session-roles/*.yaml",
+        "session-role.yaml", "grants/grants.yaml", "external-authorizations.yaml",
+    ))
+    if role == "worker":
+        paths.update(local + name for name in ("dev-records/", "handoffs/", "improvements/"))
+    for item in files:
+        if not item or not item.get("path") or item.get("action") == "conflict":
+            continue
+        rel = prefix + item["path"]
+        custom = item.get("user_content")
+        if item["path"] == "CLAUDE.md" and not item.get("kind") and (project / CLAUDE_REL).is_file():
+            text = (project / CLAUDE_REL).read_text(encoding="utf-8")
+            custom = install_r5.restore_entry_text(text, role)
+        if item.get("action") in {"remove", "kept-customized"} or custom:
+            paths.discard(rel)
+        elif item.get("created") is not False or item.get("kind") == "settings":
+            paths.add(rel)
+        for key in ("backup", "sidecar"):
+            extra = item.get(key)
+            if isinstance(extra, str) and not extra.endswith(".bak"):
+                paths.add(prefix + extra)
+
+
+def _install_files(
+    files: list[dict[str, Any]], settings: dict[str, Any], result: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    """规范产物保留写入器的定制/备份判定，并补全上层安装的辅助代理。"""
+    if result is None:
+        return [*files, settings]
+    return [*result["files"], *(item for item in files if item["path"] not in result["by_path"])]
+
+
+def _registered_files(project: Path) -> tuple[str, list[dict[str, Any]]]:
+    """独立修复旧块时按安装登记与实物交集恢复，不扫描用户技能目录。"""
+    from .inventory.entries import hosts_from_evidence
+
+    manifest = load_install_manifest(project)
+    role = manifest.get("role")
+    if role not in install_r5.ROLE_IDS:
+        return "", []
+    host = manifest.get("host")
+    candidates = {}
+    if host in install_r5.CANONICAL_HOSTS and install_r5.manifest_identity_ready(manifest):
+        if len(hosts_from_evidence(project, role, [project], host)) == 2:
+            host = "both"
+        artifact = install_r5.render_artifact(role, host, *install_r5.manifest_identity(manifest))
+        candidates = {item.path: install_r5.digest_bytes(item.content) for item in artifact.files}
+    # 旧记录中的路径不是任意忽略模式；仅补充本角色的旧入口及辅助代理。
+    legacy = {"CLAUDE.md", *(f".claude/agents/{name}.md" for name in _auxiliary_agents(role, []))}
+    for item in manifest.get("files") or []:
+        if isinstance(item, dict) and item.get("path") in legacy and item.get("action") != "kept-customized":
+            candidates.setdefault(item["path"], item.get("digest"))
+    files = [
+        {"path": rel} for rel, digest in candidates.items()
+        if (project / rel).is_file() and _digest_file(project / rel) == digest
+    ]
+    if (manifest.get("settings") or {}).get("created") and (project / SETTINGS_REL).is_file():
+        files.append({"path": str(SETTINGS_REL)})
+    return role, files
+
+
+def _generated_workspace_claude(root: Path) -> bool:
+    """只认完整生成的 Manager 入口，包括工作区转正时合并的导入。"""
+    if not (root / INSTALL_REL).is_file():
+        return False
+    manifest = load_install_manifest(root)
+    if manifest.get("role") != "manager" or not install_r5.manifest_identity_ready(manifest):
+        return False
+    artifact = install_r5.render_artifact(
+        "manager", "claude-code", *install_r5.manifest_identity(manifest)
+    )
+    target = next(item.content for item in artifact.files if item.path == "CLAUDE.md")
+    current = (root / CLAUDE_REL).read_bytes()
+    if current == target:
+        return True
+    line = _workspace_claude_import(root)
+    if not line or not line.startswith("@") or len(line.splitlines()) != 1:
+        return False
+    expected = install_r5.merge_entry_text(
+        line, target.decode("utf-8"), "manager", preserve_arbitrary=True
+    )
+    return current == expected.encode("utf-8")
+
+
+def ensure_gitignore(
+    project: Path, *, dry_run: bool = False, role: str = "",
+    files: list[dict[str, Any]] | None = None, workspace: bool = False,
+    contract: bool = False,
+) -> dict[str, Any]:
+    """按本次实际安装/预演清单维护所属仓根的同一个安装镜像块。"""
+    root = _mirror_root(project)
+    if not _is_git_repo(root):
         return {"path": None, "updated": False, "skipped": "not-a-git-repo"}
-    target = project / GITIGNORE_REL
-    current = target.read_text(encoding="utf-8") if target.is_file() else ""
-    new_text = _apply_gitignore_block(current)
+    target = root / GITIGNORE_REL
+    if target.is_symlink():
+        raise InstallError(f"拒绝修改符号链接: {target}")
+    current = target.read_bytes().decode("utf-8") if target.is_file() else ""
+    match = _MIRROR_BLOCK.search(current)
+    paths = {line for line in match[1].splitlines() if line.startswith("/")} if match else set()
+    # 旧版宽规则没有分端路径。单端重装前后，按登记和另一端实物补齐。
+    planned = {item["path"] for item in files or [] if item and item.get("path")}
+    missing_peer = any(
+        name not in planned and "/" + name not in paths and (project / name).is_file()
+        for name in ("AGENTS.md", "CLAUDE.md")
+    )
+    if not contract and (files is None or missing_peer) and (project / INSTALL_REL).is_file():
+        registered_role, registered = _registered_files(project)
+        if files is None:
+            role, files = registered_role, registered
+        elif role == registered_role:
+            files = [*registered, *files]
+    if files is not None and role:
+        _add_install_paths(paths, project, role, files)
+    if role == "manager" and (root / ".meta-flow/workspace.yaml").is_file():
+        workspace = True
+    if workspace:
+        paths.update({
+            "/mf.workspace.yaml", "/.meta-flow/workspace.yaml",
+            "/.meta-flow/template-state.yaml", "/.meta-flow/boundary.json",
+            "/.meta-flow/state/snapshot.json", "/.meta-flow/process/",
+        })
+        if (root / CLAUDE_REL).is_file():
+            if _generated_workspace_claude(root):
+                paths.add("/CLAUDE.md")
+            else:
+                paths.discard("/CLAUDE.md")
+    if contract:
+        paths.add("/.meta-flow/role.yaml")
+    new_text = _apply_gitignore_block(current, paths)
     if new_text == current:
         return {"path": str(GITIGNORE_REL), "updated": False, "skipped": None}
     if dry_run:
@@ -798,23 +934,35 @@ def ensure_gitignore(project: Path, *, dry_run: bool = False) -> dict[str, Any]:
     return {"path": str(GITIGNORE_REL), "updated": True, "skipped": None}
 
 
-def remove_gitignore(project: Path) -> dict[str, Any]:
+def remove_gitignore(project: Path, *, claude_only: bool = False) -> dict[str, Any]:
     """卸载时移除安装镜像忽略块，保留项目自定义规则。"""
-    target = project / GITIGNORE_REL
-    if not target.is_file():
+    root = _mirror_root(project)
+    target = root / GITIGNORE_REL
+    if not _is_git_repo(root) or not target.is_file() or target.is_symlink():
         return {"path": None, "removed": False}
-    text = target.read_text(encoding="utf-8")
-    if GITIGNORE_BLOCK_START not in text or GITIGNORE_BLOCK_END not in text:
+    text = target.read_bytes().decode("utf-8")
+    match = _MIRROR_BLOCK.search(text)
+    if not match:
         return {"path": str(GITIGNORE_REL), "removed": False}
-    before, rest = text.split(GITIGNORE_BLOCK_START, 1)
-    _, after = rest.split(GITIGNORE_BLOCK_END, 1)
-    after = after[1:] if after.startswith("\n") else after
-    new_text = (before.rstrip() + "\n" + after.lstrip("\n")).strip()
+    remaining = set()
+    if claude_only:
+        rules = {line for line in match[1].splitlines() if line.startswith("/")}
+        nested = "/.meta-flow/maintainer/"
+        if root != project:
+            remaining = {line for line in rules if not line.startswith(nested)}
+        else:
+            remaining = {line for line in rules if line.startswith(nested)}
+            if "/AGENTS.md" in rules and (root / "AGENTS.md").is_file():
+                remaining.update(line for line in rules if line.startswith(
+                    ("/.agents/", "/.codex/", "/AGENTS.md", "/.meta-flow/")
+                ))
+    block = _gitignore_block(remaining) if remaining else ""
+    new_text = text[:match.start()] + block + text[match.end():]
     if new_text:
-        target.write_text(new_text + "\n", encoding="utf-8")
+        target.write_text(new_text, encoding="utf-8")
     else:
         target.unlink()
-    return {"path": str(GITIGNORE_REL), "removed": True}
+    return {"path": str(GITIGNORE_REL), "removed": not remaining}
 
 
 def _read_install_file(base: Path) -> dict[str, Any] | None:
@@ -1052,6 +1200,7 @@ def canonicalize_install_after_init(
     result = install_r5.install_artifact_files(
         install_dir,
         artifact,
+        manage_gitignore=False,
         force=force,
         dry_run=dry_run,
         recorded_digests=recorded_files,
@@ -1095,10 +1244,15 @@ def canonicalize_install_after_init(
             "安装冲突（未覆盖定制文件，使用 --force 确认）: "
             + ", ".join(result["conflicts"])
         )
+    gitignore = ensure_gitignore(
+        install_dir, role=role, files=result["files"], dry_run=dry_run,
+        workspace=(base / ".meta-flow/workspace.yaml").is_file(),
+    )
     if dry_run:
         return {
             "canonical": True,
             "dry_run": True,
+            "gitignore": gitignore,
             "conflicts": list(result["conflicts"]),
             "files": result["files"],
         }
@@ -1147,6 +1301,7 @@ def canonicalize_install_after_init(
     _write_manifest(install_dir, manifest)
     return {
         "canonical": True,
+        "gitignore": gitignore,
         "files": len(files),
         "updated": list(result.get("updated") or []),
         "install_dir": str(install_dir),
@@ -1504,6 +1659,7 @@ def install_root(
         canonical_result = install_r5.install_artifact_files(
             project,
             artifact,
+            manage_gitignore=False,
             force=force,
             recorded_digests=pre_recorded_digests,
             legacy_baseline=baseline,
@@ -1709,16 +1865,10 @@ def install_root(
         }
     if init_contract_result is not None:
         manifest["link_mode"] = init_contract_result.get("readme_link_mode")
-    if is_standalone:
-        # 安装目录位于 <root>/.meta-flow 下，父工作区已忽略安装镜像；
-        # 不写 .gitignore，避免在元数据目录内制造额外文件（MFP-0072）。
-        manifest["gitignore"] = {
-            "path": None,
-            "updated": False,
-            "skipped": "maintainer-install",
-        }
-    else:
-        manifest["gitignore"] = ensure_gitignore(project)
+    manifest["gitignore"] = ensure_gitignore(
+        project, role=primary_role, files=_install_files(files, settings_info, canonical_result),
+        workspace=init_contract_result is not None,
+    )
     _write_manifest(project, manifest)
 
     result: dict[str, Any] = {
@@ -1800,6 +1950,7 @@ def install_worker(
         canonical_result = install_r5.install_artifact_files(
             project,
             artifact,
+            manage_gitignore=False,
             force=force,
             recorded_digests={},
             legacy_baseline=baseline,
@@ -1932,7 +2083,10 @@ def install_worker(
         manifest["artifact_digest"] = artifact.artifact_digest
     _git_init(project)
     _git_remote_add(project, remote)
-    manifest["gitignore"] = ensure_gitignore(project)
+    manifest["gitignore"] = ensure_gitignore(
+        project, role="worker",
+        files=_install_files(files, settings_info, canonical_result if canonical else None),
+    )
     _write_manifest(project, manifest)
 
     return {
@@ -1987,6 +2141,7 @@ def install_designer(
         canonical_result = install_r5.install_artifact_files(
             contract,
             artifact,
+            manage_gitignore=False,
             force=force,
             recorded_digests={},
             legacy_baseline=baseline,
@@ -2053,7 +2208,11 @@ def install_designer(
         manifest["host"] = "claude-code"
         manifest["rule_version"] = install_r5.CURRENT_RULE_VERSION
         manifest["artifact_digest"] = artifact.artifact_digest
-    manifest["gitignore"] = ensure_gitignore(contract)
+    manifest["gitignore"] = ensure_gitignore(
+        contract, role="designer",
+        files=_install_files(files, settings_info, canonical_result if canonical else None),
+        contract=(contract / ".meta-flow/role.yaml").is_file(),
+    )
     _write_manifest(contract, manifest)
     return {
         "project_dir": str(contract),
@@ -2130,7 +2289,7 @@ def uninstall_claude(
         removed.append(str(INSTALL_REL))
     if install_r5.remove_legacy_state(project):
         removed.append(str(install_r5.LEGACY_STATE_REL))
-    gitignore = remove_gitignore(project)
+    gitignore = remove_gitignore(project, claude_only=True)
     if gitignore["removed"]:
         removed.append(str(GITIGNORE_REL))
     if purge:
@@ -2494,6 +2653,7 @@ def upgrade_project(
             artifact, host, kind, pid, manifest, root=project
         )
         writer_kwargs = {
+            "manage_gitignore": False,
             "force": force,
             "dry_run": dry_run,
             "recorded_digests": recorded_files,
@@ -2739,7 +2899,13 @@ def upgrade_project(
                 contract_rel = None
             ensure_workspace_state(project, contract_rel=contract_rel)
 
-    plan["gitignore"] = ensure_gitignore(project, dry_run=dry_run)
+    plan["gitignore"] = ensure_gitignore(
+        project, dry_run=dry_run, role=role,
+        files=canonical_writer["files"] if canonical_writer else [
+            *plan["agents"], plan["claude"], plan["settings"],
+        ],
+        workspace=contract_sync is not None,
+    )
 
     # ROLE-R07 / MFP-0111：upgrade 回填 pending/缺失的项目身份（不覆盖显式值）。
     # identity_fields 已在模板渲染前计算，避免 pending 安装升级时用旧身份渲染。

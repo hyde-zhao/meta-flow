@@ -114,6 +114,9 @@ def _register_task(subparsers: Any) -> None:
         parser.add_argument("--expected-rev", type=int, required=True)
         if command == "configure":
             parser.set_defaults(operation="configure")
+            parser.add_argument("--drop-read-dir", help="移除实施阶段覆盖明确产出的只读父目录")
+            parser.add_argument("--handoff-untracked", nargs=3, metavar=("PATH", "TASK", "DIGEST"),
+                                help="登记同版本已验收任务的单文件修改交接，提交时重核")
             parser.add_argument("--release-version")
             parser.add_argument("--target-version")
             parser.add_argument("--path-base", choices=("workspace", "project"))

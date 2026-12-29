@@ -808,18 +808,26 @@ def render_install_artifact(
                 )
             )
 
+    # The old receipts include the shared Claude paths and the original host
+    # tag (even "codex" or "both"). Keep those identities for reconstruction.
+    legacy_layout = version in {"1.3.7", "1.3.8", "1.5.0", "1.5.1"}
+    skill_hosts = (normalized_host,) if legacy_layout else target_hosts
     for name, description, policy, kind in INSTALL_SKILLS:
-        path = f".claude/skills/{name}/SKILL.md"
-        files.append(
-            InstallFile(
-                path,
-                kind,
-                policy,
-                skill_document(name, description, version),
-                host=normalized_host,
-                rule_version=version,
+        if not legacy_layout and kind != "reviewer":
+            continue
+        content = skill_document(name, description, version)
+        for tool in skill_hosts:
+            path = f".claude/skills/{name}/SKILL.md" if legacy_layout else skill_path(tool, name)
+            files.append(
+                InstallFile(
+                    path,
+                    kind,
+                    policy,
+                    content,
+                    host=tool,
+                    rule_version=version,
+                )
             )
-        )
 
     source_digest = canonical_body_digest(normalized_role)
     if candidate_digest is None:

@@ -1535,7 +1535,22 @@ def _resolve_version(
         notes.append(f"entry_versions_disagree:{sorted(entry_versions)}")
     dir_version = next(iter(entry_versions)) if len(entry_versions) == 1 else None
     if dir_version and cli_version and dir_version != cli_version:
-        conflict = True
+        # One host can still use the previous entry after the other advanced the
+        # shared registration. The tool must independently match its package.
+        anchor = raw_dir.get("anchor") or {}
+        static = anchor.get("static_anchor") or {}
+        selected = raw_dir.get("hosts_installed") or []
+        if not (
+            len(selected) == 1 and selected[0] in KNOWN_HOSTS
+            and command.get("matches_package") is True
+            and static.get("readable") and static.get("host") in {"both", selected[0]}
+            and static.get("role") == raw_dir.get("role")
+            and static.get("project_id") == raw_dir.get("project_id")
+            and static.get("rule_version") == static.get("version")
+            and static.get("version") == "1.5.2"
+            and {dir_version, cli_version} == {"1.5.1", "1.5.2"}
+        ):
+            conflict = True
         notes.append(f"entry_vs_command_version:{dir_version}!={cli_version}")
     if command.get("matches_package") is False:
         conflict = True

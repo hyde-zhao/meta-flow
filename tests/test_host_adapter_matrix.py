@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 
 from test_host_adapter_support import (
     assert_deny_actionable,
@@ -44,6 +45,29 @@ MANAGER_EVENTS = [
 ]
 
 
+def test_decision_guidance_in_rendered_rules():
+    # Check the emitted paragraphs against the intended roles independently of
+    # the source map. Identical stale copies would also pass a parity check.
+    responsibilities = {
+        "manager": ("M", {2: "失败损失", 3: "普通扩展建议不触发返工"}),
+        "designer": ("D", {2: "必要失败", 3: "原调用者"}),
+        "worker": ("W", {1: "关键假设", 2: "区分阻断与建议"}),
+        "maintainer": ("MT", {2: "恢复成本", 3: "安排不授予执行权限"}),
+    }
+    for project_kind in PROJECT_KINDS:
+        for role in ROLE_IDS:
+            prefix, duties = responsibilities[role]
+            ids = ("G", *(f"{prefix}{n}" for n in range(1, 5)))
+            for host in HOST_IDS:
+                result = render(CURRENT_RULE_VERSION, role, host, project_kind)
+                assert result.ok and result.rule_ids == ids
+                body = result.entry.split("\n\n", 1)[1]
+                paragraphs = dict(zip(ids, body.split("\n\n"), strict=True))
+                assert "前提不变" in paragraphs["G"]
+                for index, duty in duties.items():
+                    assert duty in paragraphs[ids[index]]
+
+
 def test_render_matrix_parity():
     for project_kind in PROJECT_KINDS:
         for role in ROLE_IDS:
@@ -67,6 +91,10 @@ def test_render_matrix_parity():
                 assert result.source_summary["single_end_self_contained"] is True
                 assert result.source_summary["references_other_host_directory"] is False
                 body = result.entry.split("\n\n", 1)[1]
+                paragraphs = dict(zip(result.rule_ids, body.split("\n\n"), strict=True))
+                assert result.source_summary["rule_digests"] == {
+                    key: hashlib.sha256(value.encode()).hexdigest() for key, value in paragraphs.items()
+                }
                 bodies.add(body)
                 entries_by_host[host] = result
             assert len(bodies) == 1, f"body differs across hosts for {role}/{project_kind}"

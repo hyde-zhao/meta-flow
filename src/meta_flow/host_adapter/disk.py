@@ -410,6 +410,33 @@ def _check_role_skills(
             report("SKILL_INVALID", path, name, "无法解析或与正式技能不一致", record["version"])
 
 
+def current_install_session(root: Path) -> dict[str, Any] | None:
+    """Resolve a live host from its session-start record, never from installed files."""
+    from .. import roles
+
+    sid = roles.current_session_id()
+    if not sid:
+        return None
+    host = roles.current_host()
+    anchor = roles.read_anchor(root)
+    if (not anchor or anchor["source"] != "session-start"
+            or anchor["session_id"] != sid or anchor["root"] != root.resolve()
+            or not anchor.get("project_id")
+            or (os.environ.get(roles.SESSION_ENV, "").strip()
+                and any(os.environ.get(key, "").strip() for key in roles.CODEX_ENV))):
+        return None
+    session = load_session_from_anchor(
+        root, sid, role=anchor["role"], host=host, project_id=anchor["project_id"],
+        workspace_root=anchor["workspace_root"],
+    )
+    if (not session or not session["active"] or session["host"] != host
+            or session.get("status", "active") != "active"
+            or session["anchor"].get("session_id") != sid
+            or session["anchor"].get("source") != "session-start"):
+        return None
+    return dict(anchor, host=host)
+
+
 def read_install_snapshot(
     root: str | os.PathLike[str],
     *,
@@ -417,6 +444,7 @@ def read_install_snapshot(
     host: str,
     project_id: str | None = None,
     project_kind: str | None = None,
+    check_peer: bool | None = None,
 ) -> DiskInstallSnapshot:
     """Read installed bytes, selection chain and skills from disk."""
 
@@ -762,7 +790,12 @@ def read_install_snapshot(
         findings=findings,
     )
     _check_role_skills(entries, skills, normalized_role, normalized_host, findings)
-    if metadata.get("host") == "both":
+    if check_peer is None:
+        session = current_install_session(root_path)
+        check_peer = not (session and session["host"] == normalized_host
+                          and session["role"] == normalized_role
+                          and session["project_id"] == effective_project_id)
+    if check_peer and metadata.get("host") == "both":
         # Check only the peer's required documents. Its skills and entry chain
         # must never become binding inputs for the selected host.
         for peer in SKILL_ROOTS:
@@ -791,7 +824,7 @@ def read_install_snapshot(
                 rule_version = str(entry["rule_version"])
                 break
 
-    return DiskInstallSnapshot(
+    snapshot = DiskInstallSnapshot(
         root=root_abs,
         role=normalized_role,
         host=normalized_host,
@@ -805,6 +838,10 @@ def read_install_snapshot(
         rule_version=rule_version,
         findings=tuple(findings),
     )
+    if metadata.get("host") == "both":
+        entry = _selected_disk_entry(snapshot, normalized_role, normalized_host)
+        return replace(snapshot, rule_version=entry.get("rule_version") if entry else None)
+    return snapshot
 
 
 def _resolve_workspace_root(root_path: Path) -> Path | None:
@@ -993,6 +1030,7 @@ def bind_installed(
     local_restrictions: Any = None,
     expected_rule_version: str | None = None,
     cwd: str | os.PathLike[str] | None = None,
+    check_peer: bool | None = None,
 ) -> BindResult:
     """Read installed files from disk and bind them through the real Bind."""
 
@@ -1017,6 +1055,7 @@ def bind_installed(
         root,
         role=normalized_role,
         host=normalized_host,
+        check_peer=check_peer,
         project_id=str(project.get("id")) if isinstance(project, Mapping) and project.get("id") else None,
         project_kind=str(project.get("kind"))
         if isinstance(project, Mapping) and project.get("kind")
