@@ -1,0 +1,58 @@
+id: MFP-ptm-team-0100
+title: R5 具名 Worker 无法领取原卡，建议由 Manager 派发时自动绑定新会话
+priority: must
+category: bug
+source:
+  project: ptm-team
+  role: maintainer
+  created_by: maintainer
+  created_at: '2026-12-31T01:47:28.396109+00:00'
+  mf_version: 1.5.2
+  platform: linux
+  agent: maintainer
+  project_id: ptm-team
+problem: 在同一受信工作区，Manager 已明确指派独立 Worker，但新会话只得到通用角色名，预检拒绝领取。为每次内部派发另设主机公钥、人工签发和到期续办，增加了与任务租约重复的操作。
+context:
+  scenario: 项目负责人希望日常内部协作按 Manager 正式派发区分不同 Worker 会话，防止串卡、重复领取和同一会话自审。在此范围内信任 Manager
+    和宿主，不要求每次证明自然人身份。
+  affected:
+  - Manager
+  - Worker
+  - Codex
+  - Claude Code
+  - R5 TaskFlow
+  reproduction:
+  - 在已激活的隔离项目中由 Manager 建立独立验证卡，owner_role 为 worker，task-owner 为 worker-v1，要求独立复核。
+  - 从绑定子项目目录正式派发新 Worker，核对 mf role 和 mf r5 state info，再做原卡 preflight。
+  - 使用 --owner worker-v1 复查预检，记录拒绝及租约状态。
+  actual: Claude Code 实际启动锚点有效，actorId 为 worker。任务 ready 为真，actionable 为假。显式指定 owner
+    返回 DENIED anchor_actor owner_mismatch。无租约或提交。
+  expected: Manager 选卡并派发一次，框架在启动时把该卡指派与宿主返回的新会话对应起来。Worker 直接预检、领取和提交。管理员无需为日常派发配置公钥、逐次签名或维护另一套有效期。
+  evidence:
+  - 1.5.2 支持 task create --task-owner，agent dispatch 仅提供角色、目录、宿主、指令和检查选项。state session-request
+    仅核对未具名会话。
+  - 用户审查后建议复用会话 ID 形成指纹。指纹用于识别同一会话，授权来源为正式派发记录。不同会话不能单独证明是不同自然人。
+acceptance:
+- id: A1
+  text: 在同一受信项目内，Codex 和 Claude Code 的 Manager 均可直接派发具名 Worker 原卡。无需独立签发服务、公钥登记、手工传递请求、逐单批准或额外短时续签。启动握手在
+    Worker 首次领取前完成，不能等任务结束才返回绑定。
+- id: A2
+  text: 框架用正式派发记录匹配项目、绑定目录、宿主和真实 session-start 会话 ID，可由这些字段形成会话指纹。指派限定到任务、阶段、轮次和当前修订。确认后角色仍为
+    worker，本卡按获派 owner 预检，不因同名获得其他卡权限。
+- id: A3
+  text: 同一会话不得兼任有冲突的实施、验证或复核职责。保留项目对不同 owner 和实际参与者的独立性要求，已知冲突不能靠换名或重开线程解除。若项目要求人员级证明，沿用原有严格策略。
+- id: A4
+  text: 无正式派发、错项目、旧会话、指派已变、重复并发或仅自报 owner 时不给新增写权。相同派发重试幂等，预检失败说明原因及恢复动作。提交、撤回、改派、撤销和租约到期遵循既有流程并保留审计。
+- id: A5
+  text: 原卡只获一次有效租约，心跳、提交和停写均可核验，再由不同 owner 的新会话独立复核。保留普通 Worker、现有签名兼容及恢复、发布等单独授权流程，无需修改全局信任清单。
+testing_plan: 两种宿主分别在未配置会话签名密钥的隔离项目中走通建卡、正式派发、原卡领取、心跳、提交、释放和另人复核。覆盖同步派发、启动失败、重复派发、错卡、撤销后重派、并发领取及严格策略回归。核对标准流程人工签发次数为零。
+rollback: 停止建立新的派发绑定，保留原卡、有效租约、已有提交及审计。核对在途操作后恢复原有身份路径，不改主机信任或已有任务责任。
+privacy:
+  sanitized: true
+status: submitted
+lifecycle:
+  dedupe_key: ptm-team:MFP-ptm-team-0100
+  lifecycle_status: submitted
+submitted_at: '2026-12-31T02:30:46.200387+00:00'
+inbox_ref: /root/.meta-flow/improvements/inbox/ptm-team/MFP-ptm-team-0100.yaml
+digest: sha256:e1724d48d972e0d79b4c3b8bf01dc4c65cebdc491c0966b9d73a442ab7bc2866
